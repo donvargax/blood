@@ -1986,8 +1986,16 @@ pub layer PoolTasks: Tasks {
     fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
     fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) } }
-    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } } }
-    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
+    fn width() -> u64 {
+        if std.rt.fibers_active() { return 1 }
+        let _ = std.rt.sm_select()
+        provide { std.os.Libc } { std.rt.pool_width() }
+    }
+    fn carrier_limit() -> u64 {
+        if std.rt.fibers_active() { return std.rt.POOL_SLOTS }
+        let _ = std.rt.sm_select()
+        provide { std.os.Libc } { std.rt.pool_carrier_limit() }
+    }
 }
 /// A packed live word's child count (the high half tags a waiting thread, [[std.rt.pool_park_on]]).
 priv const POOL_LIVE_COUNT: u64 = 0xFFFF_FFFFu64
@@ -2169,7 +2177,7 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     }
     // Parallel dispatch packets have a run mask and recovery protocol on the
     // worker deque, not a task outcome box. Tracked jobs use its unwind frame.
-    if std.rt.sm_enabled() && frame.on_exit is .Cancel && !tracked {
+    if frame.on_exit is .Cancel && !tracked && std.rt.sm_select() {
         std.rt.sm_fork(code, live_addr, env, pay)
     } else if !std.rt.pool_fork(live_addr, code, env, pay) {
         std.rt.pool_run_inline(live_addr, code, env, pay)

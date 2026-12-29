@@ -88,3 +88,55 @@ test "a task joining an off-pool worker parks until its sibling releases the wor
     }
     assert done
 }
+
+test "sizing the pool and running a parallel wave keep later fork tasks on carriers" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        let n = std.tasks.Tasks.width()
+        let values: Vec<u64> = [1, 2, 3]
+        let out = std.tasks.par_map(values.view_of(), |x| x + 1)
+        assert n != 0 && out[2] == 4
+        scope {
+            let task = fork { tls_get(TLS_SM_TASK) }
+            assert task.join_ok() != 0
+        }
+    }
+}
+
+test "a second task cannot see a sleeping critical section on its unwind list" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let entered = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    let lock = std.sync.Mutex.new(0u64)
+    let (held, separate) = provide { std.tasks.PoolTasks } {
+        scope {
+            let first = fork {
+                let before = tls_get(std.sync.TLS_EXPORT_DEPTH)
+                tls_set(std.sync.TLS_EXPORT_DEPTH, 1)
+                let same = lock.with { mut value =>
+                    value = 42
+                    let head = tls_get(std.sync.TLS_HELD_MUTEX)
+                    entered.count_down()
+                    release.wait()
+                    head != 0 && tls_get(std.sync.TLS_HELD_MUTEX) == head
+                }
+                tls_set(std.sync.TLS_EXPORT_DEPTH, before)
+                same
+            }
+            entered.wait()
+            let other = fork {
+                let blank = tls_get(std.sync.TLS_HELD_MUTEX) == 0 && tls_get(std.sync.TLS_EXPORT_DEPTH) == 0
+                release.count_down()
+                blank
+            }
+            (first.join_ok(), other.join_ok())
+        }
+    }
+    assert lock.into_inner() == 42 && held && separate
+}

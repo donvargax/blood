@@ -3,8 +3,11 @@
 /// New jobs and ready frames have separate queues. Only a carrier touches its timers.
 namespace std.rt;
 
-/// Root slot holding the loop's state page: 0 none, 1 being made, else its address.
+/// Root slot holding the scheduler's state. A width query claims the loop
+/// without creating threads. The first job starts it and publishes its page.
 priv const ROOT_SM_STATE: u64 = 240u64;
+priv const SM_SELECTED: u64 = 1
+priv const SM_STARTING: u64 = 2
 /// Current task on a carrier. Zero on a regular thread and in the scheduler.
 pub const TLS_SM_TASK: u64 = 496u64
 
@@ -57,7 +60,13 @@ priv const T_JOB: u64 = 168u64
 priv const T_LOCKDEP: u64 = 176u64
 priv const T_IO: u64 = 184u64
 priv const T_SOCKET: u64 = 192u64
-priv const T_BYTES: u64 = 200u64
+priv const T_HELD_MUTEX: u64 = 200
+priv const T_EXPORT_DEPTH: u64 = 208
+priv const T_PENDING_BOX: u64 = 216
+priv const T_PENDING_DROP: u64 = 224
+priv const T_UNWIND_BOX: u64 = 232
+priv const T_CLEANUP: u64 = 240
+priv const T_BYTES: u64 = 248
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
@@ -107,6 +116,19 @@ priv fn sm_zeroed(bytes: u64) -> u64 {
 }
 
 priv fn sm_state() -> u64 { std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, std.sync.Ordering.Acquire) }
+
+/// Keep the scheduler that owns the process's work. A runtime client that
+/// started the native worker pool directly relies on its deque ownership,
+/// resource accounting and unwind frames. A language-level width query
+/// selects the task loop before asking the pool for the same sizing policy.
+@overflow(wrap)
+pub fn sm_select() -> bool {
+    if !sm_enabled() { return false }
+    if sm_state() != 0 { return true }
+    if pool_running() { return sm_state() != 0 }
+    let _ = atomic_cas_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, 0, SM_SELECTED, .SeqCst, .SeqCst)
+    true
+}
 
 // --- stderr lines, without anything that needs a heap of its own ---
 
@@ -288,6 +310,14 @@ priv fn sm_switch(t: u64) {
     sm_swap_tls(t, T_JOB, TLS_JOB_ID)
     sm_swap_tls(t, T_LOCKDEP, TLS_LOCKDEP)
     sm_swap_tls(t, T_IO, TLS_SM_IO)
+    // A held section can outlive a park. No other task may link a node
+    // into its unwind chain or consume its pending outcome box.
+    sm_swap_tls(t, T_HELD_MUTEX, std.sync.TLS_HELD_MUTEX)
+    sm_swap_tls(t, T_EXPORT_DEPTH, std.sync.TLS_EXPORT_DEPTH)
+    sm_swap_tls(t, T_PENDING_BOX, TLS_PENDING_BOX)
+    sm_swap_tls(t, T_PENDING_DROP, TLS_PENDING_DROP)
+    sm_swap_tls(t, T_UNWIND_BOX, TLS_UNWIND_BOX_HEAD)
+    sm_swap_tls(t, T_CLEANUP, TLS_UNWIND_CLEANUP_HEAD)
 }
 
 @overflow(wrap)
@@ -332,7 +362,7 @@ priv fn sm_wake(c: u64, t: u64) {
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
     let state = sm_state()
-    while state < 2u64 { state = sm_state() }
+    while state <= SM_STARTING { state = sm_state() }
     while c != 0u64 { // a carrier has no end
         let ms: i32 = -1i32
         if rt_load_u64(c, C_NTIMERS) != 0u64 {
@@ -397,10 +427,12 @@ priv fn sm_boot() -> u64 {
 @inline(never) @overflow(wrap)
 pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
     let state = sm_state()
-    if state < 2u64 {
-        let (_, won) = std.rt.atomic_cas_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, 0u64, 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
-        if won { state = sm_boot() }
-        while state < 2u64 { state = sm_state() }
+    while state <= SM_STARTING {
+        if state != SM_STARTING {
+            let (_, won) = atomic_cas_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, state, SM_STARTING, .SeqCst, .SeqCst)
+            if won { state = sm_boot(); break }
+        }
+        state = sm_state()
     }
     let t = sm_zeroed(T_BYTES)
     let copy = rt_alloc(if pay == 0u64 { 8u64 } else { pay })

@@ -58,7 +58,7 @@ pub enum SmWake { One, All }
 pub fn sm_notify(word: u64, how: SmWake) {
     if !sm_enabled() { return }
     let state = sm_state()
-    if state < 2 { return }
+    if state <= SM_STARTING { return }
     let line = sm_line_for(state, word)
     mutex_lock_raw(line)
     let t = rt_load_u64(line, L_HEAD)
