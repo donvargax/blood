@@ -792,7 +792,8 @@ priv fn qv2_run_in_resident_body(mut disk: blood.drive_core.Disk, mut daemon: Op
     // incremental runs still save `sources.stat` whenever missed or newly settled files dirty it.
     // Windows stays off `frozen_build` because `capture_file` already disables source-stat hits
     // there (`target_os() != 2u8`) and `discovery_cache` lacks that guard on local manifests.
-    let read_stats = !script_default_ns && (use_stats || (request.mode is .Incremental && (cmd is .Check { .. } || borrowed || stage_only || frozen_build)))
+    // `BLOOD_CHECKOUT_FULL=1` leaves no checkout index, so neither a seal nor an edit answers.
+    let read_stats = blood.drive_core.env_text("BLOOD_CHECKOUT_FULL") != "1" && !script_default_ns && (use_stats || (request.mode is .Incremental && (cmd is .Check { .. } || borrowed || stage_only || frozen_build)))
     // Workspace defaults hold for `--frozen` (never `.Selection`); unfrozen runs finalize the
     // `.Selection` route once after capture, when `staged_only_borrow` is resolved.
     let store_dir = k2_store_dir(db)

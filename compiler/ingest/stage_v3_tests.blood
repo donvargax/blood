@@ -1000,8 +1000,11 @@ test "checkout_index: differential parity on admit_added, pending, removed decl,
     let r_diff_ns = assert_checkout_parity(entries.clone(), diff_ns, added.clone(), .WhenClean)?
     assert r_diff_ns.admitted_ok
 
-    // Admitting a non-plain struct is rejected.
-    let bad_delta = sv3_upsert_delta([sv3_unit("src/added.blood", "namespace ca;\npub struct NotPlain { x: u64 }\n")])
+    // A plain struct is admitted; one with an attribute is rejected.
+    let plain_delta = sv3_upsert_delta([sv3_unit("src/added.blood", "namespace ca;\npub struct Plain { x: u64 }\n")])
+    let r_plain = assert_checkout_parity(entries.clone(), plain_delta, added.clone(), .WhenClean)?
+    assert r_plain.admitted_ok
+    let bad_delta = sv3_upsert_delta([sv3_unit("src/added.blood", "namespace ca;\n@derive(Copy)\npub struct NotPlain { x: u64 }\n")])
     let r_bad = assert_checkout_parity(entries.clone(), bad_delta, added, .WhenClean)?
     assert !r_bad.admitted_ok
 
