@@ -185,7 +185,7 @@ priv fn hdr_root_contents(root_lins: Vec<blood.ingest.Lineage>) -> Set<blood.Has
 }
 
 /// Return-type prefixes for `blood.drive_core.CDYLIB_HOST_HOOKS`, in matching index order.
-priv const HDR_HOST_HOOK_RETS: [str; 6] = ["int32_t ", "void ", "int32_t ", "const char *", "int32_t ", "int64_t *"]
+priv const HDR_HOST_HOOK_RETS: [str; 7] = ["int32_t ", "void ", "int32_t ", "const char *", "int32_t ", "int64_t *", "int32_t "]
 
 priv struct HdrCollected {
     priv st: HdrShim
