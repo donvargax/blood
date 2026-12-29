@@ -164,15 +164,19 @@ All figures: Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 
 7940HS (8 cores, 16 logical CPUs), Linux under WSL2, LLVM 23.1.4. **These are quick runs.** No speed
 was measured at `7e6945a60`.
 
-| build | carriers | runs | served | errors | requests/s |
-|---|---|---:|---:|---:|---:|
-| stock 0.0.25 | 10 | 3 | 254 | 430 to 529 | 5,018 |
-| this branch, `1a163f23`, release | 10 | 3 | 10,000 | 0 | 147,533 to 149,578 |
-| this branch, `1a163f23`, release | 1 | 1 | 3,833 | 0 | 34,118 |
-| stock 0.0.25 | 1 | 1 | 254 | 528 | 5,020 |
-| diagnostic: `6541e095` plus the change in `9b04d98d` | 1 | 1 | **10,000** | 0 | 27,544 |
-| diagnostic: same build | 10 | 1 | 10,000 | 0 | 121,232 |
-| earlier C++ link pass, sources of `ff1dbef38` | 10 | 3 | 10,000 | 0 | 174,646 to 176,645 |
+| build | carriers | runs | served | threads | errors | requests/s |
+|---|---|---:|---:|---:|---:|---:|
+| stock 0.0.25 | 10 | 3 | 254 | 255 | 430 to 529 | 5,018 |
+| this branch, `1a163f23`, release | 10 | 3 | 10,000 | 11 | 0 | 147,533 to 149,578 |
+| this branch, `1a163f23`, release | 1 | 1 | 3,833 | 2 | 0 | 34,118 |
+| stock 0.0.25 | 1 | 1 | 254 | 255 | 528 | 5,020 |
+| diagnostic: `6541e095` plus the change in `9b04d98d` | 1 | 1 | **10,000** | 2 | 0 | 27,544 |
+| diagnostic: same build | 10 | 1 | 10,000 | 11 | 0 | 121,232 |
+| earlier C++ link pass, sources of `ff1dbef38` | 10 | 3 | 10,000 | see below | 0 | 174,646 to 176,645 |
+
+`threads` is the `Threads` line of the server's `/proc/<server-pid>/status`, sampled once per run
+5 s after the server started. The load started 0.25 s after the server, so the sample is about 5 s
+into the 10 s run; it is not a peak or an average. Where a row has several runs, each read the same.
 
 The diagnostic program was a release build made by a development compiler. The C++ pass rows were
 measured separately (1-minute load 1.3 to 4.5 before each run), with median latency 54 ms and 99th
