@@ -306,9 +306,14 @@ fn is_fiber_only_boundary(sym: compiler.SymbolHash) -> bool {
         sym == RUNNER_CHAN_WAIT_DRAIN_SYM
 }
 
+/// These native scheduler hooks return before touching the wait table when
+/// sm_enabled is false. The VM keeps its own wake and park intrinsics.
+priv const RUNNER_SM_NOTIFY_SYM: compiler.SymbolHash = rt_process_boundary_sym("sm_notify")
+priv const RUNNER_SM_PARK_SYM: compiler.SymbolHash = rt_process_boundary_sym("sm_wait_park")
+
 /// Runtime symbols where `vm_case_flags` stops walking without rejecting VM eligibility.
 fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
-    is_rt_vm_safe_process_boundary(sym)
+    sym == RUNNER_SM_NOTIFY_SYM || sym == RUNNER_SM_PARK_SYM || is_rt_vm_safe_process_boundary(sym)
 }
 
 /// Whether `parent -> child` is a native-only park edge guarded off under the BIR VM:

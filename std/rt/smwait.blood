@@ -56,6 +56,7 @@ pub enum SmWake { One, All }
 /// released its last reference to it. Native futex waiters remain independent.
 @overflow(wrap)
 pub fn sm_notify(word: u64, how: SmWake) {
+    if !sm_enabled() { return }
     let state = sm_state()
     if state < 2 { return }
     let line = sm_line_for(state, word)
@@ -89,10 +90,13 @@ priv fn sm_wait_join(live: u64, cell: u64, cap: u64) {
     }
 }
 
-/// Park on the same address used by native waiters. A deadline is optional.
+/// Park the current carrier task on the native wait address. On other
+/// threads and in the VM the caller keeps its own wait implementation.
 @overflow(wrap)
-priv fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
+pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
+    if !sm_enabled() { return }
     let t = tls_get(TLS_SM_TASK)
+    if t == 0 { return }
     let due = match timeout {
         .Some(ns) => {
             let now = monotonic_ns()
