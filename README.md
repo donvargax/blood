@@ -47,7 +47,7 @@ from this directory. This invokes the normal release build of `build/fork/blood`
 Port 8080 must be free for `compare`. Adjust the CPU list for your system.
 The `cases` argument supplies the timeout in seconds for each process.
 
-## A library with a waiting export
+## Libraries
 
 `libdemo` builds [one Blood function](tools/suspend/libdemo/app/main.blood)
 with `build --release --emit cdylib libdemo` and runs the
@@ -63,6 +63,34 @@ before re-entering it. This test covers register arguments and results and
 a timed poll. `cases` also loads a library that runs the same pool jobs as
 the executable. Those jobs park on the library's own carriers. The foreign
 thread can still block in the synchronous export that joins them.
+
+## Image
+
+```sh
+docker build -f tools/suspend/Dockerfile -t blood-suspend .
+```
+
+`/opt/blood-suspend` in it holds `blood`, `share`, `std-store`, the
+licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
+the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 20.
+The current tests used LLVM 23 locally. This image has not been built or published here.
+
+## A server that keeps the source
+
+`blood --truth-serve STORE ROOT DB` keeps a program in a store, one record per top-level item, and holds
+its source in memory. It takes edits on stdin, checks the whole program and records a change only when
+it passes. `try` checks a change and runs the tests you name without recording it. The protocol is
+described at the head of [`compiler/drive/truth/serve.blood`](compiler/drive/truth/serve.blood). It
+also makes `check` faster after an edit that adds names. It has no limit on memory or time, and a stale
+write is noticed only when the same definition changed. Its end-to-end scenarios belong to the program
+that uses it and are not in this repository.
+
+### Loop checks
+
+The compiler emits a check on loop back edges outside `std.rt`, `std.sync`,
+`std.tasks` and `std.sys`. An embedding host can set the thread's word through
+`blood_cpu_flag_addr`. Ordinary programs pay for the reads too. The compiler
+drops memory attributes for affected functions. The cost has not been measured.
 
 ## Measured on the earlier link pass
 
@@ -123,6 +151,18 @@ The compiler emits the calls to save, suspend, resume and free each frame. The
 carrier keeps the task's arena, scope, cancellation context and lock ownership
 with the task. Wait registration and notification use the address of the same word
 as the native wait. New jobs and wakeups have separate queues on each carrier.
+
+Earlier changes inherited from the fork include the following.
+
+| commit | change |
+|---|---|
+| `333320520` | compiler: `--truth-serve`, the server that keeps a program in a store |
+| `927ad3664` | compiler: edits that add names no longer restage the whole program |
+| `7baac0af5` | compiler: that quick path reads source held in memory |
+| `31149fa4f` | compiler: `try` an edit and its tests without recording it; `package.blood` admits `setenv` and `unsetenv` |
+| `7ce93f84d` | compiler: a CPU-budget check in app loops, and the `blood_cpu_flag_addr` export |
+| `d24ea0112`, `85c2fe3fe` | Original library support, since replaced by Blood emission in `3c936610` |
+| `e0cefee49` | Image recipe |
 
 ## Numbers and settings
 
