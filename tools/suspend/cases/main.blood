@@ -74,6 +74,41 @@ priv fn semaphore() -> bool needs { std.tasks.Tasks } {
     }
 }
 
+priv fn latch() -> bool needs { std.tasks.Tasks } {
+    let gate = std.sync.Latch.new(2)
+    scope {
+        let wait = fork { gate.wait(); gate.count() }
+        let a = fork { nap(); gate.count_down() }
+        let b = fork { nap(); gate.count_down() }
+        let n = wait.join_ok()
+        a.join_ok()
+        b.join_ok()
+        n == 0
+    }
+}
+
+priv fn barrier() -> bool needs { std.tasks.Tasks } {
+    let gate = std.sync.Barrier.new(2)
+    scope {
+        let a = fork { gate.wait() }
+        let b = fork { nap(); gate.wait() }
+        a.join_ok() != b.join_ok()
+    }
+}
+
+priv fn flag() -> bool needs { std.tasks.Tasks } {
+    let gate = std.sync.WaitFlag.new()
+    let ok = scope {
+        let a = fork { gate.wait_cancel(.None) }
+        let b = fork { nap(); gate.notify_all() }
+        let ready = a.join_ok()
+        b.join_ok()
+        ready && gate.is_set()
+    }
+    gate.close()
+    ok
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -84,6 +119,9 @@ pub fn main() -> u8 {
             "channel" => channel(),
             "mutex" => mutex(),
             "semaphore" => semaphore(),
+            "latch" => latch(),
+            "barrier" => barrier(),
+            "flag" => flag(),
             _ => return 2,
         }
         if ok { 0 } else { 1 }
