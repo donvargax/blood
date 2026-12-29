@@ -14,10 +14,37 @@ priv fn task_host_entry(c: FnCtx) -> bool {
     true
 }
 
+/// Each suspended root owns its arena, active scope and unwind state in its
+/// LLVM promise. The foreign thread gets its original context back before
+/// the C wrapper resets that thread's arena. Nested calls share their root.
+priv fn task_host_words() -> u64 { std.rt.SM_STATE_SLOTS.len() + std.rt.SM_TLS_SLOTS.len() }
+
+priv fn task_host_slots(mut body: str, mut e: Emit, c: FnCtx) {
+    let cells = state_cells()
+    for i in 0..std.rt.SM_STATE_SLOTS.len() {
+        let slot = std.rt.SM_STATE_SLOTS[i].1
+        for cell in cells {
+            if cell.slot != slot { continue }
+            let sym = cell.symbol
+            track_tls(mut e.memo, [sym.clone()])
+            body.push("  %context_$i = ${rt_tls_addr_call(c.rt_mode, c.target, sym)}\n")
+        }
+    }
+    for j in 0..std.rt.SM_TLS_SLOTS.len() {
+        let i = std.rt.SM_STATE_SLOTS.len() + j
+        let off = std.rt.SM_TLS_SLOTS[j].1
+        body.push("  %context_$i = getelementptr inbounds i8, ptr %tls, i64 $off\n")
+    }
+    for i in 0..task_host_words() {
+        body.push("  %saved_$i = load i64, ptr %context_$i, align 8\n")
+    }
+}
+
 priv fn task_emit_host(mut e: Emit, fe: FnEmitter, c: FnCtx, head: IrFnDef, args: str, ty: str, mut bodies: Vec<EmitRow>) {
     let host = ir_fn_head(c.abi, "", suffix_llvm_sym(head.sym, ".host"), .Internal, "", "")
     host.ret = head.ret.clone()
     let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(.Tls).sym)
+    e.traps.sites.push(c_decl("llvm.coro.promise", "declare ptr @llvm.coro.promise(ptr, i32, i1)"))
     e.traps.sites.push(c_decl("blood_sm_current", "declare extern_weak ptr @blood_sm_current()"))
     e.traps.sites.push(c_decl("blood_sm_set", "declare extern_weak void @blood_sm_set(ptr)"))
     bodies.push(text_def_row("@__blood_sm_path", "@__blood_sm_path = weak_odr hidden constant i8 1\n", false))
@@ -40,8 +67,17 @@ priv fn task_emit_host(mut e: Emit, fe: FnEmitter, c: FnCtx, head: IrFnDef, args
     body.push("  %top = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_END_OFF\n")
     body.push("  %saved_state = load i64, ptr %state, align 8\n  %saved_top = load ptr, ptr %top, align 8\n")
     body.push("  store i64 1, ptr %cbslot_0, align 8\n  store i64 0, ptr %state, align 8\n  store ptr null, ptr %top, align 8\n")
+    task_host_slots(mut body, mut e, c)
     body.push("  %new = icmp eq ptr %old, null\n  br i1 %new, label %start, label %resume\nstart:\n")
+    for i in 0..task_host_words() {
+        body.push("  store i64 0, ptr %context_$i, align 8\n")
+    }
     body.push("  %first = call fastcc $ty ${head.sym}($args)\n  br label %finish\nresume:\n")
+    body.push("  %before = call ptr @llvm.coro.promise(ptr %old, i32 8, i1 false)\n")
+    for i in 0..task_host_words() {
+        body.push("  %in_$i = getelementptr inbounds i64, ptr %before, i64 $i\n")
+        body.push("  %old_$i = load i64, ptr %in_$i, align 8\n  store i64 %old_$i, ptr %context_$i, align 8\n")
+    }
     body.push("  call void @llvm.coro.resume(ptr %old)\n  br label %finish\nfinish:\n")
     body.push("  %initial = phi $ty [ %first, %start ], [ zeroinitializer, %resume ]\n")
     body.push("  %after = load i64, ptr %state, align 8\n  %pending = icmp eq i64 %after, $CONT_STATE_PARKING_IR\n")
@@ -49,6 +85,16 @@ priv fn task_emit_host(mut e: Emit, fe: FnEmitter, c: FnCtx, head: IrFnDef, args
     body.push("  %result = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_CONT_RESULT}\n")
     body.push("  %resumed = load $ty, ptr %result, align 1\n  %value = select i1 %new, $ty %initial, $ty %resumed\n")
     body.push("  %answer = select i1 %pending, $ty zeroinitializer, $ty %value\n")
+    body.push("  br i1 %pending, label %save, label %complete\nsave:\n")
+    body.push("  %to = call ptr @llvm.coro.promise(ptr %frame, i32 8, i1 false)\n")
+    for i in 0..task_host_words() {
+        body.push("  %out_$i = getelementptr inbounds i64, ptr %to, i64 $i\n")
+        body.push("  %take_$i = load i64, ptr %context_$i, align 8\n  store i64 %take_$i, ptr %out_$i, align 8\n")
+    }
+    body.push("  br label %leave\ncomplete:\n  call void @__blood_arena_foreign_exit()\n  br label %leave\nleave:\n")
+    for i in 0..task_host_words() {
+        body.push("  store i64 %saved_$i, ptr %context_$i, align 8\n")
+    }
     body.push("  store i64 %saved_state, ptr %state, align 8\n  store ptr %saved_top, ptr %top, align 8\n")
     body.push("  store ptr %cbold_0, ptr %cbslot_0, align 8\n  store ptr %cbhd_0, ptr %cbhp_0, align 8\n  call void @blood_sm_set(ptr %handle)\n  ret $ty %answer\n}\n")
     host.body = move body

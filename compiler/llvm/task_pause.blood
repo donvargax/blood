@@ -32,7 +32,11 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     cont_push_decl_once(mut fe, c_decl("llvm.coro.free", "declare ptr @llvm.coro.free(token, ptr)"))
     cont_push_decl_once(mut fe, c_decl("llvm.coro.end", "declare void @llvm.coro.end(ptr, i1, token)"))
     cont_push_decl_once(mut fe, c_decl("aligned_alloc", "declare ptr @aligned_alloc(i64, i64)"))
-    inst_push(mut out, fe, "  %task_id = call token @llvm.coro.id(i32 16, ptr null, ptr null, ptr null)")
+    let promise = if task_host_entry(c) {
+        inst_push(mut out, fe, "  %host_context = alloca [${task_host_words()} x i64], align 8")
+        "%host_context"
+    } else { "null" }
+    inst_push(mut out, fe, "  %task_id = call token @llvm.coro.id(i32 16, ptr $promise, ptr null, ptr null)")
     inst_push(mut out, fe, "  %task_size = call i64 @llvm.coro.size.i64()")
     inst_push(mut out, fe, "  %task_align = call i64 @llvm.coro.align.i64()")
     inst_push(mut out, fe, "  %task_mem = call ptr @aligned_alloc(i64 %task_align, i64 %task_size)")

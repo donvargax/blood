@@ -309,26 +309,28 @@ priv fn sm_swap_state(t: u64, off: u64, slot: u8) {
     rt_store_u64(t, off, saved)
 }
 
+/// The compiler saves these same task-owned fields in a hosted root's
+/// coroutine promise. The carrier additionally switches the job for I/O
+/// and the export depth, which a foreign wrapper manages on each entry.
+pub const SM_STATE_SLOTS: [(u64, u8); 4] = [
+    (T_ARENA, STATE_ARENA_BASE), (T_WM, STATE_ARENA_WM),
+    (T_DROPS, STATE_ARENA_DROPS), (T_SCOPE, STATE_ACTIVE_SCOPE),
+]
+
+pub const SM_TLS_SLOTS: [(u64, u64); 11] = [
+    (T_CANCEL, TLS_CANCEL_CELL), (T_HUB, TLS_CANCEL_HUB),
+    (T_CANCEL_WAIT, TLS_CANCEL_WAIT), (T_MASK, TLS_MASK_DEPTH),
+    (T_JOB, TLS_JOB_ID), (T_LOCKDEP, TLS_LOCKDEP),
+    (T_HELD_MUTEX, std.sync.TLS_HELD_MUTEX), (T_PENDING_BOX, TLS_PENDING_BOX),
+    (T_PENDING_DROP, TLS_PENDING_DROP), (T_UNWIND_BOX, TLS_UNWIND_BOX_HEAD),
+    (T_CLEANUP, TLS_UNWIND_CLEANUP_HEAD),
+]
+
 priv fn sm_switch(t: u64) {
-    sm_swap_state(t, T_ARENA, STATE_ARENA_BASE)
-    sm_swap_state(t, T_WM, STATE_ARENA_WM)
-    sm_swap_state(t, T_DROPS, STATE_ARENA_DROPS)
-    sm_swap_state(t, T_SCOPE, STATE_ACTIVE_SCOPE)
-    sm_swap_tls(t, T_CANCEL, TLS_CANCEL_CELL)
-    sm_swap_tls(t, T_HUB, TLS_CANCEL_HUB)
-    sm_swap_tls(t, T_CANCEL_WAIT, TLS_CANCEL_WAIT)
-    sm_swap_tls(t, T_MASK, TLS_MASK_DEPTH)
-    sm_swap_tls(t, T_JOB, TLS_JOB_ID)
-    sm_swap_tls(t, T_LOCKDEP, TLS_LOCKDEP)
+    for (off, slot) in SM_STATE_SLOTS { sm_swap_state(t, off, slot) }
+    for (off, slot) in SM_TLS_SLOTS { sm_swap_tls(t, off, slot) }
     sm_swap_tls(t, T_IO, TLS_SM_IO)
-    // A held section can outlive a park. No other task may link a node
-    // into its unwind chain or consume its pending outcome box.
-    sm_swap_tls(t, T_HELD_MUTEX, std.sync.TLS_HELD_MUTEX)
     sm_swap_tls(t, T_EXPORT_DEPTH, std.sync.TLS_EXPORT_DEPTH)
-    sm_swap_tls(t, T_PENDING_BOX, TLS_PENDING_BOX)
-    sm_swap_tls(t, T_PENDING_DROP, TLS_PENDING_DROP)
-    sm_swap_tls(t, T_UNWIND_BOX, TLS_UNWIND_BOX_HEAD)
-    sm_swap_tls(t, T_CLEANUP, TLS_UNWIND_CLEANUP_HEAD)
 }
 
 @overflow(wrap)
