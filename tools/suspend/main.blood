@@ -12,6 +12,9 @@ priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
 priv const MYAKU_COMMIT: str = "d9e981ac0ed3e37a5aecf1918f5200409b09f2b2"
 priv const DEMO_SHA: str = "e98318c11bf5b91079eb2ab270dae59d9e9ff1a61b2594dddc77672ad7f86fa1"
 priv const PORT: str = "8080"
+/// How long `compare` watches a server after its load ends and its clients are gone, before stopping
+/// it: a crash on their disconnect took about a second to show.
+priv const WATCH_NS: u64 = 5_000_000_000
 
 struct Failed {
     what: str,
@@ -248,11 +251,23 @@ priv fn measure(arm: str, clients: str, seconds: str, run: u64)
     let child = std.sys.spawn_io(server, options)?
     let pid = std.sys.IoChild.pid(child)
     let (ok, what) = loaded(pid, clients.clone(), seconds.clone())
-    // SIGTERM; a server that already exited cannot be signalled.
-    try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { std.os.Errno { .. } => () }
+    // A server that ends on its own, during the load or in the watch after it, has died.
+    // Its result is read after `close`: the child must be consumed even when the watch fails.
+    let watched = try std.sys.IoChild.wait_within(mut child, WATCH_NS)
+    if !(watched is .Ok(.Some(_))) {
+        // SIGTERM; a server that has just exited cannot be signalled.
+        try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { std.os.Errno { .. } => () }
+    }
     let done = std.sys.IoChild.close(move child)?
+    let early = watched?
     if !done.stderr.is_empty() {
         say("webserver-$arm stderr: ${done.stderr.trim()}")?
+    }
+    // Only the SIGTERM sent above is a good end.
+    let stopped = std.sys.Exit.Signal { number: 15u8 }
+    if early is .Some || done.status != stopped {
+        let during = if ok { "" } else { " ($what)" }
+        fail Failed { what: "webserver-$arm: the server died: ${done.status}$during" }
     }
     if !ok {
         fail Failed { what: "webserver-$arm: $what" }

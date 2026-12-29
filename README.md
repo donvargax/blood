@@ -53,6 +53,8 @@ taskset -c 0-5,12-15 ./build/suspend cases 6
 For your own program, run `./build/suspend build PACKAGE_DIR module.main OUTPUT`
 from this directory. This invokes the normal release build of `build/fork/blood`.
 Port 8080 must be free for `compare`. Adjust the CPU list for your system.
+`compare` watches each server for 5 s after its load, then stops it with SIGTERM. A server that ends
+any other way fails the run, with its exit status in the message.
 The `cases` argument supplies the timeout in seconds for each process.
 
 ## Libraries
@@ -217,7 +219,8 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
 - `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
   waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.
 - `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
-  README's inputs are 10,000 clients, 10 seconds, 3 runs.
+  README's inputs are 10,000 clients, 10 seconds, 3 runs. After each load it
+  watches the server for 5 s before stopping it; a later death is not seen.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers.
 - The local C host is compiled with `-O2 -rdynamic`. Its two waits are 300 and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
