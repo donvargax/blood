@@ -2,6 +2,7 @@
 Package {
     name: "blood"
     entry: "blood.drive.main"
+    ffi: Ffi { symbols: ["setenv", "unsetenv"] }
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
 }
