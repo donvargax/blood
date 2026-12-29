@@ -21,7 +21,7 @@ pub fn sm_uses_worker(op: u64) -> bool {
     op == SM_IO_BLOCK || op == SM_IO_READ || op == SM_IO_ACCEPT
 }
 
-priv const SM_MSG_DONTWAIT: i32 = 0x40i32
+pub const SM_MSG_DONTWAIT: i32 = 0x40i32
 priv const SM_GETFL: i32 = 3i32
 priv const SM_NONBLOCK: i32 = 0o4000i32
 priv const SM_READ: u64 = 1u64

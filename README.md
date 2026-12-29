@@ -14,6 +14,13 @@ on the loop, and `open`, `write`, the vector and positioned reads and writes, `f
 Joins and `std.sync` waits park too. Any other blocking C call still holds its carrier, as does a
 computing task: there is no preemption.
 
+On Linux a task calls libc directly for `recv` and `send` with `MSG_DONTWAIT` and for `poll` and
+`epoll_wait` with a zero timeout. A runtime mutex owned by the OS thread, the blocking handoff,
+a retired pool thread's join, pool sizing, the cancellation wake hook, the runtime's diagnostic
+write and the fallback sleep for a native wait stay on the calling thread. They do not make
+their callers resumable. A contended runtime lock or a blocked diagnostic descriptor can delay
+every task on that carrier. A program's `std.sync.Mutex` still parks a waiting task.
+
 ## Run it
 
 Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`),

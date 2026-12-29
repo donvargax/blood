@@ -2844,6 +2844,15 @@ pub fn pool_retired_push(page: u64, h: u64) -> bool {
 @cold
 @overflow(wrap)
 pub fn pool_reap_one_retired(page: u64) -> bool {
+    // The thread has ended or is about to, so the join is short and stays here also in a task.
+    let left = sm_thread_begin()
+    let reaped = pool_reap_one(page)
+    sm_thread_end(left)
+    reaped
+}
+
+@overflow(wrap)
+priv fn pool_reap_one(page: u64) -> bool {
     if page == 0 { return false }
     let count_a: u64 = page + POOL_RETIRED_COUNT_OFF;
     loop {
@@ -9478,6 +9487,7 @@ pub fn enter_blocking(kind: BlockKind) -> BlockToken {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
     let out = BlockTokenOut {}
     let out_a = block_token_out_addr(out)
+    // The handoff wakes and starts threads. It never waits for a task.
     let left = sm_thread_begin()
     let tok = enter_blocking_into(kind, out_a)
     sm_thread_end(left)

@@ -170,3 +170,26 @@ test "a finite Poll wait lets its own child signal it on one carrier" {
         }
     }
 }
+
+test "a runtime wait marked as the thread's own hides the task and puts it back" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let child = fork {
+                let task = tls_get(TLS_SM_TASK)
+                let host = tls_get(TLS_SM_HOST)
+                let left = sm_thread_begin()
+                let hidden = tls_get(TLS_SM_TASK) == 0 && tls_get(TLS_SM_HOST) == 0
+                sm_thread_end(left)
+                (task != 0, hidden, tls_get(TLS_SM_TASK) == task && tls_get(TLS_SM_HOST) == host)
+            }
+            let (active, hidden, restored) = child.join_ok()
+            assert active
+            assert hidden
+            assert restored
+        }
+    }
+}

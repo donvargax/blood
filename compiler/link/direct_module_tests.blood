@@ -537,9 +537,22 @@ test "pause reaches callers and closure dispatch in a forked program" {
 }
 
 test "a pause below enter_blocking gives its callers no resumable body" {
+    assert_thread_boundary("std.rt.enter_blocking")
+}
+
+test "runtime waits on a thread do not make their callers resumable" {
+    for name in [
+        "std.rt.mutex_lock_slow_at", "std.rt.fallback_sleep_ns", "std.rt.pool_env_run_linux",
+        "std.rt.rt_write_fd", "std.rt.pool_reap_one_retired", "std.rt.fire_det_tree",
+    ] {
+        assert_thread_boundary(name)
+    }
+}
+
+priv fn assert_thread_boundary(name: str) {
     let leaf = unit_id_symbol(compiler.SM_SUSPEND_SYM)
     let fork = unit_id_symbol(compiler.SM_FORK_SYM)
-    let edge = unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("std.rt.enter_blocking")))
+    let edge = unit_id_symbol(compiler.symbol_hash(compiler.public_symbol(name)))
     let caller = fixture_uid(blood.Hash { a: 1, b: 0, c: 0, d: 0 })
     let both = fixture_uid(blood.Hash { a: 2, b: 0, c: 0, d: 0 })
     let clean = UnitConeSeeds { arena: false, frame: false, alloc: false }
