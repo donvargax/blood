@@ -1,4 +1,5 @@
 Package {
     name: "waits"
     entry: "waits.main"
+    ffi: Ffi { symbols: ["signal", "getpid", "kill", "_exit"] }
 }

@@ -109,8 +109,58 @@ priv fn flag() -> bool needs { std.tasks.Tasks } {
     ok
 }
 
+priv shareable extern service SignalSys {
+    fn install(sig: i32, handler: u64) -> u64 = "signal"
+    fn own_pid() -> i32 = "getpid"
+    fn send(pid: i32, sig: i32) -> i32 = "kill"
+    @c_symbol("_exit") fn handler() -> std.ffi.CFn<fn(i32)>
+}
+
+/// Signal only this process. A default disposition should give 143, a user
+/// handler using the async-signal-safe _exit function gets the signal number, 15.
+/// Reaching the end indicates that delivery was suppressed.
+priv fn signal_case(mode: str) -> bool needs { std.tasks.Tasks, SignalSys } {
+    let started = std.sync.Latch.new(1)
+    let release = std.sync.Latch.new(1)
+    if mode == "handler" {
+        let _ = SignalSys.install(15, std.ffi.CFn.raw(SignalSys.handler()))
+    }
+    scope {
+        let child = fork {
+            nap()
+            started.count_down()
+            if mode == "stuck" { release.wait() } else { nap() }
+        }
+        started.wait()
+        if mode == "stuck" { nap() }
+        let _ = SignalSys.send(SignalSys.own_pid(), 15)
+        nap()
+        release.count_down()
+        child.join_ok()
+    }
+    false
+}
+
+priv fn cancel() -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let started = std.sync.Latch.new(1)
+    let cancelled = std.sync.Latch.new(1)
+    let start = std.sys.Clock.now()
+    scope {
+        let child = fork {
+            started.count_down()
+            if (try std.tasks.sleep(std.time.millis(2000))) is .Err { cancelled.count_down() }
+        }
+        started.wait()
+        nap()
+        child.cancel()
+    }
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("cancel_ns=$elapsed")
+    cancelled.try_wait() && elapsed < 2_000_000_000
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, SignalSys } {
         let args = std.os.args()
         if args.is_empty() { return 2 }
         let ok = match args[0] {
@@ -122,6 +172,8 @@ pub fn main() -> u8 {
             "latch" => latch(),
             "barrier" => barrier(),
             "flag" => flag(),
+            "cancel" => cancel(),
+            "term" | "stuck" | "handler" => signal_case(args[0]),
             _ => return 2,
         }
         if ok { 0 } else { 1 }

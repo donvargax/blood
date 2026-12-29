@@ -12,19 +12,8 @@ pub const TLS_SM_TASK: u64 = 496u64
 // state page
 priv const SM_CARRIERS: u64 = 0u64;
 priv const SM_TURN: u64 = 8u64;
-priv const SM_FORKED: u64 = 16u64;
-priv const SM_FINISHED: u64 = 24u64;
-priv const SM_ON_READ: u64 = 32u64;
-priv const SM_ON_WRITE: u64 = 40u64;
-priv const SM_ON_SLEEP: u64 = 48u64;
-priv const SM_ON_POLL: u64 = 56u64;
-priv const SM_RESUMED: u64 = 64u64;
-priv const SM_PAUSED: u64 = 72u64;
-priv const SM_PAUSED_PEAK: u64 = 80u64;
-priv const SM_LIVE_PEAK: u64 = 88u64;
-priv const SM_SIGFD: u64 = 96u64;
-priv const SM_ONE: u64 = 104u64
-priv const SM_FIRST_LINE: u64 = 128u64
+priv const SM_ONE: u64 = 16u64
+priv const SM_FIRST_LINE: u64 = 24u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 128u64;
@@ -72,8 +61,6 @@ priv const SM_EVENT_BYTES: u64 = 12u64;
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
-    fn sigmask(how: i32, set: u64, old: u64) -> i32 = "pthread_sigmask";
-    fn signalfd(fd: i32, set: u64, flags: i32) -> i32 = "signalfd";
     fn epoll_create1(flags: i32) -> i32 = "epoll_create1";
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: u64) -> i32 = "epoll_ctl";
     fn epoll_wait(ep: i32, events: u64, max: i32, timeout_ms: i32) -> i32 = "epoll_wait";
@@ -108,15 +95,6 @@ priv fn sm_fail(what: u64) {
 
 priv fn sm_count(state: u64, off: u64, by: u64) -> u64 {
     std.rt.atomic_fetch_add_at<u64>(state + off, by, std.sync.Ordering.SeqCst)
-}
-
-priv fn sm_peak(state: u64, off: u64, v: u64) {
-    let was = std.rt.atomic_load_at<u64>(state + off, std.sync.Ordering.Relaxed)
-    while v > was {
-        let (seen, won) = std.rt.atomic_cas_at<u64>(state + off, was, v, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
-        if won { break }
-        was = seen
-    }
 }
 
 priv fn sm_zeroed(bytes: u64) -> u64 {
@@ -155,27 +133,6 @@ priv fn sm_line(name: str, v: u64) {
     sm_put(name)
     sm_number(v)
     sm_put("\n")
-}
-
-priv fn sm_report(state: u64) {
-    sm_put("smrt-blood: ")
-    sm_field("carriers=", state, SM_CARRIERS)
-    sm_field("forked=", state, SM_FORKED)
-    sm_field("finished=", state, SM_FINISHED)
-    sm_field("live_peak=", state, SM_LIVE_PEAK)
-    sm_field("paused_peak=", state, SM_PAUSED_PEAK)
-    sm_field("resumed=", state, SM_RESUMED)
-    sm_field("paused_on_recv=", state, SM_ON_READ)
-    sm_field("paused_on_send=", state, SM_ON_WRITE)
-    sm_field("paused_on_sleep=", state, SM_ON_SLEEP)
-    sm_field("paused_on_poll=", state, SM_ON_POLL)
-    sm_put("\n")
-}
-
-priv fn sm_field(name: str, state: u64, off: u64) {
-    sm_put(name)
-    sm_number(std.rt.atomic_load_at<u64>(state + off, std.sync.Ordering.SeqCst))
-    sm_put(" ")
 }
 
 // --- timers: a binary heap of task addresses on the carrier ---
@@ -249,14 +206,11 @@ priv fn sm_heap_remove(c: u64, t: u64) {
 // --- what compiled code asks: would this block? If so note the wait, and the caller suspends ---
 
 @overflow(wrap)
-priv fn sm_pause(fd: u64, events: u32, due: u64, kind: u64) -> bool {
+priv fn sm_pause(fd: u64, events: u32, due: u64) -> bool {
     let t = tls_get(TLS_SM_TASK)
-    let state = sm_state()
     rt_store_u64(t, T_FD, fd)
     rt_store_u64(t, T_EVENTS, events.to_u64())
     rt_store_u64(t, T_DUE, due)
-    let _ = sm_count(state, kind, 1u64)
-    sm_peak(state, SM_PAUSED_PEAK, sm_count(state, SM_PAUSED, 1u64) + 1u64)
     true
 }
 
@@ -275,7 +229,7 @@ pub fn sm_wait_io(fd: u64, write: u64) -> bool {
     if tls_get(TLS_SM_TASK) == 0u64 { return false }
     let events = if write != 0u64 { SM_POLLOUT } else { SM_POLLIN }
     if sm_ready(fd, events) { return false } // ready, or an error the call itself will report
-    sm_pause(fd & T_NO_FD, events, 0u64, if write != 0u64 { SM_ON_WRITE } else { SM_ON_READ })
+    sm_pause(fd & T_NO_FD, events, 0u64)
 }
 
 /// `poll(fds, n, ms)` in a task: true when it must suspend and poll again afterwards without waiting.
@@ -288,7 +242,7 @@ pub fn sm_wait_poll(fds: u64, n: u64, ms: u64) -> bool {
     if n != 1u64 { sm_fail(2u64) } // a wait on several fds is not supported
     let word = rt_load_u64(fds, 0u64)
     let due: u64 = if wait >= 0x8000_0000u64 { 0u64 } else { std.rt.monotonic_ns() + wait * 1_000_000u64 }
-    sm_pause(word & T_NO_FD, ((word >> 32u64) & 0xFFFFu64).to_u32(), due, SM_ON_POLL)
+    sm_pause(word & T_NO_FD, ((word >> 32u64) & 0xFFFFu64).to_u32(), due)
 }
 
 // --- the carriers ---
@@ -353,7 +307,7 @@ priv fn sm_switch(t: u64) {
 }
 
 @overflow(wrap)
-priv fn sm_run(state: u64, c: u64, t: u64) {
+priv fn sm_run(c: u64, t: u64) {
     let handle = rt_load_u64(t, T_HANDLE)
     rt_store_u64(t, T_CARRIER, c)
     sm_switch(t)
@@ -376,7 +330,6 @@ priv fn sm_run(state: u64, c: u64, t: u64) {
         pool_done_at_cell(pool_page(), rt_load_u64(t, T_LIVE), rt_load_u64(t, T_CELL))
         rt_free(rt_load_u64(t, T_ENV))
         rt_free(t)
-        let _ = sm_count(state, SM_FINISHED, 1u64)
         return
     }
     let fd = rt_load_u64(t, T_FD)
@@ -389,12 +342,12 @@ priv fn sm_run(state: u64, c: u64, t: u64) {
     if due != 0 { sm_heap_add(c, t) }
 }
 
-priv fn sm_wake(state: u64, c: u64, t: u64) {
+priv fn sm_wake(c: u64, t: u64) {
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
     rt_store_u64(t, T_FD, T_NO_FD)
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
-    sm_run(state, c, t)
+    sm_run(c, t)
 }
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
@@ -421,11 +374,8 @@ pub fn sm_carrier(c: u64) -> u64 {
                 let t: u64 = (rt_load_u64(at, 0u64) >> 32u64) | (rt_load_u64(at, 8u64) << 32u64)
                 if t == 0u64 {
                     let _ = provide { SmSys } { SmSys.read(rt_load_u64(c, C_WAKE).to_u32().to_i32(), count, 8u64) }
-                } else if t == 1u64 {
-                    sm_report(state)
-                    provide { SmSys } { SmSys.exit_now(143i32) }
                 } else {
-                    sm_wake(state, c, t)
+                    sm_wake(c, t)
                 }
             }
         }
@@ -435,18 +385,18 @@ pub fn sm_carrier(c: u64) -> u64 {
             let fd = rt_load_u64(t, T_FD)
             if fd != T_NO_FD { let _ = sm_ctl(rt_load_u64(c, C_EP), 2i32, fd, 0u32, 0u64) } // a timed poll ran out
             sm_heap_remove(c, t)
-            if sm_expire(t) { sm_wake(state, c, t) }
+            if sm_expire(t) { sm_wake(c, t) }
         }
         let t = sm_take(c, C_READY)
         while t != 0 {
             let next = rt_load_u64(t, T_NEXT)
-            sm_wake(state, c, t)
+            sm_wake(c, t)
             t = next
         }
         t = sm_take(c, C_INBOX)
         while t != 0 {
             let next = rt_load_u64(t, T_NEXT)
-            sm_run(state, c, t)
+            sm_run(c, t)
             t = next
         }
     }
@@ -459,14 +409,7 @@ priv fn sm_boot() -> u64 {
     let state = sm_zeroed(SM_FIRST_CARRIER + n * C_STRIDE)
     rt_store_u64(state, SM_CARRIERS, n)
     rt_store_u64(state, SM_ONE, 1)
-    // SIGTERM is read through carrier 0's epoll, so every thread started from here blocks it.
-    let set = sm_zeroed(128u64)
-    rt_store_u64(set, 0u64, 1u64 << 14u64)
     provide { SmSys } {
-        if SmSys.sigmask(0i32, set, 0u64) != 0i32 { sm_fail(5u64) }
-        let sigfd = SmSys.signalfd(-1i32, set, 0o2000000i32)
-        if sigfd < 0i32 { sm_fail(6u64) }
-        rt_store_u64(state, SM_SIGFD, sigfd.to_u32().to_u64())
         for i: u64 in 0u64..n {
             let c = state + SM_FIRST_CARRIER + i * C_STRIDE
             let ep = SmSys.epoll_create1(0o2000000i32)
@@ -475,7 +418,6 @@ priv fn sm_boot() -> u64 {
             rt_store_u64(c, C_EP, ep.to_u32().to_u64())
             rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
             if sm_ctl(ep.to_u32().to_u64(), 1i32, wake.to_u32().to_u64(), SM_POLLIN, 0u64) != 0i32 { sm_fail(8u64) }
-            if i == 0u64 && sm_ctl(ep.to_u32().to_u64(), 1i32, sigfd.to_u32().to_u64(), SM_POLLIN, 1u64) != 0i32 { sm_fail(9u64) }
         }
     }
     std.rt.atomic_store_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, state, std.sync.Ordering.Release)
@@ -508,8 +450,6 @@ pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
     rt_store_u64(t, T_LIVE, live)
     rt_store_u64(t, T_CELL, if pay >= 8u64 { rt_load_u64(copy, 0u64) } else { 0u64 }) // the outcome box
     rt_store_u64(t, T_FD, T_NO_FD)
-    let forked = sm_count(state, SM_FORKED, 1u64) + 1u64
-    sm_peak(state, SM_LIVE_PEAK, forked - std.rt.atomic_load_at<u64>(state + SM_FINISHED, std.sync.Ordering.SeqCst))
     let turn = sm_count(state, SM_TURN, 1u64)
     let c = state + SM_FIRST_CARRIER + (turn % rt_load_u64(state, SM_CARRIERS)) * C_STRIDE
     sm_enqueue(c, t, C_INBOX)
