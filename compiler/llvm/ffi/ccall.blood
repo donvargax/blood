@@ -1040,7 +1040,7 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let ret_bool = c_ret_is_bool(c, m, memo.abi, dst, cb_fail_dst)
     let meta = CCallMeta { dst, call_id, ret_bool, fallible_strings, struct_ret, target_int_ret, cb_fail_dst, errno, errno_scalar }
     let emit_ctx = CCallEmitCtx { c, m, ret: sig.ret, meta, res }
-    if !task_emit_io(mut out, mut fe, emit_ctx, spec, s) {
+    if !task_emit_io(mut out, mut fe, emit_ctx, spec, s, sig.symbol) {
         c_emit_call_inst(mut out, mut fe, mut memo, emit_ctx, spec, ret_stk)?
     }
     let ceok: str = if fallible_strings { "%ceok_$call_id" } else { "" }

@@ -12,9 +12,8 @@ pub const TLS_SM_TASK: u64 = 496u64
 // state page
 priv const SM_CARRIERS: u64 = 0u64;
 priv const SM_TURN: u64 = 8u64;
-priv const SM_ONE: u64 = 16u64
-priv const SM_IO_JOB: u64 = 24u64
-priv const SM_FIRST_LINE: u64 = 32u64
+priv const SM_IO_JOB: u64 = 16u64
+priv const SM_FIRST_LINE: u64 = 24u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 128u64;
@@ -62,6 +61,8 @@ priv const T_BYTES: u64 = 200u64
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
     fn eventfd(initval: u32, flags: i32) -> i32 = "eventfd";
+    fn eventfd_write(fd: i32, value: u64) -> i32 = "eventfd_write"
+    fn epoll_wait(fd: i32, events: u64, n: i32, ms: i32) -> i32 = "epoll_wait"
     fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll"
     fn recv(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "recv"
     fn send(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "send"
@@ -215,7 +216,7 @@ priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
     rt_store_u64(c, queue + Q_TAIL, t)
     mutex_unlock_raw(c + C_LOCK)
     let wake = rt_load_u64(c, C_WAKE).to_u32().to_i32()
-    let _ = provide { SmSys } { SmSys.write(wake, sm_state() + SM_ONE, 8u64) }
+    let _ = provide { SmSys } { SmSys.eventfd_write(wake, 1) }
 }
 
 @overflow(wrap)
@@ -336,7 +337,6 @@ priv fn sm_boot() -> u64 {
     let n: u64 = provide { std.os.Libc } { std.rt.pool_width() }
     let state = sm_zeroed(SM_FIRST_CARRIER + n * C_STRIDE)
     rt_store_u64(state, SM_CARRIERS, n)
-    rt_store_u64(state, SM_ONE, 1)
     let (io, _, _) = rt_job_parts_fn({ => sm_io_job() })
     rt_store_u64(state, SM_IO_JOB, io)
     provide { SmSys } {

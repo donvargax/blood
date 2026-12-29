@@ -1,0 +1,58 @@
+/// A blocking worker calls the original C function with its staged arguments.
+/// The caller's frame lives through completion, including any output pointers
+/// and string temporaries. Only the pointer to the result area is copied.
+namespace std.rt
+
+/// Layout relative to the pointer the generated worker loads from its packet.
+pub const SM_BLOCK_ERRNO: u64 = 8
+pub const SM_BLOCK_ARGS: u64 = 16
+pub const SM_BLOCK_WORDS: u64 = (TLS_SM_RESULT - TLS_SM_ARGS) / 8
+
+@repr(C) @interior_mut
+priv struct SmRequest {
+    priv live: u64 = 1
+    priv payload: u64 = 0
+    priv result: u64 = 0
+    priv error: u64 = 0
+    priv args: [u64; 6] = [0; 6]
+}
+
+priv fn sm_request_addr(req: SmRequest) -> u64 = @intrinsic("atomic_addr")
+
+priv fn sm_set_errno(err: u32) {
+    if provide { RtSys } { RtSys.errno_location() } is .Some(p) {
+        atomic_store_at<u32>(p.raw(), err, .Relaxed)
+    }
+}
+
+@overflow(wrap)
+priv fn sm_block(code: u64) -> i64 {
+    let req = SmRequest {}
+    let live = sm_request_addr(req)
+    let result = live + 16
+    rt_store_u64(live, 8, result)
+    for i in 0..SM_BLOCK_WORDS {
+        rt_store_u64(result, SM_BLOCK_ARGS + i * 8, tls_get(TLS_SM_ARGS + i * 8))
+    }
+    loop {
+        match blocking_fork(live, code, live + 8, 8) {
+            .Ok => break
+            .Err(.Overloaded) => {
+                // The existing off-pool queue has no room. Yield this task
+                // and retry without making the carrier perform the syscall.
+                let t = tls_get(TLS_SM_TASK)
+                sm_enqueue(rt_load_u64(t, T_CARRIER), t, C_READY)
+                sm_suspend()
+            }
+            .Err(err) => {
+                sm_set_errno(if err is .OutOfMemory { std.os.ENOMEM.to_u32() } else { std.os.EAGAIN.to_u32() })
+                return -1
+            }
+        }
+    }
+    sm_wait_join(live, 0, 1)
+    let value = rt_load_u64(result, 0).to_i64()
+    if value < 0 { sm_set_errno(rt_load_u64(result, SM_BLOCK_ERRNO).to_u32()) }
+    let _ = std.u64.black_box(live)
+    value
+}
