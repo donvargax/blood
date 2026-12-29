@@ -1,5 +1,5 @@
 Package {
     name: "waits"
     entry: "waits.main"
-    ffi: Ffi { symbols: ["signal", "getpid", "kill", "_exit"] }
+    ffi: Ffi { symbols: ["signal", "getpid", "kill", "_exit", "pipe", "poll", "open", "close", "write"] }
 }

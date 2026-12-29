@@ -1,0 +1,76 @@
+/// Linux poll cases use kernel descriptors local to this process. Keep the
+/// actual C calls in the forked task to cover ordinary extern services too.
+namespace waits
+
+priv shareable extern service PollSys {
+    fn pipe(mut pair: std.sys.PipePair) -> i32 = "pipe"
+    fn poll(mut fds: std.os.PollBatch, n: u64, ms: i32) -> i32 = "poll"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn write(fd: i32, mut value: u64, n: u64) -> i64 = "write"
+}
+
+priv fn put_byte(fd: i32) -> bool needs { PollSys } {
+    let byte = 1u64
+    PollSys.write(fd, mut byte, 1) == 1
+}
+
+priv fn poll_case(mode: str) -> bool needs { std.tasks.Tasks, PollSys, std.sys.Clock } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if PollSys.pipe(mut pair) != 0 { return false }
+    defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
+    let read = pair.read
+    let write = pair.write
+    let started = std.sync.Latch.new(1)
+    scope {
+        let task = fork {
+            let fds = std.os.poll_batch(read, std.os.POLLIN)
+            started.count_down()
+            match mode {
+                "poll0" => {
+                    let before = std.sys.Clock.now()
+                    PollSys.poll(mut fds, 0, 20) == 0 && std.sys.Clock.now() - before >= 20_000_000
+                }
+                "poll2" => {
+                    fds.items[1] = fds.items[0]
+                    fds.items[0].fd = write
+                    PollSys.poll(mut fds, 2, 2000) == 1 && fds.items[0].revents == 0 && fds.items[1].revents == std.os.POLLIN
+                }
+                "duplicate" => {
+                    fds.items[1] = fds.items[0]
+                    PollSys.poll(mut fds, 2, -1) == 2 && fds.items[0].revents == std.os.POLLIN && fds.items[1].revents == std.os.POLLIN
+                }
+                "null" => {
+                    let fd = PollSys.open(c"/dev/null", 0)
+                    let before = std.sys.Clock.now()
+                    let file = std.os.poll_batch(fd, 2i16)
+                    let found = PollSys.poll(mut file, 1, 20)
+                    let _ = PollSys.close(fd)
+                    fd >= 0 && found == 0 && std.sys.Clock.now() - before >= 20_000_000
+                }
+                "negative" => {
+                    fds.items[0].fd = -1
+                    let before = std.sys.Clock.now()
+                    PollSys.poll(mut fds, 1, 20) == 0 && fds.items[0].revents == 0 && std.sys.Clock.now() - before >= 20_000_000
+                }
+                "zero" => PollSys.poll(mut fds, 1, 0) == 0 && fds.items[0].revents == 0
+                "ready" => put_byte(write) && PollSys.poll(mut fds, 1, 2000) == 1 && fds.items[0].revents == std.os.POLLIN
+                "error" => {
+                    fds.items[0].fd = 0x7FFF_FFFF
+                    // Invalid descriptor (POLLNVAL), then an invalid count (EINVAL).
+                    PollSys.poll(mut fds, 1, 2000) == 1 && fds.items[0].revents == 0x20i16
+                        && PollSys.poll(mut fds, std.u64.MAX, 20) == -1
+                }
+                "pipe" => PollSys.poll(mut fds, 1, -1) == 1 && fds.items[0].revents == std.os.POLLIN
+                _ => false
+            }
+        }
+        started.wait()
+        let wrote = if mode == "pipe" || mode == "poll2" || mode == "duplicate" {
+            let writer = fork { nap(); put_byte(write) }
+            writer.join_ok()
+        } else { true }
+        let good = task.join_ok()
+        wrote && good
+    }
+}
