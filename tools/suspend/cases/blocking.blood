@@ -1,0 +1,82 @@
+namespace waits
+
+priv shareable extern service WaitSys {
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn epoll_create(flags: i32) -> i32 = "epoll_create1"
+    fn epoll_add(ep: i32, op: i32, fd: i32, ev: std.os.EpollEntry) -> i32 = "epoll_ctl"
+    fn epoll_wait(ep: i32, mut events: std.os.EpollEvents, n: i32, ms: i32) -> i32 = "epoll_wait"
+}
+
+/// Write to the FIFO itself. Fs.write replaces a file by atomic rename.
+priv fn write_fifo(path: str) -> bool needs { PollSys, WaitSys, std.mem.Arena } {
+    let cpath: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
+    let .Some(name) = cpath else { return false }
+    let fd = PollSys.open(name, 1)
+    if fd < 0 { return false }
+    let sent = WaitSys.write(fd, b"ok")
+    PollSys.close(fd) == 0 && sent == 2
+}
+
+/// Both opening the FIFO and reading it can wait. No writer exists when the
+/// first task starts. Only its sibling can let it proceed.
+priv fn fifo() -> bool needs { std.tasks.Tasks, std.sys.Fs, WaitSys, PollSys, std.os.Libc, std.mem.Arena } {
+    let root: Option<str> = try std.os.temp_dir("/tmp", "blood_fifo")
+    let .Some(dir) = root else { return false }
+    defer { let _ = try std.os.remove_all(dir) }
+    let path = std.path.join(dir, "fifo")
+    let cpath: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
+    let .Some(name) = cpath else { return false }
+    if WaitSys.mkfifo(name, 0o600) != 0 { return false }
+    let started = std.sync.Latch.new(1)
+    scope {
+        let reader = fork {
+            nap()
+            started.count_down()
+            let bytes: Option<str> = try std.sys.Fs.read_text(path)
+            bytes == .Some("ok")
+        }
+        started.wait()
+        let writer = fork {
+            nap()
+            provide { std.mem.Arena } { write_fifo(path) }
+        }
+        let read = reader.join_ok()
+        let wrote = writer.join_ok()
+        read && wrote
+    }
+}
+
+priv fn raw_wait(mode: str) -> bool needs { std.tasks.Tasks, PollSys, WaitSys } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if PollSys.pipe(mut pair) != 0 { return false }
+    defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
+    let read = pair.read
+    let write = pair.write
+    let started = std.sync.Latch.new(1)
+    scope {
+        let waiter = fork {
+            started.count_down()
+            if mode == "epoll" {
+                let ep = WaitSys.epoll_create(0)
+                let entry = std.os.ep_entry_for(.X86_64, 1, 42)
+                let ready = WaitSys.epoll_add(ep, 1, read, entry) == 0
+                let events = std.os.EpollEvents { words: [0; 256] }
+                let found = WaitSys.epoll_wait(ep, mut events, 1, 2000)
+                let _ = PollSys.close(ep)
+                ready && found == 1 && std.os.ep_event_data(events, std.os.epoll_layout(.X86_64), 0) == 42
+            } else {
+                let bytes: [u8; 1] = [0]
+                let n: Option<i64> = try WaitSys.read(read, mut bytes)
+                let err = try WaitSys.read(-1, mut bytes)
+                n == .Some(1) && bytes[0] == 1 && err is .Err(e) && e.code == std.os.EBADF
+            }
+        }
+        started.wait()
+        let writer = fork { nap(); put_byte(write) }
+        let read_ok = waiter.join_ok()
+        let wrote = writer.join_ok()
+        read_ok && wrote
+    }
+}

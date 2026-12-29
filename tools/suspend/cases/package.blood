@@ -1,5 +1,10 @@
 Package {
     name: "waits"
     entry: "waits.main"
-    ffi: Ffi { symbols: ["signal", "getpid", "kill", "_exit", "pipe", "poll", "open", "close", "write"] }
+    ffi: Ffi {
+        symbols: [
+            "_exit", "close", "epoll_create1", "epoll_ctl", "epoll_wait", "getpid",
+            "kill", "mkfifo", "open", "pipe", "poll", "read", "signal", "write",
+        ]
+    }
 }
