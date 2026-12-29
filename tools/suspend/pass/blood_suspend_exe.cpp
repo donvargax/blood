@@ -6,7 +6,7 @@
 //     body, and if so hands it to the run loop instead of the pool.
 // The original bodies stay for blocking callers (main, the runtime).
 //
-// The run loop is runtime/smloop.blood, written in Blood: this pass fills its stubs and calls its wait
+// The run loop is std/rt/smloop.blood, written in Blood: this pass fills its stubs and calls its wait
 // functions. The pass also still carries its side of an earlier comparison loop written in C (the
 // "C first proof", `smrt_*` and `blood_sm_*` below), used only when smloop.blood is not in the module.
 // That C loop is not part of this repository.

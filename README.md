@@ -1,3 +1,145 @@
+# Experiment: forked tasks as state machines (`suspend` branch)
+
+This branch is an experiment on top of Blood v0.0.25 (`427981f4`). It is not part of Blood, not a
+release, and not ready for real use. Read [what does not work](#what-does-not-work) first: some
+programs that run fine on stock Blood hang here.
+
+A plain Blood program forks tasks. Stock Blood gives each waiting task an OS thread. Here a link-time
+pass turns a forked task that waits in `recv`, `send`, `poll` or `sleep` into a state machine, and a
+run loop written in Blood resumes many of them on one thread per CPU. Your program does not change.
+
+With Myaku's demo web server, unchanged, stock Blood 0.0.25 served 254 of 10,000 clients and this
+branch served all 10,000. [Numbers below](#measured).
+
+## Run it
+
+Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`, `llvm-config`), `g++`,
+and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repository.
+
+```sh
+git clone -b suspend "$REPO" blood-experiment
+cd blood-experiment
+
+# the stock 0.0.25 release, which builds this tree's compiler and is the comparison
+mkdir -p build/stock
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.25/SHA256SUMS.txt
+(cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
+tar -xzf build/blood-0.0.25-linux-x86_64.tar.gz -C build/stock
+
+# the tool, then the compiler, its std store and the link pass
+(cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
+./build/suspend setup
+
+# the demo, stock and with the pass, then 10,000 clients for 10 s, 3 runs each, taking turns
+./build/suspend demo
+ulimit -n "$(ulimit -Hn)"
+./build/suspend compare 10000 10 3
+
+# a program of your own
+./build/suspend build tools/suspend/join jointest.main build/join
+./build/join 5000
+```
+
+For your own program: `./build/suspend build PACKAGE_DIR module.main OUTPUT`, from this directory.
+It builds at full LTO from an empty cache and writes what the pass converted to `OUTPUT.pass`. If that
+file says `no forked job reaches a wait`, nothing changed. Port 8080 must be free for `compare`.
+
+## Measured
+
+`load http 127.0.0.1:8080 10000 10` (10,000 clients for 10 s, the demo taking 50 ms a request), three
+runs each, stock and this branch taking turns, measured with the sources of
+`ff1dbef38`; after it only this file and one comment in the pass changed. Machine: 16-CPU x86-64 (8 cores), Linux under WSL2, LLVM 23.1.4. Server and load tool were both
+limited to 10 CPUs (5 cores, `taskset -c 0-5,12-15`); the 1-minute load was 1.3 to 4.5 before each run.
+Expect other rates elsewhere: an earlier set with the other 6 CPUs fully busy gave this branch 98,000
+to 108,000 requests/s.
+
+| | stock 0.0.25 | this branch |
+|---|---|---|
+| clients served, of 10,000 | 254, 254, 254 | 10,000, 10,000, 10,000 |
+| errors | 525, 528, 529 | 0, 0, 0 |
+| requests/s | 4,989, 4,987, 5,020 | 176,645, 174,646, 175,398 |
+| median latency | 50.3 to 50.4 ms | 54.2 to 54.4 ms |
+| 99th percentile latency | 52 ms | 81 to 94 ms |
+| server threads | 255 | 11 |
+| server resident memory | 10 to 11 MB | 28 MB |
+
+Stock's latency is that of the 254 clients it serves; the rest wait and fail.
+
+## What does not work
+
+Each row was run as a plain executable, on this branch and on stock 0.0.25. "Converted" means a task
+the pass turned into a state machine. A "carrier" is one of the loop's threads; there are as many as
+the pool is wide (`BLOOD_THREADS`, or one per CPU). The poll, pool-only, work-stealing and arena
+points also come from reading `std/rt/smloop.blood` and the pass.
+
+| case | stock 0.0.25 | this branch |
+|---|---|---|
+| a converted task forks a task and joins it, 1 carrier | finishes | **hangs** |
+| 100 tasks each fork one task and join it, 10 carriers | finishes | **hangs** |
+| converted task waits on a channel with no time limit, 1 carrier | finishes | **hangs** |
+| the same with a mutex held by a sleeping task, 1 carrier | finishes | traps as a deadlock, exit 101 |
+| the channel and mutex cases at 10 carriers, two tasks | finish | finish (they happened to land on different carriers; no guarantee) |
+| SIGTERM while a carrier is stuck like that | process ends | **signal is ignored**; only SIGKILL ends it |
+| SIGTERM otherwise, after the first converted fork | ends, exit 143 | prints the loop's counters and exits 143; your own SIGTERM handling does not run |
+| `cancel` of a task in a 2 s `sleep` | sleep ends at once | sleeps the full 2 s, then reports cancelled |
+| reading a file (a FIFO) inside a converted task, 1 carrier | other task runs meanwhile | blocks the carrier and every task on it |
+| `poll` that would wait, with 0 or 2 descriptors | returns | **process exits 70** |
+| `poll` that would wait, on a descriptor `epoll` cannot watch (`/dev/null`) | returns | **process exits 70** |
+| `poll` with zero timeout, a ready descriptor or an error; one pipe that would wait | returns | same as stock |
+| a task queued behind one that computes for 1.5 s, 2 threads | runs at once | waits 1.5 s: no work stealing |
+| 200 sleeping `std.sys.Thread`s | 201 threads | 201 threads: only `fork` jobs on the pool are converted |
+| 200 sleeping `fork` jobs | 202 threads | 11 threads |
+| division by zero in a task | process exits 101 | same: nothing new here |
+| arena blocks held across a `sleep`, 200 tasks, 20 rounds | no wrong values | no wrong values seen. The loop does nothing about per-task arenas, so this is not shown to be safe |
+
+A task whose only wait is one the pass does not know (a channel or a join with no `recv`, `send`,
+`poll` or `sleep`) is not converted and runs on the pool as before. `accept`, `connect`, file reads,
+`epoll_wait` and every other blocking call hold the carrier. Ordinary calls from `main` are untouched.
+
+## The changes
+
+| commit | what it does |
+|---|---|
+| `c897c4862` | `std.rt`: `pool_fork` hands a job with a resumable body to the new loop in `std/rt/smloop.blood` (carriers, `epoll`, timers, joining) |
+| `e675444de` | the link pass that finds which tasks can wait and builds their state machines, and the licence for these changes |
+| `ff1dbef38` | `tools/suspend`: the `suspend` tool (setup, build, demo, compare), written in Blood, and a small example |
+| this README | the description, plus one corrected path in the pass's comment |
+
+No compiler source changes: the compiler is built from this tree, and only `std` differs from
+v0.0.25. The pass is C++ (`tools/suspend/pass/`), loaded by the linker. It also still holds its side
+of an earlier run loop written in C, which is not included and is not used. Library builds
+(`--cdylib`) are not covered.
+
+## Numbers and settings
+
+None of these was asked for by a user of Blood; agents chose or copied them. Change what you like.
+
+- Carriers: the pool's width (Blood's own setting and its own maximum of 4096).
+- Up to 256 events are taken per `epoll_wait`; the rest come on the next turn.
+- Each carrier's timer list starts with room for 256 and doubles.
+- A converted `poll` handles one descriptor (see the table).
+- The loop exits with status 70 when it cannot go on (no memory, `epoll` refused, an unsupported
+  `poll`), and 143 on SIGTERM.
+- `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
+  README's inputs are 10,000 clients, 10 seconds, 3 runs.
+- Myaku's load tool gives up connecting after 4 s and dials with 256 workers; the demo server takes
+  50 ms per request.
+- The pass is compiled with `-O2`.
+- Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
+  as above: at 1024 an earlier run stopped at 988 tasks.
+
+## Licences
+
+Blood is MIT, copyright Anomaly: [LICENSE](LICENSE), unchanged. The changes on this branch are MIT:
+[LICENSE-suspend](LICENSE-suspend). The demo is [Myaku](https://github.com/NathanFlurry/myaku)'s,
+fetched at `d9e981a` and not copied here; its MIT notice is in
+[tools/suspend/LICENSE-myaku](tools/suspend/LICENSE-myaku).
+
+---
+
+Blood's own README follows.
+
 <div align="center">
 
 <img src="docs/assets/blood.svg" alt="Blood" width="320">
