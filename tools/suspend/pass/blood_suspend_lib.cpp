@@ -1,5 +1,5 @@
 // blood-suspend for libraries: the compiler's choice between a plain call and a pausing state
-// machine. Plain executables have their own pass, blood_suspend_exe.cpp.
+// machine. The Blood compiler lowers plain executables directly.
 //
 // The host is the program that loads the library. It provides the `blood_sm_*` functions the pass
 // calls (all weak, so a library also loads without them): tools/suspend/libdemo/shim has the few a

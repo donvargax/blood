@@ -1,23 +1,18 @@
-# Experiment: forked tasks as state machines (`suspend` branch)
+# Experiment with forked tasks as state machines
 
-This branch is an experiment on top of Blood v0.0.25 (`427981f4`). It is not part of Blood, not a
-release, and not ready for real use. Read [what does not work](#what-does-not-work) first: some
-programs that run fine on stock Blood hang here.
-
-A plain Blood program forks tasks. Stock Blood gives each waiting task an OS thread. Here a link-time
-pass turns a forked task that waits in `recv`, `send`, `poll` or `sleep` into a state machine, and a
-run loop written in Blood resumes many of them on one thread per CPU. Your program does not change.
-
-With Myaku's demo web server, unchanged, stock Blood 0.0.25 served 254 of 10,000 clients and this
-branch served all 10,000. [Numbers below](#measured).
+This fork of Blood v0.0.25 targets x86-64 Linux. Blood's compiler determines which
+calls can park a pool task and emits LLVM coroutine states for those calls. The run
+loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames.
+The source of the program stays the same. The tables below record the starting
+point of the experiment and will be updated as the cases are rerun.
 
 ## Run it
 
-Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`, `llvm-config`), `g++`,
+Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`),
 and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repository.
 
 ```sh
-git clone -b suspend "$REPO" blood-experiment
+git clone "$REPO" blood-experiment
 cd blood-experiment
 
 # the stock 0.0.25 release, which builds this tree's compiler and is the comparison
@@ -27,11 +22,11 @@ curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/downl
 (cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
 tar -xzf build/blood-0.0.25-linux-x86_64.tar.gz -C build/stock
 
-# the tool, then the compiler, its std store and the link pass
+# the tool, then the compiler and its std store
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
 ./build/suspend setup
 
-# the demo, stock and with the pass, then 10,000 clients for 10 s, 3 runs each, taking turns
+# the demo, stock and with the fork, then 10,000 clients for 10 s, 3 runs each, taking turns
 ./build/suspend demo
 ulimit -n "$(ulimit -Hn)"
 ./build/suspend compare 10000 10 3
@@ -41,11 +36,12 @@ ulimit -n "$(ulimit -Hn)"
 ./build/join 5000
 ```
 
-For your own program: `./build/suspend build PACKAGE_DIR module.main OUTPUT`, from this directory.
-It builds at full LTO from an empty cache and writes what the pass converted to `OUTPUT.pass`. If that
-file says `no forked job reaches a wait`, nothing changed. Port 8080 must be free for `compare`.
+For your own program, run `./build/suspend build PACKAGE_DIR module.main OUTPUT`
+from this directory. This invokes the normal release build of `build/fork/blood`.
+Port 8080 must be free for `compare`. The separate `libdemo` experiment still builds
+a library plugin and needs `g++` and `llvm-config`.
 
-## Measured
+## Measured on the earlier link pass
 
 `load http 127.0.0.1:8080 10000 10` (10,000 clients for 10 s, the demo taking 50 ms a request), three
 runs each, stock and this branch taking turns, measured with the sources of
@@ -66,7 +62,7 @@ to 108,000 requests/s.
 
 Stock's latency is that of the 254 clients it serves; the rest wait and fail.
 
-## What does not work
+## What does not work on the earlier link pass
 
 Each row was run as a plain executable, on this branch and on stock 0.0.25. "Converted" means a task
 the pass turned into a state machine. A "carrier" is one of the loop's threads; there are as many as
@@ -99,17 +95,11 @@ A task whose only wait is one the pass does not know (a channel or a join with n
 
 ## The changes
 
-| commit | what it does |
-|---|---|
-| `c897c4862` | `std.rt`: `pool_fork` hands a job with a resumable body to the new loop in `std/rt/smloop.blood` (carriers, `epoll`, timers, joining) |
-| `e675444de` | the link pass that finds which tasks can wait and builds their state machines, and the licence for these changes |
-| `ff1dbef38` | `tools/suspend`: the `suspend` tool (setup, build, demo, compare), written in Blood, and a small example |
-| this README | the description, plus one corrected path in the pass's comment |
-
-No compiler source changes: the compiler is built from this tree, and only `std` differs from
-v0.0.25. The pass is C++ (`tools/suspend/pass/`), loaded by the linker. It also still holds its side
-of an earlier run loop written in C, which is not included and is not used. Library builds
-(`--cdylib`) are not covered.
+The executable path uses Blood's closed call graph and existing LLVM unit emitter.
+The compiler emits the calls to save, suspend, resume and free each frame. The
+carrier keeps the task's arena, scope, cancellation context and lock ownership
+with the task. Wait registration and notification use the address of the same word
+as the native wait. New jobs and wakeups have separate queues on each carrier.
 
 ## Numbers and settings
 
@@ -125,7 +115,7 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers; the demo server takes
   50 ms per request.
-- The pass is compiled with `-O2`.
+- The optional library plugin is compiled with `-O2`.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.
 
