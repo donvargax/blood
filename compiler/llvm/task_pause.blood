@@ -41,14 +41,7 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     inst_push(mut out, fe, "  %task_tls = $tls")
     inst_push(mut out, fe, "  %task_state = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_STATE_OFF")
     inst_push(mut out, fe, "  %task_top = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_END_OFF")
-    // An ordinary caller (including an off-pool job) never consumes a TLS
-    // result. Keep its TLS tail pristine even when the callee can suspend.
-    inst_push(mut out, fe, "  %task_current = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_TASK}")
-    inst_push(mut out, fe, "  %task_active = load i64, ptr %task_current, align 8")
-    inst_push(mut out, fe, "  %task_direct = icmp eq i64 %task_active, 0")
-    inst_push(mut out, fe, "  %task_local = alloca [$REG_AGGREGATE_BYTES x i8], align 8")
-    inst_push(mut out, fe, "  %task_shared = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
-    inst_push(mut out, fe, "  %task_result = select i1 %task_direct, ptr %task_local, ptr %task_shared")
+    inst_push(mut out, fe, "  %task_result = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
 }
 
 /// A normal call returns through the existing fastcc ABI. A parking call publishes
@@ -136,4 +129,54 @@ priv fn task_job_entry() -> str {
     out.push("  call void @llvm.coro.resume(ptr %frame)\n  ret void\nstart:\n")
     out.push("  %arg = inttoptr i64 %env to ptr\n  %value = call fastcc i8 %frame(ptr %arg)\n  ret void\njob:\n")
     out
+}
+
+/// Keep native callers' locals on their thread's stack. Both bodies use the
+/// same function ABI and BIR, including indirect calls and the original sret
+/// pointer. Only the task entry can return early with a parked frame.
+priv fn task_emit_bodies(
+    mut e: Emit,
+    mut run: FnEmit,
+    m: BirModule,
+    move task: IrFnDef,
+    ret_sig: str,
+    mut bodies: Vec<EmitRow>,
+) fails { BodyGap } {
+    let sret_ty = llvm_sret_ty(m, mut e.memo, run.ctx.abi.ret)
+    let attrs = if run.ctx.f.inline_never { "noinline " } else { "" }
+    let head = ir_fn_head(run.ctx.abi, sret_ty, task.sym, run.linkage, attrs, "")
+    head.ret = ret_sig.clone()
+    let paused = std.mem.replace<Vec<u32>>(mut run.ctx.pause_defs, [])
+    run.precomputed_cycles = .Some(run.state.cycles.clone())
+    let direct = emit_function(mut e, mut run, m)?
+    run.ctx.pause_defs = move paused
+    direct.ret = ret_sig.clone()
+    direct.sym = suffix_llvm_sym(head.sym, ".direct")
+    direct.linkage = .Internal
+    direct.attr_group = task.attr_group
+    task.ret = ret_sig.clone()
+    task.sym = suffix_llvm_sym(head.sym, ".task")
+    task.linkage = .Internal
+    let args = render_abi_params_at(run.ctx.abi, .Definition, .Call, sret_ty)
+    let joined = ""
+    push_join(mut joined, args)
+    let rty = render_ret_abi(run.ctx.abi.ret)
+    let tls = rt_tls_addr_call(run.ctx.rt_mode, run.ctx.target, rt_singleton(.Tls).sym)
+    let body = "  %tls = $tls\n"
+    body.push("  %current = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_TASK}\n")
+    body.push("  %task = load i64, ptr %current, align 8\n  %plain = icmp eq i64 %task, 0\n")
+    body.push("  br i1 %plain, label %native, label %resumable\n")
+    for (label, sym) in [("native", direct.sym.clone()), ("resumable", task.sym.clone())] {
+        body.push("$label:\n")
+        if rty == "void" {
+            body.push("  tail call fastcc void $sym($joined)\n  ret void\n")
+        } else {
+            body.push("  %answer_$label = tail call fastcc $rty $sym($joined)\n  ret $rty %answer_$label\n")
+        }
+    }
+    body.push("}\n")
+    head.body = move body
+    bodies.push(fn_def_row(move head))
+    bodies.push(fn_def_row(move direct))
+    bodies.push(fn_def_row(move task))
 }

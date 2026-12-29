@@ -357,10 +357,15 @@ priv fn emit_unit_body_in(
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
     let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
-    let clmul_attr = push_clmul_unit_bodies(
-        mut e, mut run, m, move body_def, ret_sig, run_linkage,
-        cdec.all_twins, move clmul_action, mut bodies,
-    )?
+    let clmul_attr = if run.ctx.pause_defs.len() != 0 {
+        task_emit_bodies(mut e, mut run, m, move body_def, ret_sig, mut bodies)?
+        ClmulAttributeNeed.None
+    } else {
+        push_clmul_unit_bodies(
+            mut e, mut run, m, move body_def, ret_sig, run_linkage,
+            cdec.all_twins, move clmul_action, mut bodies,
+        )?
+    }
     if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?

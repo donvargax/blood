@@ -15,7 +15,8 @@ test "only surviving task calls produce resumable frames and affect the unit key
     assert ir.contains("call ptr @llvm.coro.free")
     assert ir.contains("call void @llvm.coro.end")
     assert ir.contains("phi i8")
-    assert ir.contains("select i1 %task_direct, ptr %task_local, ptr %task_shared")
+    assert ir.contains("br i1 %plain, label %native, label %resumable")
+    assert ir.contains(".direct(") && ir.contains(".task(")
     let leaf = fixture_unit_input(wire, 2, .Off, false)?
     leaf.pause_defs = [2]
     assert !emit_fn_unit(leaf)?.contains("presplitcoroutine")
