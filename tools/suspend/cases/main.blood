@@ -196,6 +196,7 @@ priv fn run_case(name: str) -> u8
         "arena" => arenas(),
         "clock" => clock_wait(),
         "steal" => steal(),
+        "wave" => wave(5000),
         "divide" => divide(),
         "term" | "stuck" | "handler" => signal_case(name),
         "poll0" | "negative" | "poll2" | "duplicate" | "null" | "zero" | "ready" | "error" | "pipe" => poll_case(name),

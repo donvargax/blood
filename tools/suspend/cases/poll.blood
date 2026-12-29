@@ -74,3 +74,35 @@ priv fn poll_case(mode: str) -> bool needs { std.tasks.Tasks, PollSys, std.sys.C
         wrote && good
     }
 }
+
+/// Queue a burst of waits on the same descriptor. The last job releases
+/// them all by writing one byte, which none of the pollers consumes.
+priv fn wave(n: u64) -> bool needs { std.tasks.Tasks, PollSys, std.sys.Clock, std.sys.Stdio } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if PollSys.pipe(mut pair) != 0 { return false }
+    defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
+    let read = pair.read
+    let write = pair.write
+    let start = std.sys.Clock.now()
+    let ok = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..n {
+            jobs.push_linear(fork {
+                let batch = std.os.poll_batch(read, std.os.POLLIN)
+                PollSys.poll(mut batch, 1, -1) == 1 && batch.items[0].revents == std.os.POLLIN
+            })
+        }
+        let last = fork {
+            let elapsed = std.sys.Clock.now() - start
+            let wrote = put_byte(write)
+            (wrote, elapsed)
+        }
+        let (pass, elapsed) = last.join_ok()
+        std.sys.Stdio.eprintln("last_queued_ns=$elapsed")
+        for job in move jobs { if !job.join_ok() { pass = false } }
+        pass
+    }
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("all_done_ns=$elapsed")
+    ok
+}

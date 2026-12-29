@@ -20,7 +20,8 @@ priv const SM_CARRIERS: u64 = 0u64;
 priv const SM_TURN: u64 = 8u64;
 priv const SM_IO_JOB: u64 = 16u64
 priv const SM_JOBS: u64 = 24u64
-priv const SM_FIRST_LINE: u64 = 32u64
+priv const SM_QUEUED: u64 = 32u64
+priv const SM_FIRST_LINE: u64 = 40u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 128u64;
@@ -242,6 +243,7 @@ priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
     let tail = rt_load_u64(c, queue + Q_TAIL)
     if tail == 0 { rt_store_u64(c, queue, t) } else { rt_store_u64(tail, T_NEXT, t) }
     rt_store_u64(c, queue + Q_TAIL, t)
+    if queue == C_INBOX { let _ = sm_count(sm_state(), SM_QUEUED, 1) }
     mutex_unlock_raw(c + C_LOCK)
     // Only the original carrier may touch a suspended frame. Any idle
     // carrier may claim a newly submitted job, even if its owner is busy.
@@ -284,7 +286,10 @@ priv fn sm_steal(state: u64, c: u64) -> u64 {
     for i in 0..n {
         let at = first + ((owner + i) % n) * C_STRIDE
         let job = sm_take(at, C_INBOX)
-        if job != 0 { return job }
+        if job != 0 {
+            let _ = atomic_fetch_sub_at<u64>(state + SM_QUEUED, 1, .SeqCst)
+            return job
+        }
     }
     sm_ring(jobs)
     0
@@ -386,8 +391,15 @@ pub fn sm_carrier(c: u64) -> u64 {
             sm_wake(c, t)
             t = next
         }
-        let job = sm_steal(state, c)
-        if job != 0 { sm_run(c, job) }
+        // Admit a snapshot of the backlog per turn. Polling the entire
+        // watch list once per arrival starves new clients under load.
+        // A stream of new forks cannot extend the turn indefinitely.
+        let queued = atomic_load_at<u64>(state + SM_QUEUED, .Acquire)
+        for _ in 0..queued {
+            let job = sm_steal(state, c)
+            if job == 0 { break }
+            sm_run(c, job)
+        }
     }
     0u64
 }

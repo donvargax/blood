@@ -48,7 +48,7 @@ priv fn check_waits(seconds: str) needs { std.sys.Fs, std.sys.Process, std.sys.S
         "join", "fan", "channel", "mutex", "semaphore", "latch", "barrier", "flag",
         "term", "stuck", "handler", "cancel", "fifo", "read", "readers", "immediate", "threadjoin", "clock",
         "poll0", "poll2", "negative", "duplicate", "null", "zero", "ready", "error",
-        "pipe", "epoll", "steal", "threads", "forks", "divide", "arena",
+        "pipe", "epoll", "wave", "steal", "threads", "forks", "divide", "arena",
     ]
     let failed = 0u64
     for arm in ["stock", "fork"] {
