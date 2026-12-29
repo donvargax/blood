@@ -1,12 +1,19 @@
-# Experiment: forked tasks as state machines (`suspend` branch)
+# Experiment: waits that pause (`suspend` branch)
 
 This branch is an experiment on top of Blood v0.0.25 (`427981f4`). It is not part of Blood, not a
 release, and not ready for real use. Read [what does not work](#what-does-not-work) first: some
 programs that run fine on stock Blood hang here.
 
-A plain Blood program forks tasks. Stock Blood gives each waiting task an OS thread. Here a link-time
-pass turns a forked task that waits in `recv`, `send`, `poll` or `sleep` into a state machine, and a
-run loop written in Blood resumes many of them on one thread per CPU. Your program does not change.
+Stock Blood gives each waiting task an OS thread. Here a link-time pass turns code that waits into a
+state machine, so a waiting call gives its thread back. Your code does not change. There are two passes:
+
+- **Programs.** A forked task that waits in `recv`, `send`, `poll` or `sleep` is resumed by a run loop
+  written in Blood, many tasks on one thread per CPU.
+- **Libraries** (`--emit cdylib`). An export that reaches a wait returns with the call pending, and the
+  program that loaded the library resumes it. See [libraries](#libraries).
+
+The branch also changes the compiler for programs that hold such libraries, and has a
+[Dockerfile](#image) for an image of the result.
 
 With Myaku's demo web server, unchanged, stock Blood 0.0.25 served 254 of 10,000 clients and this
 branch served all 10,000. [Numbers below](#measured).
@@ -14,7 +21,7 @@ branch served all 10,000. [Numbers below](#measured).
 ## Run it
 
 Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`, `llvm-config`), `g++`,
-and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repository.
+and Go 1.27 for the demo's load tool (not for `libdemo`). Set `REPO` to where you got this repository.
 
 ```sh
 git clone -b suspend "$REPO" blood-experiment
@@ -27,7 +34,7 @@ curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/downl
 (cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
 tar -xzf build/blood-0.0.25-linux-x86_64.tar.gz -C build/stock
 
-# the tool, then the compiler, its std store and the link pass
+# the tool, then the compiler, its std store and the two link passes (about 10 minutes, 9 GiB of memory)
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
 ./build/suspend setup
 
@@ -39,13 +46,64 @@ ulimit -n "$(ulimit -Hn)"
 # a program of your own
 ./build/suspend build tools/suspend/join jointest.main build/join
 ./build/join 5000
+
+# a library whose wait pauses, and the host that resumes it
+./build/suspend libdemo
 ```
 
 For your own program: `./build/suspend build PACKAGE_DIR module.main OUTPUT`, from this directory.
 It builds at full LTO from an empty cache and writes what the pass converted to `OUTPUT.pass`. If that
 file says `no forked job reaches a wait`, nothing changed. Port 8080 must be free for `compare`.
 
+## Libraries
+
+`./build/suspend libdemo` builds [`tools/suspend/libdemo/app`](tools/suspend/libdemo/app/main.blood),
+a library with one export that waits in `poll`, and runs [`host.c`](tools/suspend/libdemo/host.c) on it.
+The host calls the export twice on one thread. Both calls return pending, and the second, shorter one
+ends first:
+
+```text
+A (300 ms): returned at 0 ms, pending
+B (100 ms): returned at 0 ms, pending
+B: resumed, answered 200 at 100 ms
+A: resumed, answered 600 at 300 ms
+```
+
+The pass is [`blood_suspend_lib.cpp`](tools/suspend/pass/blood_suspend_lib.cpp). A compiler loads it
+on every release `--emit cdylib` link when `blood_suspend.so` is in its own folder, which `setup` does.
+Without that file it makes plain libraries. `blood_sm_path()` in a built library answers 1 when the
+pass made a state machine.
+
+The host provides the `blood_sm_*` functions the pass calls: which call is running, where its result
+goes, and, for each wait, whether to pause. The demo has only what one waiting export needs. The pass
+says what the rest do. Overlapping requests through one export need more: a `std` or server package
+that hands each request to a function named `http.host_call_*`. **This repository's `std` and `pkg/http`
+do not**, so `http.serve` here does not take requests from a host.
+
+## Image
+
+```sh
+docker build -f tools/suspend/Dockerfile -t blood-suspend .
+```
+
+`/opt/blood-suspend` in it holds `blood`, `blood_suspend.so` beside it, `share`, `std-store`, the
+licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
+the compiler. It is built for x86-64 with Ubuntu 24.04's LLVM 20: link with the same one, because lld
+loads the pass. No image is published.
+
+## A server that keeps the source
+
+`blood --truth-serve STORE ROOT DB` keeps a program in a store, one record per top-level item, and holds
+its source in memory. It takes edits on stdin, checks the whole program and records a change only when
+it passes. `try` checks a change and runs the tests you name without recording it. The protocol is
+described at the head of [`compiler/drive/truth/serve.blood`](compiler/drive/truth/serve.blood). It
+also makes `check` faster after an edit that adds names. It has no limit on memory or time, and a stale
+write is noticed only when the same definition changed. Its end-to-end scenarios belong to the program
+that uses it and are not in this repository.
+
 ## Measured
+
+These numbers are from before the compiler changes below, so their binaries have no loop checks.
 
 `load http 127.0.0.1:8080 10000 10` (10,000 clients for 10 s, the demo taking 50 ms a request), three
 runs each, stock and this branch taking turns, measured with the sources of
@@ -67,6 +125,23 @@ to 108,000 requests/s.
 Stock's latency is that of the 254 clients it serves; the rest wait and fail.
 
 ## What does not work
+
+### Libraries and the compiler changes
+
+- **Loop checks are compiled into every program**, not only libraries: each loop back-edge outside
+  `std.rt`, `std.sync`, `std.tasks` and `std.sys` reads a per-thread word that only an embedding host
+  sets, and such a function loses its memory attributes. What this costs was not measured.
+- A release `--emit cdylib` links at full LTO, where stock Blood uses ThinLTO.
+- In a library the pass knows `poll`, `epoll_wait`, `epoll_pwait2`, `fsync`, `fdatasync`,
+  `std.sync.WaitFlag.wait_timeout` and a host marker (`blood_host_park`). `std.tasks.sleep` does **not**
+  pause with this repository's `std`, and neither do `recv`, `send`, `connect`, `accept` or file reads:
+  they hold the thread. So do waits inside `std.rt` and `std.sync`.
+- A function that waits and is passed as a value may keep the thread; the link prints a
+  `blood-suspend: warning:` line when it can tell.
+- A link fails when the exports reach more than one waiting call, or a variadic function waits.
+- Only x86-64 Linux was tried.
+
+### Programs
 
 Each row was run as a plain executable, on this branch and on stock 0.0.25. "Converted" means a task
 the pass turned into a state machine. A "carrier" is one of the loop's threads; there are as many as
@@ -99,17 +174,26 @@ A task whose only wait is one the pass does not know (a channel or a join with n
 
 ## The changes
 
+On top of v0.0.25, oldest first:
+
 | commit | what it does |
 |---|---|
 | `c897c4862` | `std.rt`: `pool_fork` hands a job with a resumable body to the new loop in `std/rt/smloop.blood` (carriers, `epoll`, timers, joining) |
 | `e675444de` | the link pass that finds which tasks can wait and builds their state machines, and the licence for these changes |
 | `ff1dbef38` | `tools/suspend`: the `suspend` tool (setup, build, demo, compare), written in Blood, and a small example |
-| this README | the description, plus one corrected path in the pass's comment |
+| `3ccac2020` | this description, and one corrected path in the pass's comment |
+| `333320520` | compiler: `--truth-serve`, the server that keeps a program in a store |
+| `927ad3664` | compiler: edits that add names no longer restage the whole program |
+| `7baac0af5` | compiler: that quick path reads source held in memory |
+| `31149fa4f` | compiler: `try` an edit and its tests without recording it; `package.blood` admits `setenv` and `unsetenv` |
+| `7ce93f84d` | compiler: a CPU-budget check in app loops, and the `blood_cpu_flag_addr` export |
+| `d24ea0112` | compiler: release libraries link at full LTO and load `blood_suspend.so` from the compiler's folder; the `blood_sm_path` export |
+| `85c2fe3fe` | the library pass, its demo, and `setup` building it |
+| `e0cefee49` | the image |
 
-No compiler source changes: the compiler is built from this tree, and only `std` differs from
-v0.0.25. The pass is C++ (`tools/suspend/pass/`), loaded by the linker. It also still holds its side
-of an earlier run loop written in C, which is not included and is not used. Library builds
-(`--cdylib`) are not covered.
+`std` differs from v0.0.25 only by the run loop for programs. The passes are C++
+(`tools/suspend/pass/`), loaded by the linker. The program pass also still holds its side of an earlier
+run loop written in C, which is not included and is not used.
 
 ## Numbers and settings
 
@@ -125,7 +209,8 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers; the demo server takes
   50 ms per request.
-- The pass is compiled with `-O2`.
+- The passes are compiled with `-O2`.
+- `libdemo` waits 300 ms and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.
 
