@@ -1,0 +1,23 @@
+/// `join N`: forks N tasks that each sleep 100 ms, joins them all, then does it again.
+namespace jointest
+
+fn work(total: std.sync.Atomic<u64>) needs { std.sys.Clock, std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(100))
+    let _ = total.fetch_add(1u64, std.sync.Ordering.SeqCst)
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let n = std.num.parse_u64(args[0]) ?? 64u64
+        let total = std.sync.Atomic.new(0u64)
+        for round: u64 in 0..3u64 {
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i: u64 in 0..n { tasks.push_linear(fork { work(total) }) }
+                for task in move tasks { task.join_ok() }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("round $round total=${total.load(std.sync.Ordering.SeqCst)}\n").view_of())
+        }
+    }
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "suspend"
+    entry: "suspend.main"
+}

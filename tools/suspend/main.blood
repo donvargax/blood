@@ -1,0 +1,348 @@
+/// Builds and measures the suspend experiment. Run it from the repository root; it writes only under
+/// build/.
+///     suspend setup                        build the compiler, its std store and the link pass
+///     suspend build DIR ENTRY OUT          build a program with the pass
+///     suspend demo                         fetch Myaku's demo and build it, stock and with the pass
+///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
+/// Run under a name that starts with `clang` it is the BLOOD_CC wrapper `build` uses.
+namespace suspend
+
+priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
+priv const MYAKU_COMMIT: str = "d9e981ac0ed3e37a5aecf1918f5200409b09f2b2"
+priv const DEMO_SHA: str = "e98318c11bf5b91079eb2ab270dae59d9e9ff1a61b2594dddc77672ad7f86fa1"
+priv const PORT: str = "8080"
+
+struct Failed {
+    what: str,
+}
+
+// ---------------------------------------------------------------- running commands
+
+priv fn words(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in line.split(" ") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn command_of(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd
+}
+
+priv fn code_of(out: std.sys.Output) -> u8 {
+    match out.status {
+        .Code { code } => code,
+        _ => 128,
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+}
+
+/// Run `argv` in `dir` with this program's own output; fail unless it exits 0.
+priv fn must(argv: Vec<str>, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let what = std.text.join(argv.clone(), " ")
+    say("+ (cd $dir && $what)")?
+    let cmd = command_of(argv)
+    std.sys.in_dir(mut cmd, dir)
+    if code_of(std.sys.Process.run_status(cmd)?) != 0 {
+        fail Failed { what }
+    }
+}
+
+/// What a command printed, trimmed; fail unless it exits 0.
+priv fn output(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let what = std.text.join(argv.clone(), " ")
+    let cmd = command_of(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if code_of(out) != 0 {
+        fail Failed { what }
+    }
+    out.stdout.trim()
+}
+
+priv fn root() -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    output(words("pwd"))?
+}
+
+/// A shallow fetch of `commit` from `url` into `dir`, checked.
+priv fn fetch(url: str, commit: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    if !std.sys.Fs.exists(dir)? {
+        must(["git", "init", "-q", dir.clone()], ".")?
+        must(["git", "fetch", "-q", "--depth", "1", url.clone(), commit.clone()], dir)?
+        must(["git", "checkout", "-q", commit.clone()], dir)?
+    }
+    let head = output(["git", "-C", dir.clone(), "rev-parse", "HEAD"])?
+    if head != commit {
+        fail Failed { what: "$dir is at $head, not $commit" }
+    }
+}
+
+/// A new directory for compiler caches: Blood refuses a cache inside the checkout it builds.
+priv fn scratch() -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    output(words("mktemp -d"))?
+}
+
+// ---------------------------------------------------------------- BLOOD_CC
+
+/// clang, plus the pass named by SUSPEND_PASS on the link of an executable.
+priv fn clang_wrapper() -> u8 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let link = false
+    let only = false
+    for a in args {
+        if a == "-o" {
+            link = true
+        }
+        if a == "-c" || a == "-S" || a == "-E" || a == "--version" || a == "-v" || a == "-###" {
+            only = true
+        }
+    }
+    let plugin = std.sys.Env.var("SUSPEND_PASS") ?? ""
+    let argv: Vec<str> = []
+    argv.push("clang")
+    for a in args {
+        argv.push(a.clone())
+    }
+    if link && !only && !plugin.is_empty() {
+        argv.push("-fuse-ld=lld")
+        argv.push("-Wl,--load-pass-plugin=$plugin")
+    }
+    code_of(std.sys.Process.run_status(command_of(argv))?)
+}
+
+// ---------------------------------------------------------------- setup
+
+/// This tree's compiler and std store, built by the stock release compiler in build/stock, then the
+/// link pass.
+priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let b = "$here/build"
+    if !std.sys.Fs.exists("$b/stock/blood")? {
+        fail Failed { what: "no $b/stock/blood: unpack the Blood v0.0.25 release there (see README)" }
+    }
+    if std.sys.Fs.exists("$b/fork")? {
+        fail Failed { what: "$b/fork exists: setup starts from nothing; remove it first" }
+    }
+    std.sys.Fs.make_dir_all("$b/fork")?
+    let tmp = scratch()?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/stock/blood", "--db", "$tmp/db", "build", "-o", "$b/fork/blood"], here)?
+    must(["cp", "-r", "$b/stock/share", "$b/fork/share"], here)?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache-std", "$b/fork/blood", "build", "--std-store", "$b/fork/std-store"], here)?
+    must(["rm", "-rf", tmp.clone()], here)?
+    let argv: Vec<str> = []
+    argv.push("g++")
+    for flag in output(words("llvm-config --cxxflags"))?.split("\n") {
+        for one in words(flag.clone()) {
+            argv.push(one.clone())
+        }
+    }
+    for a in ["-fPIC", "-shared", "-O2", "-Wno-deprecated-declarations", "-o", "$b/blood_suspend_exe.so", "$here/tools/suspend/pass/blood_suspend_exe.cpp"] {
+        argv.push(a.clone())
+    }
+    must(argv, here)?
+    must(["cp", std.sys.Process.self_path()?, "$b/clang-suspend"], here)?
+    say("setup done: $b/fork/blood")?
+}
+
+// ---------------------------------------------------------------- build
+
+/// Build `entry` of the package in `dir` with the pass, at full LTO, from an empty cache. What the pass
+/// converted is written to OUT.pass.
+priv fn build(dir: str, entry: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let b = "$here/build"
+    let to = if out.starts_with("/") { out.clone() } else { "$here/$out" }
+    let tmp = scratch()?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "BLOOD_CC=$b/clang-suspend", "SUSPEND_PASS=$b/blood_suspend_exe.so", "SUSPEND_LOG=$tmp/pass.log", "$b/fork/blood", "build", "--release", "--lto", "full", entry.clone(), "-o", to.clone()], dir.clone())?
+    if !std.sys.Fs.exists("$tmp/pass.log")? {
+        fail Failed { what: "the pass did not run on $to" }
+    }
+    must(["mv", "$tmp/pass.log", "$to.pass"], here.clone())?
+    must(["rm", "-rf", tmp.clone()], here.clone())?
+}
+
+// ---------------------------------------------------------------- demo
+
+/// Myaku's demo web server, unchanged, built by stock Blood (`webserver-stock`) and with the pass
+/// (`webserver-suspend`), and Myaku's load tool.
+priv fn demo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let b = "$here/build"
+    fetch(MYAKU_URL, MYAKU_COMMIT, "$b/myaku")?
+    let source = "$b/myaku/demo/webserver/main.blood"
+    let sum = output(["sha256sum", source.clone()])?
+    if !sum.starts_with(DEMO_SHA) {
+        fail Failed { what: "the demo server is not the pinned one: $sum" }
+    }
+    say("demo server: $sum")?
+    std.sys.Fs.make_dir_all("$b/bin")?
+    must(["env", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "go", "build", "-o", "$b/bin/load", "."], "$b/myaku/demo/load")?
+    // A fresh copy for each build, so that neither sees what the other left.
+    let tmp = scratch()?
+    must(["cp", "-r", "$b/myaku/demo", "$tmp/demo-stock"], here.clone())?
+    must(["cp", "-r", "$b/myaku/demo", "$tmp/demo-suspend"], here.clone())?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/stock/blood", "build", "--release", "webserver.main", "-o", "$b/bin/webserver-stock"], "$tmp/demo-stock")?
+    build("$tmp/demo-suspend", "webserver.main", "$b/bin/webserver-suspend")?
+    must(["rm", "-rf", tmp.clone()], here.clone())?
+    must(["sha256sum", "$b/fork/blood", "$b/blood_suspend_exe.so", "$b/bin/load", "$b/bin/webserver-stock", "$b/bin/webserver-suspend"], here)?
+}
+
+// ---------------------------------------------------------------- compare
+
+priv fn status_field(pid: u32, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/$pid/status")?.lines() {
+        if line.starts_with(name) {
+            let parts = words(line.replace("\t", " "))
+            return parts[1].clone()
+        }
+    }
+    "unknown"
+}
+
+priv fn load1() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    words(std.sys.Fs.read_text("/proc/loadavg")?)[0].clone()
+}
+
+/// Whether some socket listens on PORT (8080 is 1F90 in /proc/net/tcp; 0A is LISTEN).
+priv fn listening() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for line in std.sys.Fs.read_text(table)?.lines() {
+            let f = words(line.clone())
+            if f.len() > 3 && f[1].ends_with(":1F90") && f[3] == "0A" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Load the server running as `pid`: the load tool's answer, then the server's resident memory and
+/// threads just after it. Every failure comes back as `(false, why)`, so the caller always stops the
+/// server.
+priv fn loaded(pid: u32, clients: str, seconds: str) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    try {
+        // Until it listens or has exited; nothing is timed out.
+        while !listening()? && status_field(pid, "State:")? != "Z" {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if status_field(pid, "State:")? == "Z" {
+            (false, "the server exited before the load")
+        } else {
+            let tool = "${root()?}/build/bin/load"
+            let result = output([tool.clone(), "http", "127.0.0.1:$PORT", clients.clone(), seconds.clone()])?
+            let rss = status_field(pid, "VmRSS:")?
+            let threads = status_field(pid, "Threads:")?
+            if status_field(pid, "State:")? == "Z" {
+                (false, "the server exited during the load")
+            } else {
+                (true, "\"server_rss_kb\":$rss,\"server_threads\":$threads,\"load\":$result")
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
+        std.Malformed { .. } => (false, "unreadable /proc file"),
+        Failed { what } => (false, "failed: $what"),
+    }
+}
+
+/// One server, one load, as a JSON line; `load1_before` is the machine's 1-minute load just before.
+priv fn measure(arm: str, clients: str, seconds: str, run: u64)
+    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let here = root()?
+    let before = load1()?
+    let server = command_of(["$here/build/bin/webserver-$arm", "$PORT"])
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = false
+    let child = std.sys.spawn_io(server, options)?
+    let pid = std.sys.IoChild.pid(child)
+    let (ok, what) = loaded(pid, clients.clone(), seconds.clone())
+    // SIGTERM; a server that already exited cannot be signalled.
+    try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { std.os.Errno { .. } => () }
+    let done = std.sys.IoChild.close(move child)?
+    if !done.stderr.is_empty() {
+        say("webserver-$arm stderr: ${done.stderr.trim()}")?
+    }
+    if !ok {
+        fail Failed { what: "webserver-$arm: $what" }
+    }
+    "{\"arm\":\"$arm\",\"run\":$run,\"load1_before\":$before,$what}"
+}
+
+priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, std.Malformed, Failed } {
+    let all = ""
+    for line in std.sys.Fs.read_text("/proc/self/limits")?.lines() {
+        if line.starts_with("Max open files") {
+            say(line.clone())?
+        }
+    }
+    for run in 1..=runs {
+        for arm in words("stock suspend") {
+            let line = measure(arm.clone(), clients.clone(), seconds.clone(), run)?
+            say(line.clone())?
+            all.push("$line\n")
+            std.sys.write_text("build/results.jsonl", all.clone())?
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | demo | compare CLIENTS SECONDS RUNS")
+    2
+}
+
+priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Failed } {
+    let parts = std.sys.Process.self_path()?.split("/")
+    if parts[parts.len() - 1].starts_with("clang") {
+        return clang_wrapper()?
+    }
+    let args = std.os.args()
+    let verb = if args.is_empty() { "" } else { args[0].clone() }
+    if verb == "setup" && args.len() == 1 {
+        setup()?
+    } else if verb == "build" && args.len() == 4 {
+        build(args[1].clone(), args[2].clone(), args[3].clone())?
+    } else if verb == "demo" && args.len() == 1 {
+        demo()?
+    } else if verb == "compare" && args.len() == 4 {
+        compare(args[1].clone(), args[2].clone(), std.num.parse_u64(args[3])?)?
+    } else {
+        return usage()
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        dispatch()?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("suspend: ${kind.message()}: $path")
+            1
+        },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("suspend: a system call failed")
+            1
+        },
+        std.Malformed { .. } => usage(),
+        std.Overflow { .. } => usage(),
+        Failed { what } => {
+            std.sys.Stdio.eprintln("suspend: failed: $what")
+            1
+        },
+    }
+}
