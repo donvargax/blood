@@ -1,0 +1,54 @@
+/// Loop checks: a compiled-in CPU budget for tenant code.
+///
+/// At every loop back-edge the emitted code reads a per-thread word the embedding host sets when the
+/// running call is over its CPU budget, and raises the ordinary recoverable step-budget trap, which
+/// the `@export` boundary turns into a refused call. The word is defined weakly in every unit that
+/// has a check, so an image whose host never sets it only pays the load and the branch.
+namespace compiler;
+
+pub const CPU_FLAG_SYM: str = "@__blood_cpu_flag"
+pub const CPU_FLAG_DEF: str = "@__blood_cpu_flag = linkonce_odr hidden thread_local global i64 0, align 8"
+
+/// Emits one check; the block it leaves open is `cpu_ok_N`.
+pub fn cpu_check(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
+    if fe.signal_safe { return () }
+    let row = global_row(CPU_FLAG_SYM, CPU_FLAG_DEF.clone(), true)
+    let dup: bool = for i in 0u64..fe.traps.sites.len() {
+        if fe.traps.sites[i].key == row.key { break true }
+    } else { false }
+    if !dup { fe.traps.sites.push(move row) }
+    let n = fresh_tmp(mut fe)
+    out.push("  %cpu_a_$n = call ptr @llvm.threadlocal.address.p0(ptr $CPU_FLAG_SYM)\n")
+    out.push("  %cpu_f_$n = load atomic volatile i64, ptr %cpu_a_$n monotonic, align 8\n")
+    out.push("  %cpu_h_$n = icmp ne i64 %cpu_f_$n, 0\n")
+    out.push("  br i1 %cpu_h_$n, label %cpu_trap_$n, label %cpu_ok_$n\n")
+    out.push("cpu_trap_$n:\n")
+    // One trap per raise: the unwind after it runs scope and runtime code, and a second trap there
+    // ends the process (exit 101).
+    out.push("  store atomic volatile i64 0, ptr %cpu_a_$n monotonic, align 8\n")
+    push_body_trap(mut out, mut fe, origin, BirTrapKind.StepBudgetExceeded)
+    out.push("cpu_ok_$n:\n")
+}
+
+/// Whether the body holds a loop the check must cover: a back-edge, or a direct self-call (which the
+/// emitter or LLVM may turn into a loop).
+pub fn cpu_checked_body(f: BirFunction) -> bool {
+    for i in 0u64..f.blocks.len() {
+        let blk = f.blocks[i]
+        if term_branches_back(blk.term, blk.id) { return true }
+        for j in 0u64..blk.insts.len() {
+            if blk.insts[j].op is BirOp.Call { callee, .. } && callee == f.def { return true }
+        }
+    }
+    false
+}
+
+/// Bodies the checks leave alone: the runtime's own locks and scheduler must not trap half-way.
+/// A unit's name here is its content hash, so the runtime is told apart by its source file.
+pub fn cpu_check_wanted(unit_name: str, source: Option<UnitSource>) -> bool {
+    if unit_name_is_step_uncounted(unit_name) { return false }
+    match source {
+        Option.Some(s) => !s.file.contains("std/rt/") && !s.file.contains("std/sync") && !s.file.contains("std/tasks") && !s.file.contains("std/sys/")
+        Option.None => true
+    }
+}

@@ -1479,14 +1479,15 @@ pub fn cdylib_hidden_syms() -> Vec<str> {
     out
 }
 
-/// The five C entry points a `--cdylib` host may resolve directly beside its `@export` roots
+/// The six C entry points a `--cdylib` host may resolve directly beside its `@export` roots
 /// (`compiler/llvm/ffi/cdylib_embed.blood`); the exact export allowlist always keeps them.
-pub const CDYLIB_HOST_HOOKS: [str; 5] = [
+pub const CDYLIB_HOST_HOOKS: [str; 6] = [
     "blood_thread_enter",
     "blood_thread_leave",
     "blood_last_trap_code",
     "blood_last_trap_msg",
     "blood_cdylib_last_trap",
+    "blood_cpu_flag_addr",
 ]
 
 /// Platform loader entry points kept visible in every Android `CDylib`. Apps define
@@ -1516,7 +1517,7 @@ pub fn rt_prefix_effective(p: str) -> str {
     if p == "blood" { "" } else { p.clone() }
 }
 
-/// The five host hooks a library with `--rt-prefix pfx` publishes: [[CDYLIB_HOST_HOOKS]] with
+/// The six host hooks a library with `--rt-prefix pfx` publishes: [[CDYLIB_HOST_HOOKS]] with
 /// `blood_` replaced by `<pfx>_`, in the same order; the plain table when `pfx` is empty or
 /// `blood`. Two Blood libraries in one process (two `RTLD_GLOBAL` `--cdylib`s, or two
 /// `--staticlib`s in one app) each keep their own surface this way.

@@ -197,6 +197,8 @@ pub fn write_trap_guard_reset(mut out: str, link: str) {
 pub fn write_embed_api(mut out: str, target: LlvmTarget, buf_flush: Option<UnitSym>) {
     let dll = embed_dll(target)
     let flush_call = buf_flush_call_ir(buf_flush)
+    if !out.contains("$CPU_FLAG_SYM =") { out.push("$CPU_FLAG_DEF\n") }
+    out.push("define ${dll}ptr @blood_cpu_flag_addr() nounwind #0 {\nentry:\n  %p = call ptr @llvm.threadlocal.address.p0(ptr $CPU_FLAG_SYM)\n  ret ptr %p\n}\n\n")
     out.push("define ${dll}i32 @blood_thread_enter() nounwind #0 {\nentry:\n  call void @__blood_arena_thread_attach()\n  ret i32 0\n}\n\n")
     out.push("define ${dll}void @blood_thread_leave() nounwind #0 {\n")
     out.push("entry:\n  call void @__blood_arena_foreign_exit()\n${flush_call}  ret void\n}\n\n")

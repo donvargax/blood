@@ -724,6 +724,8 @@ pub struct FnEmit {
     decl_attrs: str = ""
     /// Opt-in stackless continuation split request (`None` leaves emitted IR byte-identical).
     cont_req: Option<ContSplitRequest> = Option<ContSplitRequest>.None
+    /// Compile a CPU-budget check into every loop of this body ([[cpu_check]]).
+    loop_checks: bool = false
     /// Cell-bound continuation plan populated by `prepare_function` when `cont_req` is `Some`.
     cont_plan: Option<ContEmitPlan> = Option<ContEmitPlan>.None
     /// Optional precomputed CFG cycles reused by `prepare_function` to avoid recomputing SCCs.

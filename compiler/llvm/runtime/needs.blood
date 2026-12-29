@@ -406,6 +406,8 @@ priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolic
     let unchecked = policy is BoundsPolicy.Unchecked
     let steps_off = steps is StepCount.Off
     if !steps_off { lo = lo.with(RtLoBit.StepsLeft).with(RtLoBit.TrapStepBudgetExceeded) }
+    // loop checks ([[cpu_check]]) raise this trap without any mention of it in the BIR
+    lo = lo.with(RtLoBit.TrapStepBudgetExceeded)
     if f.budget is Option.Some(b) {
         if b.max_heap_allocs is Option.Some { lo = lo.with(RtLoBit.HeapAllocs).with(RtLoBit.HeapDeadline).with(RtLoBit.TrapHeapBudgetExceeded) }
         if b.max_buffer_copies is Option.Some { lo = lo.with(RtLoBit.BufferCopies).with(RtLoBit.CopyDeadline).with(RtLoBit.TrapBufferCopyBudgetExceeded) }

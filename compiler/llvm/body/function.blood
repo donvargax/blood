@@ -187,8 +187,9 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
     let has_cont_req: bool = run.cont_req is Option.Some
-    let mem: str = if has_cont_req { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
-    let decl_attrs: str = if !has_cont_req && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let checked: bool = run.loop_checks && cpu_checked_body(f)
+    let mem: str = if has_cont_req || checked { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
+    let decl_attrs: str = if !has_cont_req && !checked && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
@@ -540,6 +541,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
             }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
+                if run.loop_checks { cpu_check(mut e.out, mut run.state, origin) }
                 emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
                 break true
@@ -708,6 +710,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if batch_steps {
             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
+        if run.loop_checks && term_branches_back(run.ctx.f.blocks[b].term, id) { cpu_check(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
         if jt.active && jt.edge_start[b] < jt.edge_end[b] {
             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
             if term_branches_back(term, id) { run.state.looped = true }

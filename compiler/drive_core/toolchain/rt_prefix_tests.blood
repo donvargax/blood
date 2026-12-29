@@ -1,21 +1,22 @@
-/// `--rt-prefix`: two Blood libraries in one process each keep their own five host hooks, both as
+/// `--rt-prefix`: two Blood libraries in one process each keep their own six host hooks, both as
 /// `--cdylib`s loaded `RTLD_GLOBAL` and as `--staticlib`s linked into one app.
 namespace blood.drive_core;
 
-test "--rt-prefix renames the five host hooks in the allowlist, the version script, the Mach-O list, every format's link aliases and the archive prelink" {
+test "--rt-prefix renames the six host hooks in the allowlist, the version script, the Mach-O list, every format's link aliases and the archive prelink" {
     assert rt_prefix_ok("liba") && rt_prefix_ok("Lib_2") && rt_prefix_ok("blood") && rt_prefix_ok("a")
     for bad in ["", "1lib", "_lib", "lib_", "li-b", "lib.a", "li b", "abcdefghijklmnopqrstuvwxyzabcdefg"] { assert !rt_prefix_ok(bad) }
     assert rt_prefix_effective("blood") == "" && rt_prefix_effective("") == "" && rt_prefix_effective("liba") == "liba"
     let plain = cdylib_host_hooks_for("")
-    assert plain.len() == 5u64
-    for i in 0..5 { assert plain[i] == CDYLIB_HOST_HOOKS[i] && cdylib_host_hooks_for("blood")[i] == CDYLIB_HOST_HOOKS[i] }
+    assert plain.len() == 6u64
+    for i in 0..6 { assert plain[i] == CDYLIB_HOST_HOOKS[i] && cdylib_host_hooks_for("blood")[i] == CDYLIB_HOST_HOOKS[i] }
     let hooks = cdylib_host_hooks_for("liba")
-    assert hooks.len() == 5u64
+    assert hooks.len() == 6u64
     assert hooks[0] == "liba_thread_enter" && hooks[1] == "liba_thread_leave" && hooks[2] == "liba_last_trap_code"
     assert hooks[3] == "liba_last_trap_msg" && hooks[4] == "liba_cdylib_last_trap"
+    assert hooks[5] == "liba_cpu_flag_addr"
 
     let allow = cdylib_export_allowlist_for(["c_add", "__blood_rt_init"], "liba")
-    assert allow.len() == 6u64 && allow.contains("c_add")
+    assert allow.len() == 7u64 && allow.contains("c_add")
     for h in hooks { assert allow.contains(h) }
     for h in CDYLIB_HOST_HOOKS { assert !allow.contains(h) }
     let ver = cdylib_elf_version_script_prefixed(Option.Some(["c_add"]), "liba", LINUX_X64)
@@ -25,9 +26,9 @@ test "--rt-prefix renames the five host hooks in the allowlist, the version scri
     assert mac.contains("_c_add\n") && mac.contains("_liba_thread_enter\n") && !mac.contains("_blood_thread_enter")
 
     let elf = rt_prefix_link_args(LINUX_X64, "liba")
-    assert elf.len() == 5u64 && elf.contains("-Wl,--defsym=liba_thread_enter=blood_thread_enter") && elf.contains("-Wl,--defsym=liba_cdylib_last_trap=blood_cdylib_last_trap")
+    assert elf.len() == 6u64 && elf.contains("-Wl,--defsym=liba_thread_enter=blood_thread_enter") && elf.contains("-Wl,--defsym=liba_cdylib_last_trap=blood_cdylib_last_trap")
     let macho = rt_prefix_link_args(MACOS_ARM64, "liba")
-    assert macho.len() == 5u64 && macho.contains("-Wl,-alias,_blood_last_trap_msg,_liba_last_trap_msg")
+    assert macho.len() == 6u64 && macho.contains("-Wl,-alias,_blood_last_trap_msg,_liba_last_trap_msg")
     let coff = rt_prefix_link_args(WINDOWS_X64, "liba")
     assert coff.len() == 10u64 && coff.contains("/EXPORT:liba_last_trap_code=blood_last_trap_code") && coff[0] == "-Xlinker"
     assert rt_prefix_link_args(WASM32_UNKNOWN, "liba").len() == 0u64
