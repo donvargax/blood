@@ -83,6 +83,7 @@ priv shareable extern service SmSys {
     fn recv(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "recv"
     fn send(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "send"
     fn get_flags(fd: i32, cmd: i32) -> i32 = "fcntl"
+    fn close(fd: i32) -> i32 = "close"
     fn read(fd: i32, buf: u64, n: u64) -> i64 = "read";
     fn write(fd: i32, buf: u64, n: u64) -> i64 = "write";
     fn exit_now(code: i32) = "_exit";
@@ -404,13 +405,39 @@ pub fn sm_carrier(c: u64) -> u64 {
     0u64
 }
 
+/// A foreign host can own pending calls without starting worker threads.
+/// Publish the address wait table first. Only a fork needs carriers.
 @overflow(wrap)
-priv fn sm_boot() -> u64 {
-    let n: u64 = provide { std.os.Libc } { std.rt.pool_width() }
-    let state = sm_zeroed(SM_FIRST_CARRIER + n * C_STRIDE)
-    rt_store_u64(state, SM_CARRIERS, n)
-    let (io, _, _) = rt_job_parts_fn({ => sm_io_job() })
-    rt_store_u64(state, SM_IO_JOB, io)
+priv fn sm_wait_state() -> u64 {
+    let state = sm_state()
+    while state <= SM_STARTING {
+        if state != SM_STARTING {
+            let root = rt_root_addr<RtRoot>() + ROOT_SM_STATE
+            let (_, won) = atomic_cas_at<u64>(root, state, SM_STARTING, .SeqCst, .SeqCst)
+            if won {
+                let n = provide { std.os.Libc } { pool_width() }
+                let page = sm_zeroed(SM_FIRST_CARRIER + n * C_STRIDE)
+                rt_store_u64(page, SM_CARRIERS, n)
+                atomic_store_at<u64>(root, page, .Release)
+                return page
+            }
+        }
+        state = sm_state()
+    }
+    state
+}
+
+@overflow(wrap)
+priv fn sm_boot(state: u64) -> u64 {
+    let slot = state + SM_IO_JOB
+    let io = atomic_load_at<u64>(slot, .Acquire)
+    if io > SM_STARTING { return io }
+    let (_, won) = atomic_cas_at<u64>(slot, 0, SM_STARTING, .AcqRel, .Acquire)
+    if !won {
+        while io <= SM_STARTING { io = atomic_load_at<u64>(slot, .Acquire) }
+        return io
+    }
+    let n = rt_load_u64(state, SM_CARRIERS)
     provide { SmSys } {
         // EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE.
         let jobs = SmSys.eventfd(0u32, 0o2004001i32)
@@ -423,7 +450,6 @@ priv fn sm_boot() -> u64 {
             rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
         }
     }
-    std.rt.atomic_store_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, state, std.sync.Ordering.Release)
     let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
     rt_latch_slow_free()
     provide { SmSys } {
@@ -432,20 +458,16 @@ priv fn sm_boot() -> u64 {
             if SmSys.create(mut tid, 0u64, entry, state + SM_FIRST_CARRIER + i * C_STRIDE) != 0i32 { sm_fail(10u64) }
         }
     }
-    state
+    let (job, _, _) = rt_job_parts_fn({ => sm_io_job() })
+    atomic_store_at<u64>(slot, job, .Release)
+    job
 }
 
 /// Queues the job on a carrier. `env` holds `pay` bytes, copied as the pool copies them.
 @inline(never) @overflow(wrap)
 pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
-    let state = sm_state()
-    while state <= SM_STARTING {
-        if state != SM_STARTING {
-            let (_, won) = atomic_cas_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, state, SM_STARTING, .SeqCst, .SeqCst)
-            if won { state = sm_boot(); break }
-        }
-        state = sm_state()
-    }
+    let state = sm_wait_state()
+    let io = sm_boot(state)
     let t = sm_zeroed(T_BYTES)
     let copy = rt_alloc(if pay == 0u64 { 8u64 } else { pay })
     if copy == 0u64 { sm_fail(11u64) }
@@ -454,7 +476,7 @@ pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
     rt_store_u64(t, T_ENV, copy)
     rt_store_u64(t, T_LIVE, live)
     rt_store_u64(t, T_CELL, if pay >= 8u64 { rt_load_u64(copy, 0u64) } else { 0u64 }) // the outcome box
-    rt_store_u64(t, T_IO, rt_load_u64(state, SM_IO_JOB))
+    rt_store_u64(t, T_IO, io)
     let turn = sm_count(state, SM_TURN, 1u64)
     let c = state + SM_FIRST_CARRIER + (turn % rt_load_u64(state, SM_CARRIERS)) * C_STRIDE
     sm_enqueue(c, t, C_INBOX)

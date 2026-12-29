@@ -141,9 +141,15 @@ priv fn libdemo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { s
             "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$b/$arm/blood", "--db", "$tmp/db-$arm",
             "build", "--release", "--emit", "cdylib", "libdemo", "-o", so.clone(),
         ], "$here/tools/suspend/libdemo/app")?
-        let args: Vec<str> = ["$b/libdemo/host", so]
-        if arm == "stock" { args.push("--plain") }
-        must(args, here)?
+        for width in ["1", "default"] {
+            let args: Vec<str> = ["env", "-u", "BLOOD_THREADS"]
+            if width != "default" { args.push("BLOOD_THREADS=$width") }
+            args.push("$b/libdemo/host")
+            args.push(so.clone())
+            if arm == "stock" { args.push("--plain") }
+            say("libdemo $arm width=$width")?
+            must(args, here)?
+        }
     }
 }
 

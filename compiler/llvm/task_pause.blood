@@ -180,7 +180,12 @@ priv fn task_emit_bodies(
     }
     body.push("}\n")
     head.body = move body
-    if task_host_entry(run.ctx) { task_emit_host(mut e, run.ctx, head, joined, rty, mut bodies) }
+    if task_host_entry(run.ctx) {
+        let saved = run.state.debug
+        run.state.debug = .Off
+        task_emit_host(mut e, run.state, run.ctx, head, joined, rty, mut bodies)
+        run.state.debug = saved
+    }
     bodies.push(fn_def_row(move head))
     bodies.push(fn_def_row(move direct))
     bodies.push(fn_def_row(move task))

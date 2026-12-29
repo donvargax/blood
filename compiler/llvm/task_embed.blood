@@ -1,5 +1,5 @@
 /// A Linux embedding host multiplexes calls by selecting a handle before
-/// re-entering an export. Its two optional hooks do not change the C ABI.
+/// re-entering an export. The optional hooks leave its C ABI unchanged.
 /// Keep the C wrapper, including its trap boundary, outside the coroutine.
 namespace compiler;
 
@@ -14,25 +14,32 @@ priv fn task_host_entry(c: FnCtx) -> bool {
     true
 }
 
-priv fn task_emit_host(mut e: Emit, c: FnCtx, head: IrFnDef, args: str, ty: str, mut bodies: Vec<EmitRow>) {
+priv fn task_emit_host(mut e: Emit, fe: FnEmitter, c: FnCtx, head: IrFnDef, args: str, ty: str, mut bodies: Vec<EmitRow>) {
     let host = ir_fn_head(c.abi, "", suffix_llvm_sym(head.sym, ".host"), .Internal, "", "")
     host.ret = head.ret.clone()
     let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(.Tls).sym)
     e.traps.sites.push(c_decl("blood_sm_current", "declare extern_weak ptr @blood_sm_current()"))
     e.traps.sites.push(c_decl("blood_sm_set", "declare extern_weak void @blood_sm_set(ptr)"))
     bodies.push(text_def_row("@__blood_sm_path", "@__blood_sm_path = weak_odr hidden constant i8 1\n", false))
-    let body = "  %tls = $tls\n"
-    body.push("  %active = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_HOST}\n")
-    body.push("  %in_call = load i64, ptr %active, align 8\n  %outer = icmp eq i64 %in_call, 0\n")
+    for sym in ["@__blood_ctx_restore_head", "@__blood_export_jmp"] {
+        if rt_export_tls_row(c.rt_mode, c.target, sym) is .Some(row) { e.traps.sites.push(row) }
+    }
+    let body = "  %cbnode_0 = alloca [4 x ptr], align 8\n  %tls = $tls\n"
+    body.push("  %cbslot_0 = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_HOST}\n")
+    body.push("  %in_call = load i64, ptr %cbslot_0, align 8\n  %outer = icmp eq i64 %in_call, 0\n")
     body.push("  %can_get = icmp ne ptr @blood_sm_current, null\n  %can_set = icmp ne ptr @blood_sm_set, null\n")
     body.push("  %hooks = and i1 %can_get, %can_set\n  %drive = and i1 %outer, %hooks\n")
     body.push("  br i1 %drive, label %enter, label %ordinary\nordinary:\n")
     body.push("  %native = call fastcc $ty ${head.sym}($args)\n  ret $ty %native\nenter:\n")
-    body.push("  %old = call ptr @blood_sm_current()\n")
+    // Consume the old handle before entry. A trap skips the normal
+    // publication below and must leave the host with no stale frame.
+    body.push("  %old = call ptr @blood_sm_current()\n  call void @blood_sm_set(ptr null)\n")
+    body.push("  %cbold_0 = inttoptr i64 %in_call to ptr\n")
+    emit_ctx_link(mut body, fe, c, 0)
     body.push("  %state = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_STATE_OFF\n")
     body.push("  %top = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_END_OFF\n")
     body.push("  %saved_state = load i64, ptr %state, align 8\n  %saved_top = load ptr, ptr %top, align 8\n")
-    body.push("  store i64 1, ptr %active, align 8\n  store i64 0, ptr %state, align 8\n  store ptr null, ptr %top, align 8\n")
+    body.push("  store i64 1, ptr %cbslot_0, align 8\n  store i64 0, ptr %state, align 8\n  store ptr null, ptr %top, align 8\n")
     body.push("  %new = icmp eq ptr %old, null\n  br i1 %new, label %start, label %resume\nstart:\n")
     body.push("  %first = call fastcc $ty ${head.sym}($args)\n  br label %finish\nresume:\n")
     body.push("  call void @llvm.coro.resume(ptr %old)\n  br label %finish\nfinish:\n")
@@ -43,7 +50,7 @@ priv fn task_emit_host(mut e: Emit, c: FnCtx, head: IrFnDef, args: str, ty: str,
     body.push("  %resumed = load $ty, ptr %result, align 1\n  %value = select i1 %new, $ty %initial, $ty %resumed\n")
     body.push("  %answer = select i1 %pending, $ty zeroinitializer, $ty %value\n")
     body.push("  store i64 %saved_state, ptr %state, align 8\n  store ptr %saved_top, ptr %top, align 8\n")
-    body.push("  store i64 0, ptr %active, align 8\n  call void @blood_sm_set(ptr %handle)\n  ret $ty %answer\n}\n")
+    body.push("  store ptr %cbold_0, ptr %cbslot_0, align 8\n  store ptr %cbhd_0, ptr %cbhp_0, align 8\n  call void @blood_sm_set(ptr %handle)\n  ret $ty %answer\n}\n")
     host.body = move body
     bodies.push(fn_def_row(move host))
 }

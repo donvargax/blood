@@ -67,7 +67,12 @@ pub fn sm_notify(word: u64, how: SmWake) {
         let next = rt_load_u64(t, T_NEXT)
         if rt_load_u64(t, T_WORD) == word {
             sm_unlink(line, t)
-            sm_enqueue(rt_load_u64(t, T_CARRIER), t, C_READY)
+            let c = rt_load_u64(t, T_CARRIER)
+            if c == 0 {
+                // The host owns the frame. Ring under the line lock so it
+                // cannot close this descriptor until the write completes.
+                sm_ring(rt_load_u64(t, T_SOCKET).to_u32().to_i32())
+            } else { sm_enqueue(c, t, C_READY) }
             if how is .One { break }
         }
         t = next
@@ -120,4 +125,45 @@ pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
         sm_suspend()
         if due == 0 || monotonic_ns() >= due { return }
     }
+}
+
+/// Borrow one eventfd for a hosted wait. The host watches it just like
+/// any other poll descriptor. A timeout, a cancel and ordinary notification
+/// all remove the same registration under the address lock.
+@overflow(wrap)
+priv fn sm_host_park(word: u64, expect: u32, timeout: Option<u64>) -> bool {
+    let fd = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
+    if fd < 0 { return false }
+    let t = sm_zeroed(T_BYTES)
+    let line = sm_line_for(sm_wait_state(), word)
+    let start = monotonic_ns()
+    loop {
+        mutex_lock_raw(line)
+        if atomic_load_at<u32>(word, .SeqCst) != expect {
+            mutex_unlock_raw(line)
+            break
+        }
+        let left: Option<u64> = match timeout {
+            .Some(ns) => .Some(ns.saturating_sub(monotonic_ns().saturating_sub(start)))
+            .None => .None
+        }
+        if left is .Some(0) {
+            mutex_unlock_raw(line)
+            break
+        }
+        rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (SM_READ << 32))
+        sm_link(line, t, word)
+        mutex_unlock_raw(line)
+        let ready = provide { SmSys } { SmSys.poll(t + T_SOCKET, 1, std.sys.poll_timeout_ms(left)) }
+        mutex_lock_raw(line)
+        if rt_load_u64(t, T_PREV) != 0 { sm_unlink(line, t) }
+        mutex_unlock_raw(line)
+        if ready > 0 {
+            let _ = provide { SmSys } { SmSys.read(fd, t + T_DUE, 8) }
+        }
+        if timeout is .None { break }
+    }
+    rt_free(t)
+    let _ = provide { SmSys } { SmSys.close(fd) }
+    true
 }

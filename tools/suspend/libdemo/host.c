@@ -5,18 +5,20 @@
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <poll.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <time.h>
 #include <string.h>
 
 typedef struct {
   void *machine; // the paused state machine; 0 when the call is not pending
-  uint64_t result;
+  struct pollfd *fds;
+  uint64_t n;
+  int recheck;
   uint64_t due; // when to resume it, in ms
 } Call;
 
-static Call *current;
+static _Thread_local Call *current;
 
 static uint64_t now_ms(void) {
   struct timespec t;
@@ -26,17 +28,64 @@ static uint64_t now_ms(void) {
 
 void *blood_sm_current(void) { return current->machine; }
 void blood_sm_set(void *machine) { current->machine = machine; }
-void *blood_sm_ret(void) { return &current->result; }
-// What an export lends a call must outlive the export's frame. Freed with the process.
-void *blood_sm_keep(uint64_t n) { return aligned_alloc(16, (n + 15) & ~(uint64_t)15); }
-// No requests here, so there is never one to resume.
-void *blood_sm_call_take(void) { return 0; }
-// 2: suspend now, then make the poll without waiting.
-uint8_t blood_sm_wait_poll(void *fds, uint64_t n, uint64_t timeout_ms) {
-  (void)fds;
-  (void)n;
-  current->due = now_ms() + timeout_ms;
+
+// 0 means ready, 1 asks for a second readiness check and 2 waits once.
+// Descriptors remain in the suspended frame until the host resumes it.
+uint8_t blood_sm_wait_poll(struct pollfd *fds, uint64_t n, int64_t timeout_ms) {
+  if (!timeout_ms || (n && poll(fds, n, 0))) return 0;
+  if (current->recheck == 2) {
+    current->recheck = 0;
+    return 0;
+  }
+  current->n = n;
+  current->fds = fds;
+  current->due = timeout_ms < 0 ? UINT64_MAX : now_ms() + timeout_ms;
+  if (current->recheck == 1) {
+    current->recheck = 2;
+    return 1;
+  }
   return 2;
+}
+
+static int await_call(Call *call) {
+  uint64_t t = now_ms();
+  int ms = call->due == UINT64_MAX ? -1 : call->due > t ? (int)(call->due - t) : 0;
+  return poll(call->fds, call->n, ms);
+}
+
+static int run_export(void *lib, const char *name, uint64_t expected, int pauses, int plain) {
+  uint64_t (*run)(uint64_t) = dlsym(lib, name);
+  int32_t (*trapped)(void) = dlsym(lib, "blood_cdylib_last_trap");
+  if (!run || !trapped) return 1;
+  Call call = {.recheck = !strcmp(name, "app_repeat")};
+  current = &call;
+  int turns = 0, fired = 0;
+  uint64_t value = run(10);
+  while (!trapped() && call.machine) {
+    int ready = await_call(&call);
+    if (ready < 0) return 1;
+    fired += ready;
+    turns++;
+    value = run(10);
+  }
+  int failed = trapped() != 0;
+  int ok = !call.machine && turns == (plain ? 0 : pauses) && value == expected;
+  ok = ok && failed == !strcmp(name, "app_fail");
+  if (!plain && !strcmp(name, "app_notify")) ok = ok && fired == 1;
+  printf("%s pauses=%d events=%d value=%" PRIu64 " trapped=%d %s\n",
+         name, turns, fired, value, failed, ok ? "ok" : "failed");
+  return !ok;
+}
+
+static int exercise(void *lib, int plain) {
+  int failed = run_export(lib, "app_repeat", 42, 2, plain);
+  failed |= run_export(lib, "app_sleep", 10, 1, plain);
+  failed |= run_export(lib, "app_flag", 10, 1, plain);
+  failed |= run_export(lib, "app_indirect", 21, 2, plain);
+  failed |= run_export(lib, "app_notify", 10, 1, plain);
+  failed |= run_export(lib, "app_fail", 0, 1, plain);
+  failed |= run_export(lib, "app_wait", 20, 1, plain);
+  return failed;
 }
 
 int main(int argc, char **argv) {
@@ -73,7 +122,7 @@ int main(int argc, char **argv) {
     if (wait(300) != 600 || plain.machine || wait(100) != 200 || plain.machine)
       return 1;
     printf("two synchronous calls finished after %" PRIu64 " ms\n", now_ms() - start);
-    return 0;
+    return exercise(library, 1);
   }
   if (!wait || !paused || paused() != 1) {
     fprintf(stderr, "the library was not built as a state machine\n");
@@ -95,12 +144,7 @@ int main(int argc, char **argv) {
   int first = -1;
   while (call[0].machine || call[1].machine) {
     int i = !call[0].machine || (call[1].machine && call[1].due < call[0].due);
-    uint64_t t = now_ms();
-    if (call[i].due > t) {
-      uint64_t left = call[i].due - t;
-      struct timespec sleep = {(time_t)(left / 1000), (long)(left % 1000) * 1000000};
-      nanosleep(&sleep, 0);
-    }
+    if (await_call(&call[i]) < 0) return 1;
     current = &call[i];
     uint64_t answer = wait(ms[i]);
     if (call[i].machine)
@@ -111,5 +155,5 @@ int main(int argc, char **argv) {
     if (first < 0)
       first = i;
   }
-  return first == 1 ? 0 : 1;
+  return first != 1 || exercise(library, 0);
 }

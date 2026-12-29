@@ -1,4 +1,4 @@
-/// The library `suspend libdemo` builds: one export, which waits. Nothing here says it can pause.
+/// Ordinary library exports. No callback or host protocol in the app.
 namespace libdemo
 
 priv extern service Libc {
@@ -13,4 +13,66 @@ priv fn twice_after(ms: u64) -> u64 needs { Libc } {
 
 /// Waits `ms` milliseconds, then answers twice that.
 @export("app_wait")
-fn app_wait(ms: u64) -> u64 { provide { Libc } { twice_after(ms) } }
+pub fn app_wait(ms: u64) -> u64 { provide { Libc } { twice_after(ms) } }
+
+/// The same frame has to survive two calls through a function value.
+@inline(never)
+priv fn repeat(ms: u64, wait: (u64) -> u64) -> u64 {
+    let first = wait(ms)
+    first + wait(ms + 1)
+}
+
+@export("app_repeat")
+pub fn app_repeat(ms: u64) -> u64 {
+    provide { Libc } {
+        let first = twice_after(ms)
+        first + twice_after(ms + 1)
+    }
+}
+
+@export("app_sleep")
+pub fn app_sleep(ms: u64) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+        ms
+    }
+}
+
+@export("app_indirect")
+pub fn app_indirect(ms: u64) -> u64 { repeat(ms, flag_wait) }
+
+@export("app_flag")
+pub fn app_flag(ms: u64) -> u64 { flag_wait(ms) }
+
+priv fn flag_wait(ms: u64) -> u64 {
+    let flag = std.sync.WaitFlag.new()
+    let set = flag.wait_timeout(ms * 1_000_000)
+    flag.close()
+    if set { 0 } else { ms }
+}
+
+/// The task wakes the host's descriptor before its timeout expires.
+@export("app_notify")
+pub fn app_notify(ms: u64) -> u64 {
+    let flag = std.sync.WaitFlag.new()
+    let set = provide { std.tasks.PoolTasks } {
+        scope {
+            let child = fork {
+                let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+                flag.notify_all()
+            }
+            let ready = flag.wait_timeout(2_000_000_000)
+            child.join_ok()
+            ready
+        }
+    }
+    flag.close()
+    if set { ms } else { 0 }
+}
+
+/// A refused call must release the host slot before another call starts.
+@export("app_fail")
+pub fn app_fail(ms: u64) -> u64 {
+    let value = provide { Libc } { twice_after(ms) }
+    value / std.u64.black_box(0)
+}

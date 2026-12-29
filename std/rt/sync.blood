@@ -9678,6 +9678,7 @@ pub fn park_point(
         sm_wait_park(addr, expect, timeout_ns)
         return
     }
+    if tls_get(TLS_SM_HOST) != 0 && sm_host_park(addr, expect, timeout_ns) { return }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced

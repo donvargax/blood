@@ -787,9 +787,7 @@ pub fn c_capture(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
             for sym in ["@__blood_ctx_restore_head", "@__blood_export_jmp"] {
                 if rt_export_tls_row(c.rt_mode, c.target, sym) is .Some(row) { fe.traps.sites.push(row) }
             }
-            let ctx_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_ctx_restore_head")
-            let jmp_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_export_jmp")
-            emit_ir2(mut out, fe, "  %cbhp_~n = ~0\n  %cbhd_~n = load ptr, ptr %cbhp_~n, align ~p\n  store ptr %cbhd_~n, ptr %cbnode_~n, align ~p\n  %cbns_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 1\n  store ptr %cbslot_~n, ptr %cbns_~n, align ~p\n  %cbno_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 2\n  store ptr %cbold_~n, ptr %cbno_~n, align ~p\n  %cbja_~n = ~1\n  %cbjp_~n = load ptr, ptr %cbja_~n, align ~p\n  %cbnj_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 3\n  store ptr %cbjp_~n, ptr %cbnj_~n, align ~p\n  store ptr %cbnode_~n, ptr %cbhp_~n, align ~p\n", n, ctx_call, jmp_call)
+            emit_ctx_link(mut out, fe, c, n)
             back.push("  store ptr %cbhd_$n, ptr %cbhp_$n, align $pal\n")
         }
         back.push(s.restores)
@@ -809,3 +807,11 @@ pub fn cbctx_chain(c: FnCtx) -> bool {
 /// `bool`) outside its type and otherwise falls through; `pfx` and `n` keep their names apart.
 /// `looped` once a fixed array's walk wrote a loop, for the definition that takes `ir`.
 pub struct TagWalk { ir: str, pfx: str, n: u64, bad: str, looped: bool = false }
+
+/// Link the saved TLS slot to the current export boundary. Both a host
+/// turn and a callback can return through a long jump on a trapped call.
+priv fn emit_ctx_link(mut out: str, fe: FnEmitter, c: FnCtx, n: u64) {
+    let ctx_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_ctx_restore_head")
+    let jmp_call = rt_tls_addr_call(c.rt_mode, c.target, "@__blood_export_jmp")
+    emit_ir2(mut out, fe, "  %cbhp_~n = ~0\n  %cbhd_~n = load ptr, ptr %cbhp_~n, align ~p\n  store ptr %cbhd_~n, ptr %cbnode_~n, align ~p\n  %cbns_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 1\n  store ptr %cbslot_~n, ptr %cbns_~n, align ~p\n  %cbno_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 2\n  store ptr %cbold_~n, ptr %cbno_~n, align ~p\n  %cbja_~n = ~1\n  %cbjp_~n = load ptr, ptr %cbja_~n, align ~p\n  %cbnj_~n = getelementptr inbounds [4 x ptr], ptr %cbnode_~n, i64 0, i64 3\n  store ptr %cbjp_~n, ptr %cbnj_~n, align ~p\n  store ptr %cbnode_~n, ptr %cbhp_~n, align ~p\n", n, ctx_call, jmp_call)
+}
