@@ -7153,6 +7153,12 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// fork whose parent blocks on a channel or mutex before joining cannot deadlock.
 @overflow(trap)
 pub fn pool_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
+    // A job with a resumable body runs on the loop in smloop.blood instead (0 without the link pass).
+    let start: u64 = std.rt.sm_starter(code);
+    if start != 0u64 {
+        std.rt.sm_fork(start, live, env, pay);
+        return true
+    }
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
     pool_fork_with(live, code, env, pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 })
 }
