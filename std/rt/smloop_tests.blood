@@ -140,3 +140,33 @@ test "a second task cannot see a sleeping critical section on its unwind list" {
     }
     assert lock.into_inner() == 42 && held && separate
 }
+
+/// On one carrier the waker cannot start until the finite wait gives up
+/// its thread. On wider pools it may run before the wait begins.
+priv fn sm_test_poll() -> bool needs { std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let w = p.waker(std.sys.Token { raw: 42 })?
+    defer w.release()
+    let out: Vec<std.sys.PollEvent> = []
+    let seen = scope {
+        let child = fork { w.wake() }
+        let count = std.sys.Poll.wait(mut p, mut out, .Some(250_000_000)) ?? 0
+        child.join_ok()
+        count
+    }
+    std.sys.Poll.close(mut p)?
+    seen == 1 && tls_get(TLS_SM_TASK) != 0
+}
+
+test "a finite Poll wait lets its own child signal it on one carrier" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.sys.Poll.Live, std.tasks.PoolTasks } {
+        scope {
+            let parent = fork { sm_test_poll() ?? false }
+            assert parent.join_ok()
+        }
+    }
+}

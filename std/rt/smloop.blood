@@ -77,6 +77,7 @@ priv shareable extern service SmSys {
     fn eventfd_write(fd: i32, value: u64) -> i32 = "eventfd_write"
     fn epoll_wait(fd: i32, events: u64, n: i32, ms: i32) -> i32 = "epoll_wait"
     fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll"
+    fn ppoll(fds: u64, n: u64, timeout: Option<std.os.Timespec>, mask: u64) -> i32 = "ppoll"
     fn recv(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "recv"
     fn send(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "send"
     fn get_flags(fd: i32, cmd: i32) -> i32 = "fcntl"
@@ -370,16 +371,8 @@ pub fn sm_carrier(c: u64) -> u64 {
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
     while c != 0u64 { // a carrier has no end
-        let ms: i32 = -1i32
-        if rt_load_u64(c, C_NTIMERS) != 0u64 {
-            let at = std.rt.monotonic_ns()
-            let due = sm_due(sm_at(c, 0u64))
-            ms = if due <= at { 0i32 } else {
-                let left = (due - at - 1) / 1_000_000 + 1
-                if left > 0x7FFF_FFFFu64 { 0x7FFF_FFFFi32 } else { left.to_u32().to_i32() }
-            }
-        }
-        sm_poll_carrier(c, ms)
+        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_due(sm_at(c, 0)) } else { 0u64 }
+        sm_poll_carrier(c, due)
         let now = std.rt.monotonic_ns()
         while rt_load_u64(c, C_NTIMERS) != 0u64 && sm_due(sm_at(c, 0u64)) <= now {
             let t = sm_at(c, 0u64)

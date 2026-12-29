@@ -13524,6 +13524,8 @@ priv fn idle_poll_quiet_observer(
 }
 
 priv fn idle_poll_quiet_rescue_child() {
+    // This observer measures the native worker pool's rescue thread.
+    let _ = pool_start()
     let stop = std.sync.Shared.new_atomic<u64>(0)
     let waits = std.sync.Shared.new_atomic<u64>(0)
     let result = std.sync.Shared.new_atomic<u64>(0)
@@ -13643,6 +13645,8 @@ priv fn disarmed_resume_busy_observer(
 }
 
 priv fn disarmed_resume_busy_child() {
+    // This observer reads the native worker's slot and parked masks.
+    let _ = pool_start()
     let gate_a = r5_zero_buf(8)
     let parked = std.sync.Shared.new_atomic<u64>(0)
     let stop = std.sync.Shared.new_atomic<u64>(0)

@@ -537,6 +537,21 @@ priv fn linux_wait_raw(ep: i32, mut mode: std.sys.LinuxWaitMode, mut batch: std.
         std.Option.Some { value: ns } => ns > 0u64 && mode is std.sys.LinuxWaitMode.Pwait2,
         std.Option.None {} => false,
     };
+    if use_pwait2 && std.rt.tls_get(std.rt.TLS_SM_TASK) != 0 {
+        // The positive timeout normally uses a raw syscall. Probe without
+        // waiting and let the carrier wait for readability instead. Another
+        // consumer can drain the same queue, so keep the original deadline.
+        let due = std.rt.monotonic_ns().saturating_add(timeout_ns ?? 0)
+        loop {
+            let count = try {
+                std.os.EpollSys.epoll_wait_512(ep, mut batch, LINUX_POLL_BATCH.to_i32(), 0)?
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+            }
+            if count != 0 || std.rt.monotonic_ns() >= due { return count }
+            std.rt.sm_wait_readable(ep, due)
+        }
+    }
     if use_pwait2 {
         let ts: std.os.Timespec = match std.sys.poll_timespec(timeout_ns) {
             std.Option.Some { value } => value,

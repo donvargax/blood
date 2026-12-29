@@ -93,14 +93,21 @@ priv fn sm_socket(op: u64, fd: i32, bytes: u64, len: u64, flags: i32) -> i64 {
 /// Keep event copying, invalid argument handling and competing waits in epoll.
 @overflow(wrap)
 priv fn sm_epoll(fd: i32, events: u64, n: i32, ms: i32) -> i32 {
-    let t = tls_get(TLS_SM_TASK)
     let due = if ms < 0 { 0u64 } else { monotonic_ns() + ms.to_u32().to_u64() * 1_000_000 }
     loop {
         let found = provide { SmSys } { SmSys.epoll_wait(fd, events, n, 0) }
         if found != 0 || ms == 0 || (due != 0 && monotonic_ns() >= due) { return found }
-        rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (SM_READ << 32))
-        sm_wait_fds(t + T_SOCKET, 1, due)
+        sm_wait_readable(fd, due)
     }
+}
+
+/// Wait on the epoll instance itself until its next event or the absolute
+/// monotonic deadline. Both the libc and the nanosecond syscall path use it.
+@overflow(wrap)
+pub fn sm_wait_readable(fd: i32, due: u64) {
+    let t = tls_get(TLS_SM_TASK)
+    rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (SM_READ << 32))
+    sm_wait_fds(t + T_SOCKET, 1, due)
 }
 
 /// Each input array lives in its sleeping caller's stable frame. The carrier
@@ -149,7 +156,7 @@ priv fn sm_any_event(fds: u64, at: u64, n: u64) -> bool {
 }
 
 @overflow(wrap)
-priv fn sm_poll_carrier(c: u64, ms: i32) {
+priv fn sm_poll_carrier(c: u64, due: u64) {
     let wake = rt_load_u64(c, C_WAKE)
     let n = rt_load_u64(c, C_NFDS) + 2
     let fds = sm_poll_buffer(c, n)
@@ -164,7 +171,9 @@ priv fn sm_poll_carrier(c: u64, ms: i32) {
         at += bytes
         t = rt_load_u64(t, T_NEXT)
     }
-    let ready = provide { SmSys } { SmSys.poll(fds, n, ms) }
+    // Building the descriptor vector takes part of the remaining time.
+    let timeout: Option<u64> = if due == 0 { .None } else { .Some(due.saturating_sub(monotonic_ns())) }
+    let ready = provide { SmSys } { SmSys.ppoll(fds, n, std.sys.poll_timespec(timeout), 0) }
     if ready == 0 { return }
     // The combined vector can exceed the kernel's per-call descriptor
     // limit even when each individual poll is valid. Probe each separately.
