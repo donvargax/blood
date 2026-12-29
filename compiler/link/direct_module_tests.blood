@@ -536,6 +536,24 @@ test "pause reaches callers and closure dispatch in a forked program" {
     assert !cones.suspend_cone.contains(fork)
 }
 
+test "a pause below enter_blocking gives its callers no resumable body" {
+    let leaf = unit_id_symbol(compiler.SM_SUSPEND_SYM)
+    let fork = unit_id_symbol(compiler.SM_FORK_SYM)
+    let edge = unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("std.rt.enter_blocking")))
+    let caller = fixture_uid(blood.Hash { a: 1, b: 0, c: 0, d: 0 })
+    let both = fixture_uid(blood.Hash { a: 2, b: 0, c: 0, d: 0 })
+    let clean = UnitConeSeeds { arena: false, frame: false, alloc: false }
+    let edges = Map.new<UnitId, UnitEdges>()
+    edges.insert(caller, dm_edges(caller, .None, [edge]))
+    edges.insert(both, dm_edges(both, .None, [edge, leaf]))
+    edges.insert(edge, dm_edges(edge, .None, [leaf]))
+    edges.insert(leaf, dm_edges(leaf, .None, []))
+    edges.insert(fork, dm_edges(fork, .None, []))
+    let cones = cone_ids_from_seeds(edges, Vec.filled(edges.len(), clean).view_of())
+    assert !cones.suspend_cone.contains(edge) && !cones.suspend_cone.contains(caller)
+    assert cones.suspend_cone.contains(both) && cones.suspend_cone.contains(leaf)
+}
+
 test "a test batch refuses a repeated unit and record_unique_symbol a symbol collision" {
     {
         let target = "aarch64-apple-darwin"

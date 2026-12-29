@@ -139,7 +139,6 @@ The rows below are the executable results at `7e6945a60`. "OK" means the case's 
 
 Still true: with 1 carrier a computing task makes every other task wait. A parked task stays on the
 carrier that started it. An unlisted blocking C call holds its carrier.
-The demo web server can segfault when its clients disconnect, even after all of them were served.
 
 ### Runtime tests
 

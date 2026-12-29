@@ -730,6 +730,13 @@ priv fn cone_ids_from_seeds_in(
     let has_tasks = library || g.id_of.contains(fork_id)
     let in_suspend = Vec.filled(if has_tasks { n } else { 0u64 }, false)
     let q_suspend: Vec<u32> = []
+    // Marked before the walk and never queued, so the walk stops there; unmarked again after it.
+    let on_thread: Vec<u64> = []
+    if has_tasks {
+        for sym in compiler.SM_THREAD_SYMS {
+            if (try g.id_of.index_of(unit_id_symbol(sym))) is .Ok(i) { on_thread.push(i); in_suspend[i] = true }
+        }
+    }
     for i in 0..n {
         let e = vals[i]
         let ui = i.to_u32()
@@ -739,7 +746,7 @@ priv fn cone_ids_from_seeds_in(
             DIRTY_CONE_SEEDS
         }
         let missing = g.missing_callee[i]
-        if has_tasks && (seed.task_io || e.id == suspend_id || e.indirect_calls is .CallsClosures) {
+        if has_tasks && !in_suspend[i] && (seed.task_io || e.id == suspend_id || e.indirect_calls is .CallsClosures) {
             in_suspend[i] = true
             q_suspend.push(ui)
         }
@@ -763,6 +770,7 @@ priv fn cone_ids_from_seeds_in(
     let cal = cone_propagate_fifo(g.rev, mut in_alloc, mut q_alloc, mut no_wit, false)
     let suspend_cone = if has_tasks {
         let count = cone_propagate_fifo(g.rev, mut in_suspend, mut q_suspend, mut no_wit, false)
+        for i in on_thread { in_suspend[i] = false }
         cone_mark_to_set(g.id_of, in_suspend.view_of(), count)
     } else { Set.new<UnitId>() }
     UnitConesResult {

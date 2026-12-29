@@ -35,6 +35,10 @@ namespace compiler
 /// The scheduler's publication and suspension boundaries in a closed program.
 pub const SM_FORK_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.sm_fork"))
 pub const SM_SUSPEND_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.sm_suspend"))
+/// Waits that stay on the calling thread also in a task.
+pub const SM_THREAD_SYMS: [SymbolHash; 1] = [
+    symbol_hash(public_symbol("std.rt.enter_blocking")),
+]
 priv const SUSP_PARK_POINT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_point"))
 priv const SUSP_PARK_U32_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32"))
 priv const SUSP_PARK_U32_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32_raw"))

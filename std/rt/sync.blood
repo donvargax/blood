@@ -9478,7 +9478,9 @@ pub fn enter_blocking(kind: BlockKind) -> BlockToken {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
     let out = BlockTokenOut {}
     let out_a = block_token_out_addr(out)
+    let left = sm_thread_begin()
     let tok = enter_blocking_into(kind, out_a)
+    sm_thread_end(left)
     let _ = std.u64.black_box(out_a)
     tok
 }

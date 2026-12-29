@@ -3,6 +3,25 @@
 /// to finish unwinding on its carrier. Timeout and wake compete to unlink it.
 namespace std.rt;
 
+/// Leaves the current task, or a host's pending call, until [[sm_thread_end]]: a wait of the runtime
+/// itself belongs to the thread, and nothing called meanwhile parks a task. The compiler ends its search
+/// for functions that can pause at the functions that do this (`SM_THREAD_SYMS`). Otherwise all that may
+/// allocate, or give up a pool slot, would run with a frame of its own on every call.
+@inline
+pub fn sm_thread_begin() -> (u64, u64) {
+    let task = tls_get(TLS_SM_TASK)
+    let host = tls_get(TLS_SM_HOST)
+    if task != 0 { tls_set(TLS_SM_TASK, 0) }
+    if host != 0 { tls_set(TLS_SM_HOST, 0) }
+    (task, host)
+}
+
+@inline
+pub fn sm_thread_end(left: (u64, u64)) {
+    if left.0 != 0 { tls_set(TLS_SM_TASK, left.0) }
+    if left.1 != 0 { tls_set(TLS_SM_HOST, left.1) }
+}
+
 priv const SM_LINES: u64 = 256u64
 priv const SM_LINE_BYTES: u64 = 32u64
 priv const L_HEAD: u64 = 8u64
