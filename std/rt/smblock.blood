@@ -25,8 +25,64 @@ priv fn sm_set_errno(err: u32) {
     }
 }
 
+/// Readers of one blocking descriptor must not all enter the worker pool
+/// on the strength of a single byte or connection. The current reader
+/// hands the descriptor to the oldest waiter, which checks readiness anew.
+/// T_NEXT and T_PREV remain available to the general wait queues.
 @overflow(wrap)
-priv fn sm_block(code: u64) -> i64 {
+priv fn sm_reader_enter(line: u64, t: u64, fd: u64) {
+    rt_store_u64(t, T_SOCKET, fd | (SM_READ << 32))
+    mutex_lock_raw(line)
+    let head = rt_load_u64(line, L_READERS)
+    let prior = head
+    while prior != 0 && rt_load_u64(prior, T_SOCKET).to_u32() != fd.to_u32() {
+        prior = rt_load_u64(prior, T_READER_NEXT)
+    }
+    rt_store_u64(t, T_READER_NEXT, head)
+    rt_store_u64(line, L_READERS, t)
+    mutex_unlock_raw(line)
+    if prior != 0 { sm_suspend() }
+    sm_wait_fds(t + T_SOCKET, 1, 0)
+}
+
+@overflow(wrap)
+priv fn sm_reader_leave(line: u64, t: u64) {
+    let fd = rt_load_u64(t, T_SOCKET)
+    let next = 0u64
+    mutex_lock_raw(line)
+    let link = line + L_READERS
+    let p = rt_load_u64(link, 0)
+    while p != t {
+        if rt_load_u64(p, T_SOCKET) == fd { next = p }
+        link = p + T_READER_NEXT
+        p = rt_load_u64(link, 0)
+    }
+    rt_store_u64(link, 0, rt_load_u64(t, T_READER_NEXT))
+    mutex_unlock_raw(line)
+    if next != 0 { sm_enqueue(rt_load_u64(next, T_CARRIER), next, C_READY) }
+}
+
+/// Only wait for valid blocking reads. A zero-length read, a nonblocking
+/// descriptor or an invalid listener must reach libc immediately.
+priv fn sm_read_line(op: u64, fd: i32, length: u64) -> u64 {
+    if fd < 0 || (op == SM_IO_READ && length == 0) { return 0 }
+    let flags = provide { SmSys } { SmSys.get_flags(fd, SM_GETFL) }
+    if flags < 0 || (flags & (SM_NONBLOCK | std.os.O_WRONLY)) != 0 { return 0 }
+    provide { std.os.Libc } {
+        if op == SM_IO_ACCEPT {
+            if !std.rt.sm_accept_waitable(fd) { return 0 }
+        } else {
+            let stat = std.sys.zero_stat()
+            if (try std.os.Libc.fstat(fd, mut stat)) is .Err { return 0 }
+            // S_IFMT and S_IFIFO. Only pipes and FIFOs use this handoff.
+            if (std.sys.stat_mode(stat) & 0xf000) != 0x1000 { return 0 }
+        }
+    }
+    sm_line_for(sm_state(), fd.to_u32().to_u64() << 2)
+}
+
+@overflow(wrap)
+priv fn sm_block(code: u64, op: u64) -> i64 {
     let req = SmRequest {}
     let live = sm_request_addr(req)
     let result = live + 16
@@ -34,8 +90,41 @@ priv fn sm_block(code: u64) -> i64 {
     for i in 0..SM_BLOCK_WORDS {
         rt_store_u64(result, SM_BLOCK_ARGS + i * 8, tls_get(TLS_SM_ARGS + i * 8))
     }
+    if op == SM_IO_BLOCK {
+        if !sm_submit(live, (code, live + 8, 8)) { return -1 }
+    } else {
+        // fstat can itself block. Classify the file on a worker and perform
+        // the original call there when no descriptor wait is needed.
+        let fd = rt_load_u64(result, SM_BLOCK_ARGS).to_u32()
+        let first = rt_job_parts_fn(|| -> () {
+            let line = sm_read_line(op, fd.to_i32(), rt_load_u64(result, SM_BLOCK_ARGS + 16))
+            if line == 0 {
+                provide { JobSys } { JobSys.run(code, live + 8) }
+            } else {
+                rt_store_u64(live, 8, line)
+            }
+        })
+        if !sm_submit(live, first) { return -1 }
+        let line = rt_load_u64(live, 8)
+        if line != result {
+            let t = tls_get(TLS_SM_TASK)
+            sm_reader_enter(line, t, fd.to_u64())
+            rt_store_u64(live, 8, result)
+            atomic_store_at<u64>(live, 1, .Release)
+            let ran = sm_submit(live, (code, live + 8, 8))
+            sm_reader_leave(line, t)
+            if !ran { return -1 }
+        }
+    }
+    let value = rt_load_u64(result, 0).to_i64()
+    if value < 0 { sm_set_errno(rt_load_u64(result, SM_BLOCK_ERRNO).to_u32()) }
+    let _ = std.u64.black_box(live)
+    value
+}
+
+priv fn sm_submit(live: u64, job: (u64, u64, u64)) -> bool {
     loop {
-        match blocking_fork(live, code, live + 8, 8) {
+        match blocking_fork(live, job.0, job.1, job.2) {
             .Ok => break
             .Err(.Overloaded) => {
                 // The existing off-pool queue has no room. Yield this task
@@ -46,13 +135,10 @@ priv fn sm_block(code: u64) -> i64 {
             }
             .Err(err) => {
                 sm_set_errno(if err is .OutOfMemory { std.os.ENOMEM.to_u32() } else { std.os.EAGAIN.to_u32() })
-                return -1
+                return false
             }
         }
     }
     sm_wait_join(live, 0, 1)
-    let value = rt_load_u64(result, 0).to_i64()
-    if value < 0 { sm_set_errno(rt_load_u64(result, SM_BLOCK_ERRNO).to_u32()) }
-    let _ = std.u64.black_box(live)
-    value
+    true
 }

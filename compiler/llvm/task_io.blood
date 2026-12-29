@@ -10,9 +10,11 @@ pub fn task_io_op(symbol: str) -> u64 {
         "send" => std.rt.SM_IO_SEND
         "usleep" => std.rt.SM_IO_USLEEP
         "epoll_wait" => std.rt.SM_IO_EPOLL
-        "open" | "open64" | "openat" | "openat64" | "read" | "write" | "readv" | "writev"
+        "read" => std.rt.SM_IO_READ
+        "accept" | "accept4" => std.rt.SM_IO_ACCEPT
+        "open" | "open64" | "openat" | "openat64" | "write" | "readv" | "writev"
         | "pread" | "pread64" | "pwrite" | "pwrite64" | "fsync" | "fdatasync" | "close"
-        | "accept" | "accept4" | "connect" | "recvfrom" | "sendto" | "recvmsg" | "sendmsg"
+        | "connect" | "recvfrom" | "sendto" | "recvmsg" | "sendmsg"
         | "sendfile" | "sendfile64" | "pthread_join" | "nanosleep" | "waitpid" | "wait4"
         | "select" | "pselect" | "ppoll" | "epoll_pwait" | "epoll_pwait2" => std.rt.SM_IO_BLOCK
         _ => 0u64
@@ -68,7 +70,7 @@ priv fn task_block_job(mut fe: FnEmitter, sym: str, ty: str, site: CSite) -> str
 priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: CCalleeSpec, site: CSite, sym: str) -> bool {
     if site.task_op == 0 || site.task_args.len() != site.operands.len() { return false }
     let n_args = site.task_args.len()
-    if site.task_op == std.rt.SM_IO_BLOCK {
+    if std.rt.sm_uses_worker(site.task_op) {
         if n_args > std.rt.SM_BLOCK_WORDS { return false }
     } else if site.task_op == std.rt.SM_IO_USLEEP {
         if n_args != 1 { return false }
@@ -104,7 +106,7 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
         }
         task_io_store(mut out, fe, "%io_at_${n}_$i", std.rt.TLS_SM_ARGS + 8 * i, word)
     }
-    if site.task_op == std.rt.SM_IO_BLOCK {
+    if std.rt.sm_uses_worker(site.task_op) {
         let job = task_block_job(mut fe, sym, ty, site)
         task_io_store(mut out, fe, "%io_job_$n", std.rt.TLS_SM_RESULT, "ptrtoint (ptr $job to i64)")
     }

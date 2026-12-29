@@ -188,6 +188,8 @@ priv fn run_case(name: str) -> u8
         "flag" => flag(),
         "cancel" => cancel(),
         "fifo" => fifo(),
+        "readers" => many_readers(),
+        "immediate" => immediate_read(0) && immediate_read(std.os.O_NONBLOCK),
         "read" | "epoll" | "threadjoin" => raw_wait(name),
         "forks" => fork_jobs(),
         "threads" => os_threads(),

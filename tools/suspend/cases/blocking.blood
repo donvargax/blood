@@ -1,6 +1,8 @@
 namespace waits
 
 priv shareable extern service WaitSys {
+    fn pipe2(mut pair: std.sys.PipePair, flags: i32) -> i32 = "pipe2"
+    fn accept(fd: i32, address: u64, length: u64) -> i32 fails { std.os.Errno } = "accept"
     fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 = "mkfifo"
     fn write(fd: i32, buf: [u8]) -> i64 = "write"
     fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
@@ -91,5 +93,63 @@ priv fn raw_wait(mode: str) -> bool needs { std.tasks.Tasks, PollSys, WaitSys, s
         let read_ok = waiter.join_ok()
         let wrote = writer.join_ok()
         read_ok && wrote
+    }
+}
+
+/// One more reader than the default blocking pool has workers. A writer
+/// queued behind the reads cannot release them if all the workers are busy.
+priv fn many_readers() -> bool needs { std.tasks.Tasks, PollSys, WaitSys } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if PollSys.pipe(mut pair) != 0 { return false }
+    defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
+    let read = pair.read
+    let write = pair.write
+    let started = std.sync.Latch.new(65)
+    scope {
+        let jobs = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..65 {
+            jobs.push_linear(fork {
+                started.count_down()
+                read_one(read)
+            })
+        }
+        started.wait()
+        let writer = fork {
+            nap()
+            let sent = true
+            for _ in 0..65 { if !put_byte(write) { sent = false } }
+            sent
+        }
+        let ok = writer.join_ok()
+        for job in move jobs { if !job.join_ok() { ok = false } }
+        ok
+    }
+}
+
+/// No bytes are sent. A zero-length read or a read with O_NONBLOCK must
+/// return without waiting for a byte. A pipe cannot accept connections.
+priv fn immediate_read(flags: i32) -> bool needs { std.tasks.Tasks, PollSys, WaitSys } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if WaitSys.pipe2(mut pair, flags) != 0 { return false }
+    defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
+    let fd = pair.read
+    // A sandbox can reject accept before the kernel inspects its argument.
+    // Compare with the native thread in exactly the same environment.
+    let .Err(native) = try WaitSys.accept(fd, 0, 0) else { return false }
+    let expected = native.code
+    scope {
+        let child = fork {
+            let bytes: [u8; 1] = [0]
+            let bad = try WaitSys.accept(fd, 0, 0)
+            let ok = if flags == 0 {
+                let empty: [u8; 0] = []
+                (WaitSys.read(fd, mut empty) ?? -1) == 0
+            } else {
+                let result = try WaitSys.read(fd, mut bytes)
+                result is .Err(err) && err.code == std.os.EAGAIN
+            }
+            ok && bad is .Err(e) && e.code == expected
+        }
+        child.join_ok()
     }
 }

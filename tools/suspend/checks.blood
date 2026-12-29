@@ -2,7 +2,9 @@
 /// affects only that case. Keep the programs available for individual reruns.
 namespace suspend
 
-priv fn case_status(name: str) -> u64 {
+priv fn case_status(arm: str, name: str) -> u64 {
+    // Stock can exhaust its pool with the raw readers before the writer runs.
+    if arm == "stock" && name == "readers" { return 124 }
     match name {
         "term" | "stuck" => 143
         "handler" => 15
@@ -30,7 +32,7 @@ priv fn check_case(arm: str, kind: str, width: str, name: str, seconds: str) -> 
         .Signal { number } => 128 + number.to_u64()
         .Unknown => 1u64
     }
-    let expected = case_status(name)
+    let expected = case_status(arm, name)
     say("$arm kind=$kind width=$width case=$name exit=$code expected=$expected")?
     code == expected
 }
@@ -44,7 +46,7 @@ priv fn check_waits(seconds: str) needs { std.sys.Fs, std.sys.Process, std.sys.S
     libdemo()?
     let cases = [
         "join", "fan", "channel", "mutex", "semaphore", "latch", "barrier", "flag",
-        "term", "stuck", "handler", "cancel", "fifo", "read", "threadjoin", "clock",
+        "term", "stuck", "handler", "cancel", "fifo", "read", "readers", "immediate", "threadjoin", "clock",
         "poll0", "poll2", "negative", "duplicate", "null", "zero", "ready", "error",
         "pipe", "epoll", "steal", "threads", "forks", "divide", "arena",
     ]

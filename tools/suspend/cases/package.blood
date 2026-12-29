@@ -3,8 +3,8 @@ Package {
     entry: "waits.main"
     ffi: Ffi {
         symbols: [
-            "_exit", "close", "epoll_create1", "epoll_ctl", "epoll_wait", "getpid",
-            "kill", "mkfifo", "open", "pipe", "poll", "read", "signal", "wait_case", "write",
+            "_exit", "accept", "close", "epoll_create1", "epoll_ctl", "epoll_wait", "getpid",
+            "kill", "mkfifo", "open", "pipe", "pipe2", "poll", "read", "signal", "wait_case", "write",
         ]
     }
 }

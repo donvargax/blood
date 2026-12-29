@@ -430,6 +430,14 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, beg
     }
 }
 
+/// Only an untimed blocking listener can wait indefinitely for readability.
+/// Leave a socket with SO_RCVTIMEO set to the kernel on a blocking worker.
+pub fn std.rt.sm_accept_waitable(raw: i32) -> bool needs { std.os.Libc } {
+    if !(std.net_posix_is_listening(raw) ?? false) { return false }
+    let .Ok(end) = try std.net_sock_timeout_end_ns(raw, std.NET_SO_RCVTIMEO) else { return false }
+    end is .None
+}
+
 /// Whether POSIX socket `raw` listens, so its next `accept` can be waited for: `SO_ACCEPTCONN` on Linux,
 /// the state in `TCP_CONNECTION_INFO` on macOS. On any other socket `accept` fails at once. macOS cannot
 /// tell for a local (Unix) stream socket (`EOPNOTSUPP`), so there one without a peer counts as listening, and it

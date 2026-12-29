@@ -13,6 +13,13 @@ pub const SM_IO_SEND: u64 = 3u64
 pub const SM_IO_USLEEP: u64 = 4u64
 pub const SM_IO_EPOLL: u64 = 5u64
 pub const SM_IO_BLOCK: u64 = 6u64
+pub const SM_IO_READ: u64 = 7u64
+pub const SM_IO_ACCEPT: u64 = 8u64
+
+/// The emitter stages the address of a native job for these operations.
+pub fn sm_uses_worker(op: u64) -> bool {
+    op == SM_IO_BLOCK || op == SM_IO_READ || op == SM_IO_ACCEPT
+}
 
 priv const SM_MSG_DONTWAIT: i32 = 0x40i32
 priv const SM_GETFL: i32 = 3i32
@@ -38,8 +45,8 @@ priv fn sm_io_job() {
         0i64
     } else if op == SM_IO_EPOLL {
         sm_epoll(a.to_u32().to_i32(), b, d.to_u32().to_i32(), tls_get(TLS_SM_ARGS + 24).to_u32().to_i32()).to_i64()
-    } else if op == SM_IO_BLOCK {
-        sm_block(tls_get(TLS_SM_RESULT))
+    } else if sm_uses_worker(op) {
+        sm_block(tls_get(TLS_SM_RESULT), op)
     } else {
         sm_socket(op, a.to_u32().to_i32(), b, d, tls_get(TLS_SM_ARGS + 24).to_u32().to_i32())
     }

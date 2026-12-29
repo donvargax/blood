@@ -69,7 +69,8 @@ priv const T_PENDING_BOX: u64 = 216
 priv const T_PENDING_DROP: u64 = 224
 priv const T_UNWIND_BOX: u64 = 232
 priv const T_CLEANUP: u64 = 240
-priv const T_BYTES: u64 = 248
+priv const T_READER_NEXT: u64 = 248
+priv const T_BYTES: u64 = 256
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
