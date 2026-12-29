@@ -2167,7 +2167,11 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     } else {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
-    if !std.rt.pool_fork(live_addr, code, env, pay) { std.rt.pool_run_inline(live_addr, code, env, pay) }
+    if std.rt.sm_enabled() {
+        std.rt.sm_fork(code, live_addr, env, pay)
+    } else if !std.rt.pool_fork(live_addr, code, env, pay) {
+        std.rt.pool_run_inline(live_addr, code, env, pay)
+    }
     live_addr | std.rt.TASK_ID_SCHED_POOL
 }
 /// [[det_scope_exit]] for the pool: cancel, run jobs until no child is live, then unlink the node.

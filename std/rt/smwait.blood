@@ -1,0 +1,113 @@
+/// Address waits for the carrier loop. The predicate and publication share the
+/// same lock as notification. A wake only enqueues, even if the task has yet
+/// to finish unwinding on its carrier. Timeout and wake compete to unlink it.
+namespace std.rt;
+
+priv const SM_LINES: u64 = 256u64
+priv const SM_LINE_BYTES: u64 = 24u64
+priv const L_HEAD: u64 = 8u64
+priv const L_TAIL: u64 = 16u64
+
+@overflow(wrap)
+priv fn sm_line_for(state: u64, word: u64) -> u64 {
+    let hash = (word >> 2u64) ^ (word >> 12u64) ^ (word >> 22u64)
+    state + SM_FIRST_LINE + (hash % SM_LINES) * SM_LINE_BYTES
+}
+
+/// Called with the line locked. T_PREV points to the link that names this task.
+@overflow(wrap)
+priv fn sm_link(line: u64, t: u64, word: u64) {
+    let tail = rt_load_u64(line, L_TAIL)
+    let link = if tail == 0 { line + L_HEAD } else { tail + T_NEXT }
+    rt_store_u64(t, T_WORD, word)
+    rt_store_u64(t, T_NEXT, 0)
+    rt_store_u64(t, T_PREV, link)
+    rt_store_u64(link, 0, t)
+    rt_store_u64(line, L_TAIL, t)
+}
+
+@overflow(wrap)
+priv fn sm_unlink(line: u64, t: u64) {
+    let link = rt_load_u64(t, T_PREV)
+    let next = rt_load_u64(t, T_NEXT)
+    rt_store_u64(link, 0, next)
+    if next != 0 {
+        rt_store_u64(next, T_PREV, link)
+    } else {
+        rt_store_u64(line, L_TAIL, if link == line + L_HEAD { 0u64 } else { link - T_NEXT })
+    }
+    rt_store_u64(t, T_PREV, 0)
+}
+
+priv fn sm_expire(t: u64) -> bool {
+    let word = rt_load_u64(t, T_WORD)
+    if word == 0 { return true }
+    let line = sm_line_for(sm_state(), word)
+    mutex_lock_raw(line)
+    let claimed = rt_load_u64(t, T_PREV) != 0
+    if claimed { sm_unlink(line, t) }
+    mutex_unlock_raw(line)
+    claimed
+}
+
+pub enum SmWake { One, All }
+
+/// Never dereference the word here. The publishing scope may already have
+/// released its last reference to it. Native futex waiters remain independent.
+@overflow(wrap)
+pub fn sm_notify(word: u64, how: SmWake) {
+    let state = sm_state()
+    if state < 2 { return }
+    let line = sm_line_for(state, word)
+    mutex_lock_raw(line)
+    let t = rt_load_u64(line, L_HEAD)
+    while t != 0 {
+        let next = rt_load_u64(t, T_NEXT)
+        if rt_load_u64(t, T_WORD) == word {
+            sm_unlink(line, t)
+            sm_enqueue(rt_load_u64(t, T_CARRIER), t, C_READY)
+            if how is .One { break }
+        }
+        t = next
+    }
+    mutex_unlock_raw(line)
+}
+
+@overflow(wrap)
+priv fn sm_wait_join(live: u64, cell: u64, cap: u64) {
+    let t = tls_get(TLS_SM_TASK)
+    let line = sm_line_for(sm_state(), live)
+    loop {
+        mutex_lock_raw(line)
+        if pool_waited(live, cell, cap) {
+            mutex_unlock_raw(line)
+            return
+        }
+        sm_link(line, t, live)
+        mutex_unlock_raw(line)
+        sm_suspend()
+    }
+}
+
+/// Park on the same address used by native waiters. A deadline is optional.
+@overflow(wrap)
+priv fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
+    let t = tls_get(TLS_SM_TASK)
+    let due = match timeout {
+        .Some(ns) => {
+            let now = monotonic_ns()
+            if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+        }
+        .None => 0u64
+    }
+    let line = sm_line_for(sm_state(), word)
+    mutex_lock_raw(line)
+    if atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect {
+        mutex_unlock_raw(line)
+        return
+    }
+    sm_link(line, t, word)
+    mutex_unlock_raw(line)
+    rt_store_u64(t, T_DUE, due)
+    sm_suspend()
+}

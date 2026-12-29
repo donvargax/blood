@@ -1,18 +1,13 @@
-/// The run loop for forked jobs that are state machines, beside the pool: `pool_fork` hands it every
-/// job whose code has a resumable body (the link pass in blood_suspend_exe.cpp says which and makes
-/// the bodies). Without the pass `sm_starter` answers 0 and the pool runs every job as before.
-///
-/// One carrier thread per pool width ([[std.rt.pool_width]], so `BLOOD_THREADS` counts), each with
-/// its own epoll, timers and tasks. A task stays on the carrier that started it: a resumed frame may
-/// hold thread-local addresses. No limit on tasks or fds here.
-///
-/// On SIGTERM it writes what paused and resumed to stderr and exits (an experiment's counters).
+/// Linux task carriers for compiler-generated state machines. A task that has
+/// started stays on its carrier because its frames can hold thread-local addresses.
+/// New jobs and ready frames have separate queues. Only a carrier touches its timers.
 namespace std.rt;
 
 /// Root slot holding the loop's state page: 0 none, 1 being made, else its address.
 priv const ROOT_SM_STATE: u64 = 240u64;
-/// Thread block slot holding the task a carrier is running.
-priv const TLS_SM_TASK: u64 = 496u64;
+/// Current task on a carrier. Zero on a regular thread and in the scheduler.
+pub const TLS_SM_TASK: u64 = 496u64
+
 
 // state page
 priv const SM_CARRIERS: u64 = 0u64;
@@ -28,15 +23,17 @@ priv const SM_PAUSED: u64 = 72u64;
 priv const SM_PAUSED_PEAK: u64 = 80u64;
 priv const SM_LIVE_PEAK: u64 = 88u64;
 priv const SM_SIGFD: u64 = 96u64;
-priv const SM_FIRST_CARRIER: u64 = 128u64;
+priv const SM_ONE: u64 = 104u64
+priv const SM_FIRST_LINE: u64 = 128u64
+priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 128u64;
 priv const C_EP: u64 = 0u64;
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
-priv const C_OWNER: u64 = 24u64;
+priv const C_READY: u64 = 72u64;
 priv const C_INBOX: u64 = 32u64;
-priv const C_TAIL: u64 = 40u64;
+priv const Q_TAIL: u64 = 8u64;
 priv const C_TIMERS: u64 = 48u64;
 priv const C_NTIMERS: u64 = 56u64;
 priv const C_CAPTIMERS: u64 = 64u64;
@@ -51,7 +48,20 @@ priv const T_FD: u64 = 48u64;
 priv const T_EVENTS: u64 = 56u64;
 priv const T_DUE: u64 = 64u64;
 priv const T_HEAP: u64 = 72u64;
-priv const T_BYTES: u64 = 80u64;
+priv const T_CARRIER: u64 = 80u64
+priv const T_WORD: u64 = 88u64
+priv const T_PREV: u64 = 96u64
+priv const T_ARENA: u64 = 104u64
+priv const T_WM: u64 = 112u64
+priv const T_DROPS: u64 = 120u64
+priv const T_SCOPE: u64 = 128u64
+priv const T_CANCEL: u64 = 136u64
+priv const T_HUB: u64 = 144u64
+priv const T_CANCEL_WAIT: u64 = 152u64
+priv const T_MASK: u64 = 160u64
+priv const T_JOB: u64 = 168u64
+priv const T_LOCKDEP: u64 = 176u64
+priv const T_BYTES: u64 = 184u64
 priv const T_NO_FD: u64 = 0xFFFF_FFFFu64;
 
 priv const SM_POLLIN: u32 = 1u32;
@@ -76,20 +86,17 @@ priv shareable extern service SmSys {
 
 priv shareable extern service SmEntry { @c_symbol("blood_rt_sm_carrier") fn entry() -> std.ffi.CFn<u64>; }
 
-// --- what the pass fills in: each body here is only a placeholder ---
+/// Only the program backend that lowers task calls selects this scheduler.
+@inline(never)
+pub fn sm_enabled() -> bool { std.u64.black_box(0u64) != 0u64 }
 
-/// The C entry point that starts `code`'s resumable body, or 0.
+/// Publish the leaf wait. Callers replace the null child with their own handle
+/// on the way out. The scheduler clears the state before resuming the root.
 @inline(never)
-pub fn sm_starter(code: u64) -> u64 { std.u64.black_box(0u64) & code }
-@inline(never)
-pub fn sm_call_start(start: u64, env: u64) -> u64 { std.u64.black_box(start ^ env) }
-/// Resumes the machine; 1 once it has finished.
-@inline(never)
-pub fn sm_resume(handle: u64) -> u64 { std.u64.black_box(handle) }
-@inline(never)
-pub fn sm_done(handle: u64) -> u64 { std.u64.black_box(handle) }
-@inline(never)
-pub fn sm_destroy(handle: u64) { let _ = std.u64.black_box(handle) }
+pub fn sm_suspend() {
+    tls_set(TLS_CONT_END, 0)
+    tls_set(TLS_CONT_STATE, CONT_STATE_PARKING)
+}
 
 // --- small things ---
 
@@ -284,16 +291,6 @@ pub fn sm_wait_poll(fds: u64, n: u64, ms: u64) -> bool {
     sm_pause(word & T_NO_FD, ((word >> 32u64) & 0xFFFFu64).to_u32(), due, SM_ON_POLL)
 }
 
-/// `std.rt.park_point(word, expect, timeout)` in a task: a sleep. Without a timeout the park is left
-/// to block the carrier. A cancel of the task's scope does not end the sleep early.
-@inline(never) @overflow(wrap)
-pub fn sm_wait_park(word: u64, expect: u32, timeout: std.Option<u64>) -> bool {
-    if tls_get(TLS_SM_TASK) == 0u64 { return false }
-    let ns: u64 = match timeout { .Some(v) => v, .None => 0u64 }
-    if ns == 0u64 || std.rt.atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect { return false }
-    sm_pause(T_NO_FD, 0u32, std.rt.monotonic_ns() + ns, SM_ON_SLEEP)
-}
-
 // --- the carriers ---
 
 @overflow(wrap)
@@ -306,11 +303,76 @@ priv fn sm_ctl(ep: u64, op: i32, fd: u64, events: u32, data: u64) -> i32 {
     r
 }
 
-/// After a start or a resume: finish the job, or arm what it now waits for.
+/// The list is protected only while linking and detaching, never while running.
 @overflow(wrap)
-priv fn sm_settle(state: u64, c: u64, t: u64, done: u64) {
-    if done != 0u64 {
-        sm_destroy(rt_load_u64(t, T_HANDLE))
+priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
+    rt_store_u64(t, T_NEXT, 0)
+    mutex_lock_raw(c + C_LOCK)
+    let tail = rt_load_u64(c, queue + Q_TAIL)
+    if tail == 0 { rt_store_u64(c, queue, t) } else { rt_store_u64(tail, T_NEXT, t) }
+    rt_store_u64(c, queue + Q_TAIL, t)
+    mutex_unlock_raw(c + C_LOCK)
+    let wake = rt_load_u64(c, C_WAKE).to_u32().to_i32()
+    let _ = provide { SmSys } { SmSys.write(wake, sm_state() + SM_ONE, 8u64) }
+}
+
+@overflow(wrap)
+priv fn sm_take(c: u64, queue: u64) -> u64 {
+    mutex_lock_raw(c + C_LOCK)
+    let t = rt_load_u64(c, queue)
+    rt_store_u64(c, queue, 0)
+    rt_store_u64(c, queue + Q_TAIL, 0)
+    mutex_unlock_raw(c + C_LOCK)
+    t
+}
+
+/// Swap only task-owned state. Allocator caches and thread identity remain with the carrier.
+priv fn sm_swap_tls(t: u64, off: u64, slot: u64) {
+    let saved = tls_get(slot)
+    tls_set(slot, rt_load_u64(t, off))
+    rt_store_u64(t, off, saved)
+}
+
+priv fn sm_swap_state(t: u64, off: u64, slot: u8) {
+    let saved = rt_state_get(slot)
+    rt_state_set(slot, rt_load_u64(t, off))
+    rt_store_u64(t, off, saved)
+}
+
+priv fn sm_switch(t: u64) {
+    sm_swap_state(t, T_ARENA, STATE_ARENA_BASE)
+    sm_swap_state(t, T_WM, STATE_ARENA_WM)
+    sm_swap_state(t, T_DROPS, STATE_ARENA_DROPS)
+    sm_swap_state(t, T_SCOPE, STATE_ACTIVE_SCOPE)
+    sm_swap_tls(t, T_CANCEL, TLS_CANCEL_CELL)
+    sm_swap_tls(t, T_HUB, TLS_CANCEL_HUB)
+    sm_swap_tls(t, T_CANCEL_WAIT, TLS_CANCEL_WAIT)
+    sm_swap_tls(t, T_MASK, TLS_MASK_DEPTH)
+    sm_swap_tls(t, T_JOB, TLS_JOB_ID)
+    sm_swap_tls(t, T_LOCKDEP, TLS_LOCKDEP)
+}
+
+@overflow(wrap)
+priv fn sm_run(state: u64, c: u64, t: u64) {
+    let handle = rt_load_u64(t, T_HANDLE)
+    rt_store_u64(t, T_CARRIER, c)
+    sm_switch(t)
+    tls_set(TLS_SM_TASK, t)
+    tls_set(TLS_CONT_END, if handle == 0 { rt_load_u64(t, T_START) } else { handle })
+    tls_set(TLS_CONT_STATE, if handle == 0 { CONT_STATE_RUNNING } else { CONT_STATE_RESUMING })
+    provide { JobSys } { JobSys.run(0, rt_load_u64(t, T_ENV)) }
+    let parked = tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING
+    rt_store_u64(t, T_HANDLE, tls_get(TLS_CONT_END))
+    tls_set(TLS_CONT_END, 0)
+    tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
+    tls_set(TLS_SM_TASK, 0)
+    if !parked && rt_state_get(STATE_ARENA_BASE) != 0 {
+        arena_release()
+        arena_block_free(rt_state_get(STATE_ARENA_BASE))
+        rt_state_set(STATE_ARENA_BASE, 0)
+    }
+    sm_switch(t)
+    if !parked {
         pool_done_at_cell(pool_page(), rt_load_u64(t, T_LIVE), rt_load_u64(t, T_CELL))
         rt_free(rt_load_u64(t, T_ENV))
         rt_free(t)
@@ -322,23 +384,17 @@ priv fn sm_settle(state: u64, c: u64, t: u64, done: u64) {
     if fd != T_NO_FD {
         let ep = rt_load_u64(c, C_EP)
         let events = rt_load_u64(t, T_EVENTS).to_u32() | SM_ONESHOT
-        // MOD first: the fd is in the set after its first wait; ADD when it is not.
         if sm_ctl(ep, 3i32, fd, events, t) != 0i32 && sm_ctl(ep, 1i32, fd, events, t) != 0i32 { sm_fail(3u64) }
     }
-    if due != 0u64 { sm_heap_add(c, t) } else if fd == T_NO_FD { sm_fail(4u64) }
+    if due != 0 { sm_heap_add(c, t) }
 }
 
-@overflow(wrap)
 priv fn sm_wake(state: u64, c: u64, t: u64) {
-    if rt_load_u64(t, T_HEAP) != 0u64 { sm_heap_remove(c, t) }
+    if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
     rt_store_u64(t, T_FD, T_NO_FD)
-    rt_store_u64(t, T_DUE, 0u64)
-    let _ = sm_count(state, SM_PAUSED, 0u64 - 1u64)
-    let _ = sm_count(state, SM_RESUMED, 1u64)
-    tls_set(TLS_SM_TASK, t)
-    let done = sm_resume(rt_load_u64(t, T_HANDLE))
-    tls_set(TLS_SM_TASK, 0u64)
-    sm_settle(state, c, t, done)
+    rt_store_u64(t, T_DUE, 0)
+    rt_store_u64(t, T_WORD, 0)
+    sm_run(state, c, t)
 }
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
@@ -353,7 +409,10 @@ pub fn sm_carrier(c: u64) -> u64 {
         if rt_load_u64(c, C_NTIMERS) != 0u64 {
             let at = std.rt.monotonic_ns()
             let due = sm_due(sm_at(c, 0u64))
-            ms = if due <= at { 0i32 } else { ((due - at + 999_999u64) / 1_000_000u64).to_u32().to_i32() }
+            ms = if due <= at { 0i32 } else {
+                let left = (due - at - 1) / 1_000_000 + 1
+                if left > 0x7FFF_FFFFu64 { 0x7FFF_FFFFi32 } else { left.to_u32().to_i32() }
+            }
         }
         let n = provide { SmSys } { SmSys.epoll_wait(ep, events, SM_EVENTS.to_u32().to_i32(), ms) }
         if n > 0i32 {
@@ -375,20 +434,19 @@ pub fn sm_carrier(c: u64) -> u64 {
             let t = sm_at(c, 0u64)
             let fd = rt_load_u64(t, T_FD)
             if fd != T_NO_FD { let _ = sm_ctl(rt_load_u64(c, C_EP), 2i32, fd, 0u32, 0u64) } // a timed poll ran out
-            sm_wake(state, c, t)
+            sm_heap_remove(c, t)
+            if sm_expire(t) { sm_wake(state, c, t) }
         }
-        std.rt.mutex_lock_at(c + C_LOCK, c + C_OWNER)
-        let t = rt_load_u64(c, C_INBOX)
-        rt_store_u64(c, C_INBOX, 0u64)
-        rt_store_u64(c, C_TAIL, 0u64)
-        std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER)
-        while t != 0u64 {
+        let t = sm_take(c, C_READY)
+        while t != 0 {
             let next = rt_load_u64(t, T_NEXT)
-            tls_set(TLS_SM_TASK, t)
-            let handle = sm_call_start(rt_load_u64(t, T_START), rt_load_u64(t, T_ENV))
-            tls_set(TLS_SM_TASK, 0u64)
-            rt_store_u64(t, T_HANDLE, handle)
-            sm_settle(state, c, t, sm_done(handle))
+            sm_wake(state, c, t)
+            t = next
+        }
+        t = sm_take(c, C_INBOX)
+        while t != 0 {
+            let next = rt_load_u64(t, T_NEXT)
+            sm_run(state, c, t)
             t = next
         }
     }
@@ -400,6 +458,7 @@ priv fn sm_boot() -> u64 {
     let n: u64 = provide { std.os.Libc } { std.rt.pool_width() }
     let state = sm_zeroed(SM_FIRST_CARRIER + n * C_STRIDE)
     rt_store_u64(state, SM_CARRIERS, n)
+    rt_store_u64(state, SM_ONE, 1)
     // SIGTERM is read through carrier 0's epoll, so every thread started from here blocks it.
     let set = sm_zeroed(128u64)
     rt_store_u64(set, 0u64, 1u64 << 14u64)
@@ -434,12 +493,6 @@ priv fn sm_boot() -> u64 {
 /// Queues the job on a carrier. `env` holds `pay` bytes, copied as the pool copies them.
 @inline(never) @overflow(wrap)
 pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
-    // Never taken: it keeps the wait functions, which only the pass's state machines call, in the link.
-    if std.u64.black_box(0u64) == 1u64 {
-        let _ = sm_wait_io(start, live)
-        let _ = sm_wait_poll(start, live, env)
-        let _ = sm_wait_park(start, live.to_u32(), .Some(pay))
-    }
     let state = sm_state()
     if state < 2u64 {
         let (_, won) = std.rt.atomic_cas_at<u64>(rt_root_addr<RtRoot>() + ROOT_SM_STATE, 0u64, 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
@@ -459,14 +512,5 @@ pub fn sm_fork(start: u64, live: u64, env: u64, pay: u64) {
     sm_peak(state, SM_LIVE_PEAK, forked - std.rt.atomic_load_at<u64>(state + SM_FINISHED, std.sync.Ordering.SeqCst))
     let turn = sm_count(state, SM_TURN, 1u64)
     let c = state + SM_FIRST_CARRIER + (turn % rt_load_u64(state, SM_CARRIERS)) * C_STRIDE
-    std.rt.mutex_lock_at(c + C_LOCK, c + C_OWNER)
-    let tail = rt_load_u64(c, C_TAIL)
-    if tail == 0u64 { rt_store_u64(c, C_INBOX, t) } else { rt_store_u64(tail, T_NEXT, t) }
-    rt_store_u64(c, C_TAIL, t)
-    std.rt.mutex_unlock_at(c + C_LOCK, c + C_OWNER)
-    let one = sm_zeroed(8u64)
-    rt_store_u64(one, 0u64, 1u64)
-    let wrote = provide { SmSys } { SmSys.write(rt_load_u64(c, C_WAKE).to_u32().to_i32(), one, 8u64) }
-    rt_free(one)
-    if wrote != 8i64 { sm_fail(12u64) }
+    sm_enqueue(c, t, C_INBOX)
 }

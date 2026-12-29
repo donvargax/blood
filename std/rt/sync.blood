@@ -7153,12 +7153,7 @@ priv fn pool_fork_with(live: u64, code: u64, env: u64, pay: u64, hooks: ForkHook
 /// fork whose parent blocks on a channel or mutex before joining cannot deadlock.
 @overflow(trap)
 pub fn pool_fork(live: u64, code: u64, env: u64, pay: u64) -> bool {
-    // A job with a resumable body runs on the loop in smloop.blood instead (0 without the link pass).
-    let start: u64 = std.rt.sm_starter(code);
-    if start != 0u64 {
-        std.rt.sm_fork(start, live, env, pay);
-        return true
-    }
+
     let none: (u64, u64, u64) = (0u64, 0u64, 0u64);
     pool_fork_with(live, code, env, pay, ForkHooks { prepare: none, alloc: none, ring: none, out_a: 0u64 })
 }
@@ -7221,6 +7216,7 @@ priv fn live_done(live: u64) -> u64 {
 /// place. Uses the address alone: by now the owner may have ended the scope and popped its frame.
 @inline
 priv fn live_wake_place(live: u64, prev: u64) {
+    sm_notify(live, .All)
     if (prev & LIVE_PLACE_BIT) != 0u64 { std.rt.wake_all_u32(live) }
 }
 
@@ -9230,6 +9226,11 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
 
 @overflow(trap)
 priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
+    if tls_get(TLS_SM_TASK) != 0 {
+        sm_wait_join(live, cell, cap)
+        pool_wait_check_trap(live, cell)
+        return
+    }
     if pool_waited(live, cell, cap) {
         pool_slot0_release();
         pool_wait_check_trap(live, cell);
@@ -9325,6 +9326,10 @@ priv const PLACE_SLICE_NS: u64 = 50_000_000;
 /// unrelated queued jobs only once [[pool_carriers_full]] holds.
 @overflow(trap)
 pub fn pool_wait_place(live: u64, cap: u64) {
+    if tls_get(TLS_SM_TASK) != 0 {
+        pool_wait(live, 0, cap)
+        return
+    }
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
     if cap > 1 && page != 0
         && std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, std.sync.Ordering.Acquire) == POOL_RUNNING
@@ -9669,6 +9674,10 @@ pub fn park_point(
     min_last_now: u64 = 0,
 ) {
     if timeout_ns is .Some(0) { return }
+    if tls_get(TLS_SM_TASK) != 0 {
+        sm_wait_park(addr, expect, timeout_ns)
+        return
+    }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
