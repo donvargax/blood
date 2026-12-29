@@ -26,12 +26,13 @@ test "resumed results fit between the I/O request and the current task" {
     assert std.rt.TLS_SM_ARGS + 6 * 8 <= std.rt.TLS_SM_RESULT
     assert std.rt.TLS_SM_RESULT + 8 <= std.rt.TLS_CONT_RESULT
     assert std.rt.TLS_CONT_RESULT + REG_AGGREGATE_BYTES <= std.rt.TLS_SM_TASK
-    assert std.rt.TLS_SM_TASK + 8 <= std.rt.TLS_BYTES
+    assert std.rt.TLS_SM_TASK + 8 <= std.rt.TLS_SM_HOST
+    assert std.rt.TLS_SM_HOST + 8 <= std.rt.TLS_BYTES
 }
 
-test "task dispatch belongs to the Linux program runtime" {
+test "task dispatch belongs to Linux programs and runtime-owning libraries" {
     assert task_target(.X86_64Linux, .Program)
-    assert !task_target(.X86_64Linux, .Library)
+    assert task_target(.X86_64Linux, .Library)
     assert !task_target(.X86_64Linux, .Shared)
     assert !task_target(.Wasm32Wasi, .Program)
     assert unit_rt_ir(test_rt_input())?.contains("call void @llvm.coro.resume(ptr %frame)")

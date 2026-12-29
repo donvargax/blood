@@ -266,7 +266,7 @@ pub fn lto_default_eligible(target: Target) -> bool {
 pub fn lto_mode_for(opt_in: str, opt_out: str, purpose: EmitPurpose, kind: LinkKind, target: Target) -> LtoMode {
     if env_switch_on(opt_out) { return LtoMode.Off }
     if std.text.trim(opt_in) != "" { return lto_mode_from(opt_in, opt_out) }
-    if purpose is EmitPurpose.Release && kind is LinkKind.CDylib && lto_default_eligible(target) { return LtoMode.Full }
+    if purpose is EmitPurpose.Release && kind is LinkKind.CDylib && lto_default_eligible(target) { return LtoMode.Thin }
     LtoMode.Off
 }
 
@@ -496,7 +496,7 @@ priv const EMIT_RELOCS_ENV: str = "BLOOD_EMIT_RELOCS"
 /// `link_objects_staged` never re-probes and cannot diverge across the `flock` wait or fallback;
 /// all three stay `None` in pure `link_plan_for` / `link_knobs_of_flags` and are dropped by
 /// `link_knobs_for_driver(..., false)`.
-pub struct LinkKnobs { lto: LtoMode = .Off, pgo: PgoMode = .Off, emit_relocs: bool = false, tls_gnu2: bool = false, lld_tlsdesc: bool = false, sanitizer: compiler.Sanitizer = .None, opt: Option<OptLevel> = .None, thinlto_jobs: Option<u64> = .None, thinlto_cache_shared: bool = false, probed_lld: Option<LinkLld> = .None, probed_tlsdesc: Option<bool> = .None, pub probed_target: Option<str> = .None, pub suspend_plugin: str = "" }
+pub struct LinkKnobs { lto: LtoMode = .Off, pgo: PgoMode = .Off, emit_relocs: bool = false, tls_gnu2: bool = false, lld_tlsdesc: bool = false, sanitizer: compiler.Sanitizer = .None, opt: Option<OptLevel> = .None, thinlto_jobs: Option<u64> = .None, thinlto_cache_shared: bool = false, probed_lld: Option<LinkLld> = .None, probed_tlsdesc: Option<bool> = .None, pub probed_target: Option<str> = .None }
 
 /// Whether `BLOOD_EMIT_RELOCS` asks a Release ELF image to keep its relocations for BOLT.
 pub fn link_emit_relocs() -> bool needs { std.os.Libc } { env_switch_on(env_text(EMIT_RELOCS_ENV)) }
@@ -1086,8 +1086,6 @@ pub fn link_lto_args_for(plan: LinkPlan, lld: LinkLld, mode: LtoMode) -> Vec<str
         for a in link_thinlto_tuning_args(target, has_cache, plan.knobs.thinlto_jobs, plan.knobs.thinlto_cache_shared) { out.push(a.clone()) }
     }
     for a in link_lto_target_args(target, plan.lto_cpu, plan.lto_features) { out.push(a.clone()) }
-    // the pass that compiles waiting handlers into state machines (compiler/suspend)
-    if mode is LtoMode.Full && plan.kind is LinkKind.CDylib && plan.knobs.suspend_plugin != "" { out.push("-Wl,--load-pass-plugin=${plan.knobs.suspend_plugin}") }
     out
 }
 

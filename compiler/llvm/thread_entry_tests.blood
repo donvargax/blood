@@ -3,6 +3,8 @@
 namespace compiler
 
 test "blood_rt_thread_entry hooks are registered, sorted, and emit hidden bare PoolEntry wrappers" {
+    assert blood.is_internal_export_hook("blood_rt_sm_carrier")
+    assert bare_runtime_export_hook("blood_rt_sm_carrier", .Library, .X86_64Linux, false) == .Some(.PoolEntry)
     assert blood.is_internal_export_hook("blood_rt_thread_entry")
     assert blood.is_internal_export_hook("blood_rt_thread_entry_win")
     for i in 1..blood.INTERNAL_EXPORT_HOOKS.len() {

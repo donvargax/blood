@@ -438,7 +438,7 @@ priv fn emit_scan_merge(
         i += 1u64
     }
     if i < n { fail EmitFault.BodyGap { item: "#${prog.units[i].content.a}", reason: "missing scan row" } }
-    let cones = blood.link.cone_ids_from_seeds(edges, cone_seeds.view_of())
+    let cones = blood.link.cone_ids_from_seeds(edges, cone_seeds.view_of(), prog.rt_mode is .Library)
     // For duplicate UnitIds, only the final edges row retained in `edges` supplies `make_fns`.
     let make_fns: Option<Map<blood.link.UnitId, Vec<blood.link.UnitId>>> = if collect_leaves {
         let mf = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()

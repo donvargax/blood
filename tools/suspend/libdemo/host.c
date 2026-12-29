@@ -1,5 +1,5 @@
 // The program that loads the library `suspend libdemo` builds. It provides the few `blood_sm_*`
-// functions the library pass calls for one waiting export (../pass/blood_suspend_lib.cpp), starts two
+// functions the compiled export calls when it waits. The host starts two
 // calls on one thread and resumes each when its time has passed. It exits 0 only when both were
 // pending at once and the shorter one, started second, ended first.
 #include <dlfcn.h>
@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <string.h>
 
 typedef struct {
   void *machine; // the paused state machine; 0 when the call is not pending
@@ -39,8 +40,8 @@ uint8_t blood_sm_wait_poll(void *fds, uint64_t n, uint64_t timeout_ms) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: host LIBRARY\n");
+  if (argc != 2 && argc != 3) {
+    fprintf(stderr, "usage: host LIBRARY [CASE|--plain]\n");
     return 2;
   }
   void *library = dlopen(argv[1], RTLD_NOW);
@@ -48,8 +49,32 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s\n", dlerror());
     return 1;
   }
+  if (argc == 3 && strcmp(argv[2], "--plain")) {
+    uint8_t (*run)(const char *, uint64_t) = dlsym(library, "wait_case");
+    int32_t (*trapped)(void) = dlsym(library, "blood_cdylib_last_trap");
+    const char *(*message)(void) = dlsym(library, "blood_last_trap_msg");
+    if (!run || !trapped || !message)
+      return 2;
+    Call call = {0};
+    current = &call;
+    uint8_t result = run(argv[2], strlen(argv[2]));
+    if (trapped()) {
+      fprintf(stderr, "%s\n", message());
+      return 101;
+    }
+    return call.machine ? 1 : result;
+  }
   uint64_t (*wait)(uint64_t) = (uint64_t (*)(uint64_t))dlsym(library, "app_wait");
   int32_t (*paused)(void) = (int32_t (*)(void))dlsym(library, "blood_sm_path");
+  if (argc == 3 && wait) {
+    Call plain = {0};
+    current = &plain;
+    uint64_t start = now_ms();
+    if (wait(300) != 600 || plain.machine || wait(100) != 200 || plain.machine)
+      return 1;
+    printf("two synchronous calls finished after %" PRIu64 " ms\n", now_ms() - start);
+    return 0;
+  }
   if (!wait || !paused || paused() != 1) {
     fprintf(stderr, "the library was not built as a state machine\n");
     return 1;

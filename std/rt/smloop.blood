@@ -10,6 +10,9 @@ priv const SM_SELECTED: u64 = 1
 priv const SM_STARTING: u64 = 2
 /// Current task on a carrier. Zero on a regular thread and in the scheduler.
 pub const TLS_SM_TASK: u64 = 496u64
+/// A server is running a resumable export on this thread. There is no
+/// carrier task record in this case. The host owns the pending handle.
+pub const TLS_SM_HOST: u64 = 504u64
 
 
 // state page
@@ -84,7 +87,7 @@ priv shareable extern service SmSys {
 
 priv shareable extern service SmEntry { @c_symbol("blood_rt_sm_carrier") fn entry() -> std.ffi.CFn<u64>; }
 
-/// Only the program backend that lowers task calls selects this scheduler.
+/// Only a backend that lowers task calls selects this scheduler.
 @inline(never)
 pub fn sm_enabled() -> bool { std.u64.black_box(0u64) != 0u64 }
 
@@ -329,7 +332,8 @@ priv fn sm_run(c: u64, t: u64) {
     tls_set(TLS_CONT_END, if handle == 0 { rt_load_u64(t, T_START) } else { handle })
     tls_set(TLS_CONT_STATE, if handle == 0 { CONT_STATE_RUNNING } else { CONT_STATE_RESUMING })
     provide { JobSys } { JobSys.run(0, rt_load_u64(t, T_ENV)) }
-    let parked = tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING
+    let trap = tls_take_job_trap()
+    let parked = trap == 0 && tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING
     rt_store_u64(t, T_HANDLE, tls_get(TLS_CONT_END))
     tls_set(TLS_CONT_END, 0)
     tls_set(TLS_CONT_STATE, CONT_STATE_RUNNING)
@@ -341,7 +345,9 @@ priv fn sm_run(c: u64, t: u64) {
     }
     sm_switch(t)
     if !parked {
-        pool_done_at_cell(pool_page(), rt_load_u64(t, T_LIVE), rt_load_u64(t, T_CELL))
+        let live = rt_load_u64(t, T_LIVE)
+        if trap != 0 { pool_done_trap_at(pool_page(), live, trap) }
+        else { pool_done_at_cell(pool_page(), live, rt_load_u64(t, T_CELL)) }
         rt_free(rt_load_u64(t, T_ENV))
         rt_free(t)
         return

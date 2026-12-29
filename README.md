@@ -31,6 +31,12 @@ tar -xzf build/blood-0.0.25-linux-x86_64.tar.gz -C build/stock
 ulimit -n "$(ulimit -Hn)"
 ./build/suspend compare 10000 10 3
 
+# build and exercise the executable and library wait cases on both compilers
+taskset -c 0-5,12-15 ./build/suspend cases 6
+
+# just the two overlapping calls in the local library host
+./build/suspend libdemo
+
 # a program of your own
 ./build/suspend build tools/suspend/join jointest.main build/join
 ./build/join 5000
@@ -38,8 +44,25 @@ ulimit -n "$(ulimit -Hn)"
 
 For your own program, run `./build/suspend build PACKAGE_DIR module.main OUTPUT`
 from this directory. This invokes the normal release build of `build/fork/blood`.
-Port 8080 must be free for `compare`. The separate `libdemo` experiment still builds
-a library plugin and needs `g++` and `llvm-config`.
+Port 8080 must be free for `compare`. Adjust the CPU list for your system.
+The `cases` argument supplies the timeout in seconds for each process.
+
+## A library with a waiting export
+
+`libdemo` builds [one Blood function](tools/suspend/libdemo/app/main.blood)
+with `build --release --emit cdylib libdemo` and runs the
+[local C host](tools/suspend/libdemo/host.c). No C++ compiler or pass plugin
+is needed. Stock finishes the two calls in sequence. With the fork, the
+host calls the 300 ms export and then the 100 ms export on the same thread.
+Each returns pending. Re-entering the second returns 200 first, then
+re-entering the first returns 600. The host checks both results and order.
+
+The compiler uses optional `blood_sm_current`, `blood_sm_set` and
+`blood_sm_wait_poll` hooks. A host selects the call on the same thread
+before re-entering it. This test covers register arguments and results and
+a timed poll. `cases` also loads a library that runs the same pool jobs as
+the executable. Those jobs park on the library's own carriers. The foreign
+thread can still block in the synchronous export that joins them.
 
 ## Measured on the earlier link pass
 
@@ -115,7 +138,7 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers; the demo server takes
   50 ms per request.
-- The optional library plugin is compiled with `-O2`.
+- The local C host is compiled with `-O2 -rdynamic`. Its two waits are 300 and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.
 

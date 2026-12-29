@@ -2,7 +2,7 @@
 /// build/.
 ///     suspend setup                        build the compiler and its std store
 ///     suspend build DIR ENTRY OUT          build a program with the fork
-///     suspend cases SECONDS                run the wait cases with a timeout per case
+///     suspend cases SECONDS                test programs and libraries with a timeout per case
 ///     suspend demo                         fetch Myaku's demo and build it, stock and with the fork
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
 ///     suspend libdemo                      build a library whose wait pauses, and run its host
@@ -97,23 +97,6 @@ priv fn scratch() -> str needs { std.sys.Process } fails { std.sys.IoError, Fail
 
 // ---------------------------------------------------------------- setup
 
-/// The separate library experiment still uses a plugin for host-driven exports.
-priv fn pass_plugin(source: str, out: str, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
-    let argv: Vec<str> = []
-    argv.push("g++")
-    for flag in output(words("llvm-config --cxxflags"))?.split("\n") {
-        for one in words(flag.clone()) {
-            argv.push(one.clone())
-        }
-    }
-    for a in ["-fPIC", "-shared", "-O2", "-Wno-deprecated-declarations", "-o"] {
-        argv.push(a.clone())
-    }
-    argv.push(out.clone())
-    argv.push(source.clone())
-    must(argv, dir)?
-}
-
 /// Build this tree's compiler and std store from the stock release in build/stock.
 priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
@@ -144,17 +127,24 @@ priv fn build(dir: str, entry: str, out: str) needs { std.sys.Process, std.sys.S
 
 // ---------------------------------------------------------------- libdemo
 
-/// Build libdemo/app as a library with the fork's compiler, and run libdemo/host.c on it.
+/// Feed both versions of libdemo/app to the same single-threaded host.
 priv fn libdemo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
     let b = "$here/build"
     std.sys.Fs.make_dir_all("$b/libdemo")?
-    pass_plugin("$here/tools/suspend/pass/blood_suspend_lib.cpp", "$b/fork/blood_suspend.so", here)?
     let tmp = scratch()?
-    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/fork/blood", "--db", "$tmp/db", "build", "--release", "--emit", "cdylib", "libdemo", "-o", "$b/libdemo/app.so"], "$here/tools/suspend/libdemo/app")?
-    must(["rm", "-rf", tmp.clone()], here.clone())?
-    must(["clang", "-O2", "-rdynamic", "-o", "$b/libdemo/host", "$here/tools/suspend/libdemo/host.c", "-ldl"], here.clone())?
-    must(["$b/libdemo/host", "$b/libdemo/app.so"], here)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    must(["clang", "-O2", "-rdynamic", "-o", "$b/libdemo/host", "$here/tools/suspend/libdemo/host.c", "-ldl"], here)?
+    for arm in ["stock", "fork"] {
+        let so = "$b/libdemo/app-$arm.so"
+        must([
+            "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$b/$arm/blood", "--db", "$tmp/db-$arm",
+            "build", "--release", "--emit", "cdylib", "libdemo", "-o", so.clone(),
+        ], "$here/tools/suspend/libdemo/app")?
+        let args: Vec<str> = ["$b/libdemo/host", so]
+        if arm == "stock" { args.push("--plain") }
+        must(args, here)?
+    }
 }
 
 // ---------------------------------------------------------------- demo

@@ -2176,8 +2176,8 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
     // Parallel dispatch packets have a run mask and recovery protocol on the
-    // worker deque, not a task outcome box. Tracked jobs use its unwind frame.
-    if frame.on_exit is .Cancel && !tracked && std.rt.sm_select() {
+    // worker deque. A library installs its unwind boundary for each turn.
+    if frame.on_exit is .Cancel && std.rt.sm_select() {
         std.rt.sm_fork(code, live_addr, env, pay)
     } else if !std.rt.pool_fork(live_addr, code, env, pay) {
         std.rt.pool_run_inline(live_addr, code, env, pay)

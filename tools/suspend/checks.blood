@@ -1,4 +1,4 @@
-/// Run every scheduling case as a separate executable. A timeout or signal
+/// Run every scheduling case in a fresh process. A timeout or signal
 /// affects only that case. Keep the programs available for individual reruns.
 namespace suspend
 
@@ -11,7 +11,7 @@ priv fn case_status(name: str) -> u64 {
     }
 }
 
-priv fn check_case(arm: str, width: str, name: str, seconds: str) -> bool
+priv fn check_case(arm: str, kind: str, width: str, name: str, seconds: str) -> bool
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let argv: Vec<str> = ["env", "-u", "BLOOD_THREADS"]
     if width != "default" { argv.push("BLOOD_THREADS=$width") }
@@ -19,7 +19,10 @@ priv fn check_case(arm: str, width: str, name: str, seconds: str) -> bool
     argv.push("-k")
     argv.push("1s")
     argv.push("${seconds}s")
-    argv.push("build/bin/cases-$arm")
+    if kind == "cdylib" {
+        argv.push("build/libdemo/host")
+        argv.push("build/libdemo/cases-$arm.so")
+    } else { argv.push("build/bin/cases-$arm") }
     argv.push(name.clone())
     let out = std.sys.Process.run_status(command_of(argv))?
     let code = match out.status {
@@ -28,7 +31,7 @@ priv fn check_case(arm: str, width: str, name: str, seconds: str) -> bool
         .Unknown => 1u64
     }
     let expected = case_status(name)
-    say("$arm width=$width case=$name exit=$code expected=$expected")?
+    say("$arm kind=$kind width=$width case=$name exit=$code expected=$expected")?
     code == expected
 }
 
@@ -38,6 +41,7 @@ priv fn check_waits(seconds: str) needs { std.sys.Fs, std.sys.Process, std.sys.S
     let tmp = scratch()?
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
     std.sys.Fs.make_dir_all("$here/build/bin")?
+    libdemo()?
     let cases = [
         "join", "fan", "channel", "mutex", "semaphore", "latch", "barrier", "flag",
         "term", "stuck", "handler", "cancel", "fifo", "read", "threadjoin", "clock",
@@ -46,17 +50,26 @@ priv fn check_waits(seconds: str) needs { std.sys.Fs, std.sys.Process, std.sys.S
     ]
     let failed = 0u64
     for arm in ["stock", "fork"] {
-        must([
-            "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$here/build/$arm/blood",
-            "--db", "$tmp/db-$arm", "build", "--release", "waits.main",
-            "-o", "$here/build/bin/cases-$arm",
-        ], "$here/tools/suspend/cases")?
-        for width in ["1", "default"] {
-            for name in cases {
-                if !check_case(arm, width, name, seconds)? { failed += 1 }
+        for kind in ["program", "cdylib"] {
+            let args: Vec<str> = [
+                "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$here/build/$arm/blood",
+                "--db", "$tmp/db-$arm", "build", "--release",
+            ]
+            if kind == "cdylib" {
+                for arg in ["--emit", "cdylib", "waits", "-o", "$here/build/libdemo/cases-$arm.so"] {
+                    args.push(arg.clone())
+                }
+            } else {
+                for arg in ["waits.main", "-o", "$here/build/bin/cases-$arm"] { args.push(arg.clone()) }
             }
+            must(args, "$here/tools/suspend/cases")?
+            for width in ["1", "default"] {
+                for name in cases {
+                    if !check_case(arm, kind, width, name, seconds)? { failed += 1 }
+                }
+            }
+            if !check_case(arm, kind, "2", "steal", seconds)? { failed += 1 }
         }
-        if !check_case(arm, "2", "steal", seconds)? { failed += 1 }
     }
     if failed != 0 { fail Failed { what: "$failed unexpected case outcomes" } }
 }

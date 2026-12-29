@@ -1,0 +1,93 @@
+/// A Linux embedding host multiplexes calls by selecting a handle before
+/// re-entering an export. Its two optional hooks do not change the C ABI.
+/// Keep the C wrapper, including its trap boundary, outside the coroutine.
+namespace compiler;
+
+priv fn task_host_entry(c: FnCtx) -> bool {
+    if !(c.rt_mode is .Library) || c.pause_defs.len() == 0 { return false }
+    let .Some(name) = c.f.export_name else { return false }
+    if is_internal_export_sym(name) || bare_runtime_export_hook(name, c.rt_mode, c.target, c.f.signal_safe) is .Some { return false }
+    // C wrapper temporaries die on return. Only values that the frame takes
+    // by value can be lent to a host without a separate copy-back protocol.
+    if c.abi.ret is .Sret { return false }
+    for p in c.abi.params { if !(p is .Scalar || p is .Coerced) { return false } }
+    true
+}
+
+priv fn task_emit_host(mut e: Emit, c: FnCtx, head: IrFnDef, args: str, ty: str, mut bodies: Vec<EmitRow>) {
+    let host = ir_fn_head(c.abi, "", suffix_llvm_sym(head.sym, ".host"), .Internal, "", "")
+    host.ret = head.ret.clone()
+    let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(.Tls).sym)
+    e.traps.sites.push(c_decl("blood_sm_current", "declare extern_weak ptr @blood_sm_current()"))
+    e.traps.sites.push(c_decl("blood_sm_set", "declare extern_weak void @blood_sm_set(ptr)"))
+    bodies.push(text_def_row("@__blood_sm_path", "@__blood_sm_path = weak_odr hidden constant i8 1\n", false))
+    let body = "  %tls = $tls\n"
+    body.push("  %active = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_HOST}\n")
+    body.push("  %in_call = load i64, ptr %active, align 8\n  %outer = icmp eq i64 %in_call, 0\n")
+    body.push("  %can_get = icmp ne ptr @blood_sm_current, null\n  %can_set = icmp ne ptr @blood_sm_set, null\n")
+    body.push("  %hooks = and i1 %can_get, %can_set\n  %drive = and i1 %outer, %hooks\n")
+    body.push("  br i1 %drive, label %enter, label %ordinary\nordinary:\n")
+    body.push("  %native = call fastcc $ty ${head.sym}($args)\n  ret $ty %native\nenter:\n")
+    body.push("  %old = call ptr @blood_sm_current()\n")
+    body.push("  %state = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_STATE_OFF\n")
+    body.push("  %top = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_END_OFF\n")
+    body.push("  %saved_state = load i64, ptr %state, align 8\n  %saved_top = load ptr, ptr %top, align 8\n")
+    body.push("  store i64 1, ptr %active, align 8\n  store i64 0, ptr %state, align 8\n  store ptr null, ptr %top, align 8\n")
+    body.push("  %new = icmp eq ptr %old, null\n  br i1 %new, label %start, label %resume\nstart:\n")
+    body.push("  %first = call fastcc $ty ${head.sym}($args)\n  br label %finish\nresume:\n")
+    body.push("  call void @llvm.coro.resume(ptr %old)\n  br label %finish\nfinish:\n")
+    body.push("  %initial = phi $ty [ %first, %start ], [ zeroinitializer, %resume ]\n")
+    body.push("  %after = load i64, ptr %state, align 8\n  %pending = icmp eq i64 %after, $CONT_STATE_PARKING_IR\n")
+    body.push("  %frame = load ptr, ptr %top, align 8\n  %handle = select i1 %pending, ptr %frame, ptr null\n")
+    body.push("  %result = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_CONT_RESULT}\n")
+    body.push("  %resumed = load $ty, ptr %result, align 1\n  %value = select i1 %new, $ty %initial, $ty %resumed\n")
+    body.push("  %answer = select i1 %pending, $ty zeroinitializer, $ty %value\n")
+    body.push("  store i64 %saved_state, ptr %state, align 8\n  store ptr %saved_top, ptr %top, align 8\n")
+    body.push("  store i64 0, ptr %active, align 8\n  call void @blood_sm_set(ptr %handle)\n  ret $ty %answer\n}\n")
+    host.body = move body
+    bodies.push(fn_def_row(move host))
+}
+
+/// The hook answers 0 for a ready descriptor, 1 for a wake that needs a
+/// recheck, or 2 for a single wait. The actual C poll afterwards never waits.
+priv fn task_host_poll(mut out: str, mut fe: FnEmitter, site: CSite, n: u64) {
+    cont_push_decl_once(mut fe, c_decl("blood_sm_wait_poll", "declare extern_weak i8 @blood_sm_wait_poll(ptr, i64, i64)"))
+    let (ft, fds) = site.task_args[0]
+    let (nt, count) = site.task_args[1]
+    let (mt, ms) = site.task_args[2]
+    let id = fresh_tmp(mut fe)
+    inst_push(mut out, fe, "  %host_at_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_HOST}")
+    inst_push(mut out, fe, "  %host_val_$n = load i64, ptr %host_at_$n, align 8")
+    inst_push(mut out, fe, "  %hosting_$n = icmp ne i64 %host_val_$n, 0")
+    inst_push(mut out, fe, "  %hook_$n = icmp ne ptr @blood_sm_wait_poll, null")
+    inst_push(mut out, fe, "  %call_hook_$n = and i1 %hosting_$n, %hook_$n")
+    inst_push(mut out, fe, "  br i1 %call_hook_$n, label %host_poll_$n, label %check_io_$n")
+    push_ir_label_id(mut out, "host_poll_", n)
+    let ptr = if ft == "ptr" { fds.clone() } else {
+        inst_push(mut out, fe, "  %fds_$n = inttoptr $ft $fds to ptr")
+        "%fds_$n"
+    }
+    let len = if nt == "i64" { count.clone() } else {
+        inst_push(mut out, fe, "  %nfds_$n = zext $nt $count to i64")
+        "%nfds_$n"
+    }
+    let timeout = if mt == "i64" { ms.clone() } else {
+        inst_push(mut out, fe, "  %timeout_$n = sext $mt $ms to i64")
+        "%timeout_$n"
+    }
+    push_ir_br(mut out, fe, "host_ask_$n")
+    push_ir_label_id(mut out, "host_ask_", n)
+    inst_push(mut out, fe, "  %how_$n = call i8 @blood_sm_wait_poll(ptr $ptr, i64 $len, i64 $timeout)")
+    inst_push(mut out, fe, "  %ready_$n = icmp eq i8 %how_$n, 0")
+    inst_push(mut out, fe, "  br i1 %ready_$n, label %host_ready_$n, label %host_wait_$n")
+    push_ir_label_id(mut out, "host_wait_", n)
+    inst_push(mut out, fe, "  store ptr null, ptr %task_top, align 8")
+    inst_push(mut out, fe, "  store i64 $CONT_STATE_PARKING_IR, ptr %task_state, align 8")
+    task_emit_site(mut out, mut fe, id, "", "", "")
+    inst_push(mut out, fe, "  %retry_$n = icmp eq i8 %how_$n, 1")
+    inst_push(mut out, fe, "  br i1 %retry_$n, label %host_ask_$n, label %host_ready_$n")
+    push_ir_label_id(mut out, "host_ready_", n)
+    inst_push(mut out, fe, "  %host_raw_$n = call i32 @poll($ft $fds, $nt $count, $mt 0)")
+    push_ir_br(mut out, fe, "io_done_$n")
+    push_ir_label_id(mut out, "check_io_", n)
+}

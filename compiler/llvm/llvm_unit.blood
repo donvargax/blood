@@ -369,6 +369,7 @@ priv fn emit_unit_body_in(
     if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
+        if task_host_entry(run.ctx) { fn_sym = suffix_llvm_sym(fn_sym, ".host") }
         let need = unit_export_need(input, run.ctx.f, c_name)?
         let wrap_interns_before = e.traps.trap_interns
         let prev_compact = e.traps.compact_wasm

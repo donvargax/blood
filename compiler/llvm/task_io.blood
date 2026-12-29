@@ -85,6 +85,9 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
     }
     let n = ctx.meta.call_id
     let result = if ctx.meta.target_int_ret { "%ctr_$n" } else { "${ctx.res}" }
+    let host = ctx.c.rt_mode is .Library && site.task_op == std.rt.SM_IO_POLL && ty == "i32"
+        && site.task_args[1].0 != "ptr" && site.task_args[2].0 != "ptr"
+    if host { task_host_poll(mut out, mut fe, site, n) }
     inst_push(mut out, fe, "  %io_slot_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_IO}")
     inst_push(mut out, fe, "  %io_entry_$n = load ptr, ptr %io_slot_$n, align 8")
     inst_push(mut out, fe, "  %io_direct_$n = icmp eq ptr %io_entry_$n, null")
@@ -114,7 +117,8 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
     inst_push(mut out, fe, "  %io_raw_$n = call $ty ${spec.callee}")
     push_ir_br(mut out, fe, "io_done_$n")
     push_ir_label_id(mut out, "io_done_", n)
-    inst_push(mut out, fe, "  $result = phi $ty [ %io_res_$n, %continue_$n ], [ %io_raw_$n, %native_io_$n ]")
+    let extra = if host { ", [ %host_raw_$n, %host_ready_$n ]" } else { "" }
+    inst_push(mut out, fe, "  $result = phi $ty [ %io_res_$n, %continue_$n ], [ %io_raw_$n, %native_io_$n ]$extra")
     if ctx.meta.target_int_ret {
         if ty == "i64" { inst_push(mut out, fe, "  ${ctx.res} = add i64 $result, 0") }
         else {

@@ -5,7 +5,7 @@
 namespace compiler;
 
 pub fn task_target(target: LlvmTarget, mode: RtMode) -> bool {
-    target is .X86_64Linux && mode is .Program
+    target is .X86_64Linux && (mode is .Program || mode is .Library)
 }
 
 /// The closed graph includes the marker itself. Only callers with a surviving
@@ -117,7 +117,7 @@ priv fn task_emit_exit(mut out: str, fe: FnEmitter, ret: RetAbi) {
 
 /// JobSys.run(0, env) enters the task selected by the scheduler. Its arena
 /// belongs to the task across parks. Ordinary jobs keep their watermark path.
-priv fn task_job_entry() -> str {
+priv fn task_job_entry(done: str = "ret void") -> str {
     let out = "  %task = icmp eq i64 %code, 0\n  br i1 %task, label %task_enter, label %job\ntask_enter:\n"
     out.push("  %tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n")
     out.push("  %state = getelementptr inbounds i8, ptr %tls, i64 $CONT_TLS_STATE_OFF\n")
@@ -126,8 +126,8 @@ priv fn task_job_entry() -> str {
     out.push("  store i64 0, ptr %state, align 8\n  store ptr null, ptr %top, align 8\n")
     out.push("  %resuming = icmp eq i64 %current, $CONT_STATE_RESUMING_IR\n")
     out.push("  br i1 %resuming, label %resume, label %start\nresume:\n")
-    out.push("  call void @llvm.coro.resume(ptr %frame)\n  ret void\nstart:\n")
-    out.push("  %arg = inttoptr i64 %env to ptr\n  %value = call fastcc i8 %frame(ptr %arg)\n  ret void\njob:\n")
+    out.push("  call void @llvm.coro.resume(ptr %frame)\n  $done\nstart:\n")
+    out.push("  %arg = inttoptr i64 %env to ptr\n  %value = call fastcc i8 %frame(ptr %arg)\n  $done\njob:\n")
     out
 }
 
@@ -164,7 +164,11 @@ priv fn task_emit_bodies(
     let tls = rt_tls_addr_call(run.ctx.rt_mode, run.ctx.target, rt_singleton(.Tls).sym)
     let body = "  %tls = $tls\n"
     body.push("  %current = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_TASK}\n")
-    body.push("  %task = load i64, ptr %current, align 8\n  %plain = icmp eq i64 %task, 0\n")
+    body.push("  %task = load i64, ptr %current, align 8\n")
+    if run.ctx.rt_mode is .Library {
+        body.push("  %host_ptr = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_HOST}\n  %host = load i64, ptr %host_ptr, align 8\n")
+        body.push("  %active = or i64 %task, %host\n  %plain = icmp eq i64 %active, 0\n")
+    } else { body.push("  %plain = icmp eq i64 %task, 0\n") }
     body.push("  br i1 %plain, label %native, label %resumable\n")
     for (label, sym) in [("native", direct.sym.clone()), ("resumable", task.sym.clone())] {
         body.push("$label:\n")
@@ -176,6 +180,7 @@ priv fn task_emit_bodies(
     }
     body.push("}\n")
     head.body = move body
+    if task_host_entry(run.ctx) { task_emit_host(mut e, run.ctx, head, joined, rty, mut bodies) }
     bodies.push(fn_def_row(move head))
     bodies.push(fn_def_row(move direct))
     bodies.push(fn_def_row(move task))

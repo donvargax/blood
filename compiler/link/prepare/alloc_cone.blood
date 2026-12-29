@@ -701,6 +701,7 @@ priv fn cone_ids_from_seeds_in(
     edges: Map<UnitId, UnitEdges>,
     seeds: [UnitConeSeeds],
     key_check: SeedKeyCheck,
+    library: bool,
 ) -> UnitConesResult {
     if edges.len() == 0 {
         return UnitConesResult {
@@ -726,7 +727,7 @@ priv fn cone_ids_from_seeds_in(
     let q_alloc: Vec<u32> = []
     let fork_id = unit_id_symbol(compiler.SM_FORK_SYM)
     let suspend_id = unit_id_symbol(compiler.SM_SUSPEND_SYM)
-    let has_tasks = g.id_of.contains(fork_id)
+    let has_tasks = library || g.id_of.contains(fork_id)
     let in_suspend = Vec.filled(if has_tasks { n } else { 0u64 }, false)
     let q_suspend: Vec<u32> = []
     for i in 0..n {
@@ -831,8 +832,9 @@ pub fn step_impure_ids(
 pub fn cone_ids_from_seeds(
     edges: Map<UnitId, UnitEdges>,
     seeds: [UnitConeSeeds],
+    library: bool = false,
 ) -> UnitConesResult {
-    cone_ids_from_seeds_in(edges, seeds, .RequireKeyMatch)
+    cone_ids_from_seeds_in(edges, seeds, .RequireKeyMatch, library)
 }
 
 // compat: expires: 2027-01-23 (#4221) delete once #2225 and #3794 merge or close and compiler/emit/shard/plan/scan.blood plus the 3 test files migrate to cone_ids_from_seeds
@@ -845,6 +847,7 @@ pub fn cone_ids_with_alloc(
     local_frame: Map<UnitId, bool>,
     local_alloc: Map<UnitId, bool>,
     task_io: Set<UnitId> = Set.new<UnitId>(),
+    library: bool = false,
 ) -> UnitConesResult {
     let vals = edges.values_view()
     let seeds = Vec.with_capacity<UnitConeSeeds>(vals.len())
@@ -856,7 +859,7 @@ pub fn cone_ids_with_alloc(
             alloc: local_alloc.get_cloned(e.id) ?? true,
         })
     }
-    cone_ids_from_seeds_in(edges, seeds.view_of(), .ByValueId)
+    cone_ids_from_seeds_in(edges, seeds.view_of(), .ByValueId, library)
 }
 
 /// Shared FIFO-BFS reverse propagation returning `alloc_cone` plus each transitively dirty unit's

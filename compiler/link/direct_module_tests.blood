@@ -526,6 +526,9 @@ test "pause reaches callers and closure dispatch in a forked program" {
     let clean = UnitConeSeeds { arena: false, frame: false, alloc: false }
     let seeds = Vec.filled(edges.len(), clean)
     assert cone_ids_from_seeds(edges, seeds.view_of()).suspend_cone.len() == 0
+    // A server can start an export directly. It need not fork a child first.
+    let library = cone_ids_from_seeds(edges, seeds.view_of(), true)
+    for id in [root, middle, leaf, indirect] { assert library.suspend_cone.contains(id) }
     edges.insert(fork, dm_edges(fork, .None, []))
     seeds.push(clean)
     let cones = cone_ids_from_seeds(edges, seeds.view_of())

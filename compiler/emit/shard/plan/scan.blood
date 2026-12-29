@@ -664,7 +664,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         edges.insert(uid, ue)
         i += 1u64
     }
-    let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc, task_io)
+    let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc, task_io, prog.rt_mode is .Library)
     (EmitFlags {
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, step_impure: cones.step_impure,
