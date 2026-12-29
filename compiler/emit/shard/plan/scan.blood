@@ -668,6 +668,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         step_cone: cones.step_cone, step_impure: cones.step_impure,
         arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
         alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+        suspend_cone: cones.suspend_cone,
         unit_binds_objc,
     }, leaves, ReleaseShardHints { wops, calls, inline_class })
 }
@@ -890,6 +891,7 @@ priv fn emit_build_frozen_table(
     move labels: Vec<(blood.link.UnitId, str)>,
     apple_objc: bool,
     step_impure: Set<blood.link.UnitId>,
+    suspend_cone: Set<blood.link.UnitId>,
     drain_cache: bool,
     mut cache: Map<blood.link.UnitId, ResolvedCallee>,
 ) -> EmitFrozenTable fails { EmitFault } {
@@ -897,12 +899,15 @@ priv fn emit_build_frozen_table(
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len())
     let has_step = step_impure.len() > 0
+    let tasks = prog.rt_mode is .Program && compiler.target_from_triple(prog.target) is .Some(.X86_64Linux)
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }
         let abi = rc.abi
         if has_step && step_impure.contains(uid) { abi.memory = .Impure; abi.willreturn = false }
-        callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, switch_arm_inline: rc.switch_arm_inline })
+        let pauses = tasks && suspend_cone.contains(uid)
+        if pauses { abi.body_nocapture = false; abi.memory = .Impure; abi.willreturn = false }
+        callees.push(FrozenCalleeEntry { id: uid, abi, failure: rc.failure, pauses, switch_arm_inline: !pauses && rc.switch_arm_inline })
     }
     if has_step {
         for rc in mut rt_callees {

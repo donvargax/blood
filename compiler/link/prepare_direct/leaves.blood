@@ -174,7 +174,7 @@ priv fn direct_ty_height(
 /// Whether `cand` matches its `DirectEmitEnv` callee record (symbol id, self `def` ref, fallibility
 /// and failure-enum layout, param count/conventions, structural param/return types, and `caller_site`).
 pub fn direct_leaf_matches_env(cand: DirectLeafCandidate, env: DirectEmitEnv) -> bool {
-    if !(cand.id is UnitId.Symbol) { return false }
+    if !(cand.id is UnitId.Symbol) || env.pause_ids.contains(cand.id) { return false }
     let def_i = cand.function.def.to_u64()
     if def_i >= cand.refs.len() || !(cand.refs[def_i] is Option.Some(DefRef.Unit { id: self_id }) && self_id == cand.id) { return false }
     let fails_ok: bool = match (cand.function.fails, env.failure_by_id.get_view(cand.id)) {

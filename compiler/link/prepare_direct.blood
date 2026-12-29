@@ -854,7 +854,16 @@ pub fn direct_unit_input_with_leaf_pool(
         }
         qs
     } else { [] }
+    let pause_defs: Vec<u32> = []
+    if env.pause_ids.contains(id) {
+        for i in 0u64..b.def_list.len() {
+            if b.def_list[i] is DefRef.Unit { id: callee } && env.pause_ids.contains(callee) {
+                pause_defs.push(i.to_u32())
+            }
+        }
+    }
     let input = compiler.UnitInput {
+        pause_defs,
         target: opts.target.clone(), self_sym, function: uf, steps: eff_steps,
         located: opts.located, unchecked_bounds: opts.unchecked_bounds, recoverable_handles: opts.recoverable_handles,
         types: b.layout.types, structs, enums, callees, runtime, services: [], consts, rt_decls, leaves, decl_attrs: self_decl,

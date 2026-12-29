@@ -463,6 +463,7 @@ priv fn emit_scan_merge(
             step_cone: cones.step_cone, step_impure: cones.step_impure,
             arena_cone: cones.arena_cone, frame_cone: cones.frame_cone,
             alloc_cone: cones.alloc_cone, heap_budget_units, target_dead_units: dead,
+            suspend_cone: cones.suspend_cone,
             unit_binds_objc,
         },
         leaves, hints: ReleaseShardHints { wops, calls, sites, has_sites: collect_leaves, make_fns, inline_class }, all_refs, hits, misses: n_misses,

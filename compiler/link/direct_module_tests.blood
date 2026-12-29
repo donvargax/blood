@@ -512,6 +512,27 @@ test "UncountedBody excludes self, traverses callees and closures, and tracks st
     }
 }
 
+test "pause reaches callers and closure dispatch in a forked program" {
+    let leaf = unit_id_symbol(compiler.SM_SUSPEND_SYM)
+    let fork = unit_id_symbol(compiler.SM_FORK_SYM)
+    let middle = fixture_uid(blood.Hash { a: 1, b: 0, c: 0, d: 0 })
+    let root = fixture_uid(blood.Hash { a: 2, b: 0, c: 0, d: 0 })
+    let indirect = fixture_uid(blood.Hash { a: 3, b: 0, c: 0, d: 0 })
+    let edges = Map.new<UnitId, UnitEdges>()
+    edges.insert(root, dm_edges(root, .None, [middle]))
+    edges.insert(middle, dm_edges(middle, .None, [leaf]))
+    edges.insert(leaf, dm_edges(leaf, .None, []))
+    edges.insert(indirect, UnitEdges { indirect_calls: .CallsClosures, ..dm_edges(indirect, .None, []) })
+    let clean = UnitConeSeeds { arena: false, frame: false, alloc: false }
+    let seeds = Vec.filled(edges.len(), clean)
+    assert cone_ids_from_seeds(edges, seeds.view_of()).suspend_cone.len() == 0
+    edges.insert(fork, dm_edges(fork, .None, []))
+    seeds.push(clean)
+    let cones = cone_ids_from_seeds(edges, seeds.view_of())
+    for id in [root, middle, leaf, indirect] { assert cones.suspend_cone.contains(id) }
+    assert !cones.suspend_cone.contains(fork)
+}
+
 test "a test batch refuses a repeated unit and record_unique_symbol a symbol collision" {
     {
         let target = "aarch64-apple-darwin"

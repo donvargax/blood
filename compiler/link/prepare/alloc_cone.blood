@@ -45,6 +45,8 @@ pub struct UnitConesResult {
     pub arena_cone: Set<UnitId>,
     pub frame_cone: Set<UnitId>,
     pub alloc_cone: Set<UnitId>,
+    /// Functions with a path to a task pause, including indirect closure dispatch.
+    pub suspend_cone: Set<UnitId> = Set.new(),
 }
 
 /// `alloc_cone` paired with each transitively dirty unit's shortest-hop callee toward a local
@@ -721,6 +723,11 @@ priv fn cone_ids_from_seeds_in(
     let q_arena: Vec<u32> = []
     let q_frame: Vec<u32> = []
     let q_alloc: Vec<u32> = []
+    let fork_id = unit_id_symbol(compiler.SM_FORK_SYM)
+    let suspend_id = unit_id_symbol(compiler.SM_SUSPEND_SYM)
+    let has_tasks = g.id_of.contains(fork_id)
+    let in_suspend = Vec.filled(if has_tasks { n } else { 0u64 }, false)
+    let q_suspend: Vec<u32> = []
     for i in 0..n {
         let e = vals[i]
         let ui = i.to_u32()
@@ -730,6 +737,10 @@ priv fn cone_ids_from_seeds_in(
             DIRTY_CONE_SEEDS
         }
         let missing = g.missing_callee[i]
+        if has_tasks && (e.id == suspend_id || e.indirect_calls is .CallsClosures) {
+            in_suspend[i] = true
+            q_suspend.push(ui)
+        }
         let is_unknown = missing || (e.indirect_calls is .CallsClosures) || e.make_fn_targets.len() > 0
         if is_unknown || seed.arena {
             in_arena[i] = true
@@ -748,7 +759,12 @@ priv fn cone_ids_from_seeds_in(
     let ca = cone_propagate_fifo(g.rev, mut in_arena, mut q_arena, mut no_wit, false)
     let cf = cone_propagate_fifo(g.rev, mut in_frame, mut q_frame, mut no_wit, false)
     let cal = cone_propagate_fifo(g.rev, mut in_alloc, mut q_alloc, mut no_wit, false)
+    let suspend_cone = if has_tasks {
+        let count = cone_propagate_fifo(g.rev, mut in_suspend, mut q_suspend, mut no_wit, false)
+        cone_mark_to_set(g.id_of, in_suspend.view_of(), count)
+    } else { Set.new<UnitId>() }
     UnitConesResult {
+        suspend_cone,
         step_cone,
         step_impure,
         arena_cone: cone_mark_to_set(g.id_of, in_arena.view_of(), ca),

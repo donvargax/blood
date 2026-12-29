@@ -32,6 +32,9 @@ namespace compiler
 /// Built-in runtime and VM wait primitives whose invocation may park or yield without `Tasks`.
 /// Generic stdlib wrappers such as `Channel.recv<T>` propagate through their instantiated bodies
 /// reaching `park_point`.
+/// The scheduler's publication and suspension boundaries in a closed program.
+pub const SM_FORK_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.sm_fork"))
+pub const SM_SUSPEND_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.sm_suspend"))
 priv const SUSP_PARK_POINT_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_point"))
 priv const SUSP_PARK_U32_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32"))
 priv const SUSP_PARK_U32_RAW_SYM: SymbolHash = symbol_hash(public_symbol("std.rt.park_u32_raw"))
@@ -149,7 +152,8 @@ pub struct SuspendAnalysis {
 /// Returns `true` iff `sym` is a built-in runtime/VM suspend primitive.
 @inline
 priv fn bir_is_builtin_suspend_sym(sym: SymbolHash) -> bool {
-    sym == SUSP_PARK_POINT_SYM
+    sym == SM_SUSPEND_SYM
+        || sym == SUSP_PARK_POINT_SYM
         || sym == SUSP_PARK_U32_SYM
         || sym == SUSP_PARK_U32_RAW_SYM
         || sym == SUSP_PARK_U32_TIMEOUT_SYM

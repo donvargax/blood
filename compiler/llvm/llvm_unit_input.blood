@@ -154,6 +154,8 @@ pub struct UnitQuote { pub def: u32, pub lin: BirLineage }
 /// root it proved never holds a static `.rodata` block, so writes through it skip copy-on-write.
 @derive(bind.Pack)
 pub struct UnitInput {
+    /// Unit-local def ids for the caller and its callees that can park a task.
+    pub pause_defs: Vec<u32> = [],
     debug_labels: Vec<(u32, str)> = [],
     target: str, self_sym: UnitFnSyms, function: BirFunction, steps: StepCount,
     located: bool, unchecked_bounds: bool, recoverable_handles: bool,

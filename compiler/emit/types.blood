@@ -97,6 +97,7 @@ priv struct EmitFlags {
     /// Closed-bundle units that may reach a tracked Blood heap allocation (including indirect calls
     /// and callees outside `prog.units`).
     priv alloc_cone: Set<blood.link.UnitId> = Set.new()
+    priv suspend_cone: Set<blood.link.UnitId> = Set.new()
     /// Units declaring `max_heap_allocs`. Only these may set `elide_heap_deadline = true`, so
     /// unbudgeted callers default to `false` and suffer zero cache churn when a callee flips.
     priv heap_budget_units: Set<blood.link.UnitId> = Set.new()
