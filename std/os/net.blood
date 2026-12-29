@@ -322,11 +322,14 @@ priv fn net_linux_set_send_timeout(raw: i32, ns: u64) fails { std.os.Errno } {
     let _ = provide { NetSys } { NetSys.setsockopt_timeval(raw, std.os.SOL_SOCKET, std.NET_SO_SNDTIMEO, value, 16)? }
 }
 
-/// Private libc seam for Linux `accept4(2)` (via `syscall(2)` so Darwin `-O0` links carry zero
-/// undefined `_accept4` symbol), Linux `setsockopt(2)` with a `struct timeval`, and POSIX `send(2)`
+/// The typed Linux `accept4(2)` can run on a blocking worker. Native threads
+/// use `syscall(2)`. The remaining calls include Linux `setsockopt(2)` with a
+/// `struct timeval` and POSIX `send(2)`
 /// (present on Linux and Darwin).
 @target(os: "linux", os: "macos", os: "wasm")
 priv shareable extern service NetSys {
+    @target(os: "linux")
+    fn accept4(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
     @target(os: "linux")
     fn accept4_syscall(
         nr: i64,
@@ -879,7 +882,14 @@ priv fn accept_once(
         let flags: i64 = (std.os.SOCK_CLOEXEC | (if want_nonblock { std.os.SOCK_NONBLOCK } else { 0 })).to_i64()
         try {
             let fd: i64 = provide { NetSys } {
-                NetSys.accept4_syscall(nr, lraw.to_i64(), mut peer, mut peer_len, flags)?
+                // Expose the typed call to the task emitter. It can park
+                // through accept4 without offloading arbitrary syscalls.
+                if std.rt.tls_get(std.rt.TLS_SM_TASK) != 0 {
+                    let accepted = NetSys.accept4(lraw, mut peer, mut peer_len, flags.to_i32())?
+                    accepted.to_i64()
+                } else {
+                    NetSys.accept4_syscall(nr, lraw.to_i64(), mut peer, mut peer_len, flags)?
+                }
             }
             AcceptedFd { raw: fd.to_i32(), cloexec: true, nonblock: want_nonblock }
         } catch {
