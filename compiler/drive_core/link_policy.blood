@@ -14,7 +14,7 @@ namespace blood.drive_core;
 /// passes: `link_package` derives them (and the LTO backend's TLS dialect) from the compile's `CcIdentity` (`link_knobs_of_flags`),
 /// `link_objects_with` only narrows them to its driver (`link_knobs_for_driver`), and neither
 /// `link_argv` nor the direct-linker argv built from it reads the environment. The default links
-/// plain. `rt_prefix` is `--rt-prefix`: a `CDylib` or `StaticLib` publishes its five host hooks as
+/// plain. `rt_prefix` is `--rt-prefix`: a `CDylib` or `StaticLib` publishes its host hooks as
 /// `<rt_prefix>_*` ([[cdylib_host_hooks_for]]); empty keeps the `blood_*` spellings.
 /// `debug_symbols` requests an ELF build ID and asks macOS linked images to run `dsymutil` into a staged `.dSYM` bundle and
 /// publish it atomically beside `out_path` (set only for `--symbols`, never plain `--dev`).

@@ -36,7 +36,7 @@ test "cdylib LTO default: Release ELF/Mach-O cdylibs use ThinLTO, other kinds/ta
 
 test "cdylib exact export allowlist writes ELF version script and Mach-O exported symbols list" {
     let allow = cdylib_export_allowlist_for(["c_sub", "c_add", "c_add", "blood_rt_pool_entry", "__blood_rt_init", "blood_restore_abnormal_exit", ""], "")
-    assert allow.len() == 7u64
+    assert allow.len() == 9u64
     assert allow.contains("c_add") && allow.contains("c_sub")
     for hook in CDYLIB_HOST_HOOKS { assert allow.contains(hook) }
     assert !allow.contains("blood_rt_pool_entry") && !allow.contains("__blood_rt_init") && !allow.contains("blood_restore_abnormal_exit")
@@ -53,7 +53,7 @@ test "cdylib exact export allowlist writes ELF version script and Mach-O exporte
     assert fallback.contains("global:\n    *;\n  local:\n")
     for sym in cdylib_hidden_syms() { assert fallback.contains("    $sym;\n") }
     assert cdylib_elf_version_script_prefixed(Option.None, "", LINUX_X64) == fallback
-    // A present empty allowlist still stays closed: only the five host hooks, never global *.
+    // A present empty allowlist still stays closed: only the host hooks, never global *.
     let empty = cdylib_elf_version_script_prefixed(Option.Some([]), "", LINUX_X64)
     assert empty.contains("  local: *;\n};\n") && !empty.contains("    *;\n")
     for hook in CDYLIB_HOST_HOOKS { assert empty.contains("    \"$hook\";\n") }
@@ -348,7 +348,7 @@ test "cdylib real link exports allowlisted symbols and host hooks and hides an i
         let cc = cc_program()
         let Option.Some(probe) = clte_run([cc.clone(), "--version"]) else { assert false; return }
         assert exit_code(probe.status) == 0
-        write_rsp("$dir/lib.c", "int c_exported(int x) { return x + 1; }\nint blood_rt_custom(int x) { return x + 1; }\nint plain_internal(int x) { return x + 2; }\nint blood_thread_enter(void) { return 0; }\nvoid blood_thread_leave(void) { }\nint blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint blood_cdylib_last_trap(void) { return 0; }\n#ifndef __APPLE__\n__asm__(\".globl extern\\n.set extern, c_exported\\n\");\n#endif\n")?
+        write_rsp("$dir/lib.c", "int c_exported(int x) { return x + 1; }\nint blood_rt_custom(int x) { return x + 1; }\nint plain_internal(int x) { return x + 2; }\nint blood_thread_enter(void) { return 0; }\nvoid blood_thread_leave(void) { }\nint blood_last_trap_code(void) { return 0; }\nconst char *blood_last_trap_msg(void) { return \"\"; }\nint blood_cdylib_last_trap(void) { return 0; }\nlong *blood_cpu_flag_addr(void) { static long flag; return &flag; }\nint blood_sm_path(void) { return 0; }\n#ifndef __APPLE__\n__asm__(\".globl extern\\n.set extern, c_exported\\n\");\n#endif\n")?
         let c_argv: Vec<str> = [cc.clone(), "-c", "-O0", "-fPIC", "-ffunction-sections", "-fdata-sections"]
         let tf = link_target_flag(host)
         if tf != "" { c_argv.push(tf) }
