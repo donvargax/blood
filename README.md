@@ -76,6 +76,10 @@ library run on the library's own carriers. This is a test host, not an applicati
 
 ## Image
 
+[A workflow](.github/workflows/suspend-image.yml) builds the image for each push to `suspend` and
+publishes it as `ghcr.io/donvargax/blood-suspend:COMMIT`, where `COMMIT` is the full 40-character id of
+the pushed commit. A commit has an image only if its run succeeded. To build it yourself:
+
 ```sh
 docker build -f tools/suspend/Dockerfile -t blood-suspend .
 ```
@@ -83,7 +87,7 @@ docker build -f tools/suspend/Dockerfile -t blood-suspend .
 `/opt/blood-suspend` in it holds `blood`, `share`, `std-store`, the
 licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
 the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 20.
-The tests above used LLVM 23; this image has not been built at this head, or published.
+The tests and measurements above used LLVM 23, not this image.
 
 ## A server that keeps the source
 
