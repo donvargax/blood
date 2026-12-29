@@ -184,6 +184,11 @@ percentile 81 to 94 ms, 11 threads, 28 MB. **The new mechanism measured lower th
 pass, and why has not been investigated.** The diagnostic default-width rate was also lower than the
 `1a163f23` runs; that is not explained either.
 
+The load tool stops counting before all server-side disconnect handling has finished. A zero
+error count alone cannot show that the server survived. At `5eef74439`, keeping
+`std.rt.enter_blocking` on the calling thread fixed a crash during that cleanup. The server
+stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
+
 ## The changes
 
 | commits | change |
@@ -198,6 +203,7 @@ pass, and why has not been investigated.** The diagnostic default-width rate was
 | `d2fd9f39`, `1a163f23`, `6541e095`, `9b04d98d` | finite polls, `accept4`, shared-pipe readers, queued jobs admitted per turn |
 | `363ca840`, `bb2429e5`, `7e6945a6` | library address waits pause and traps restore the host slot; variadic `open` checked; each suspended library call keeps its arena and task context |
 | after `7e6945a6` | test and documentation fixes: `BLOOD_CHECKOUT_FULL` listed as a setting, loop-check and host-hook expectations |
+| `5eef74439` | keep the blocking handoff on the calling thread, including in a task |
 | `333320520` to `31149fa4` | `--truth-serve`, the server that keeps a program in a store, and `try` |
 | `7ce93f84` | CPU-budget check in app loops and `blood_cpu_flag_addr` |
 | `e0cefee4` | image recipe |
