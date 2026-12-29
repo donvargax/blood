@@ -129,6 +129,12 @@ priv struct TargetReachScan {
     priv binds_objc: bool = false
 }
 
+/// Reuse the target-pruned C symbol scan in both cold and cached unit planning.
+priv fn emit_task_io(reach: TargetReachScan) -> bool {
+    for sym in reach.c_syms { if compiler.task_io_op(sym) != 0 { return true } }
+    false
+}
+
 /// Whether a zero-allocation arena frame must enter with its block already adopted.
 priv fn emit_arena_pre_adopt(f: compiler.BirFunction) -> bool {
     if !f.uses_arena { return false }

@@ -22,6 +22,7 @@ pub struct UnitAllocFacts {
 /// All three fields are required (no `false` defaults) so omitted seeds cannot silently fail open.
 @derive(Eq, Copy)
 pub struct UnitConeSeeds {
+    pub task_io: bool = false
     pub arena: bool
     pub frame: bool
     pub alloc: bool
@@ -737,7 +738,7 @@ priv fn cone_ids_from_seeds_in(
             DIRTY_CONE_SEEDS
         }
         let missing = g.missing_callee[i]
-        if has_tasks && (e.id == suspend_id || e.indirect_calls is .CallsClosures) {
+        if has_tasks && (seed.task_io || e.id == suspend_id || e.indirect_calls is .CallsClosures) {
             in_suspend[i] = true
             q_suspend.push(ui)
         }
@@ -843,11 +844,13 @@ pub fn cone_ids_with_alloc(
     local_arena: Map<UnitId, bool>,
     local_frame: Map<UnitId, bool>,
     local_alloc: Map<UnitId, bool>,
+    task_io: Set<UnitId> = Set.new<UnitId>(),
 ) -> UnitConesResult {
     let vals = edges.values_view()
     let seeds = Vec.with_capacity<UnitConeSeeds>(vals.len())
     for e in vals {
         seeds.push(UnitConeSeeds {
+            task_io: task_io.contains(e.id),
             arena: local_arena.get_cloned(e.id) ?? true,
             frame: local_frame.get_cloned(e.id) ?? true,
             alloc: local_alloc.get_cloned(e.id) ?? true,

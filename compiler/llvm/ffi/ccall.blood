@@ -6,6 +6,8 @@ pub struct CFallibleCb { env_ptr: str, env_ty: str, cb_res_def: u32, cb_res_al: 
 /// `aggs` holds the signature's record classification per parameter ([[c_sig_abi]]) and `at` the
 /// parameter `c_arg` is writing.
 pub struct CSite {
+    pub task_op: u64 = 0
+    pub task_args: Vec<(str, str)> = []
     types: Vec<str>, operands: Vec<str>, fixed: bool = true, aggs: Vec<Option<CAgg>> = Vec.new(), at: u64 = 0
     guards: Vec<CGuard>, strings: Vec<CStringTemp>, copies: Vec<CCopy>, outs: Vec<CWordOut> = Vec.new(), pools: Vec<CStrPoolCheck> = Vec.new(), fail_cbs: Vec<CFallibleCb> = Vec.new(), restores: str = ""
     null_outs: Vec<CNullOut> = Vec.new(), blocks: Vec<str> = Vec.new(), tag_outs: Vec<CTagOut> = Vec.new(), freeze_outs: Vec<CFreezeOut> = Vec.new(), freeze_post: Vec<PostFreeze> = Vec.new()
@@ -47,6 +49,7 @@ pub struct CNullOut { pptr: str, stk: str, scratch: CScratchKind, id: u64 }
 
 pub fn c_operand(mut s: CSite, ty: str, attributed: str, value: str) {
     if s.fixed { s.types.push(ty.clone()) }
+    if s.task_op != 0 { s.task_args.push((ty.clone(), value.clone())) }
     s.operands.push("$attributed $value")
 }
 
@@ -1013,6 +1016,7 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     }
     if is_addr { c_symbol_addr_load(mut out, mut fe, c, m, mut memo, dst, missing_sym)?; return }
     let s = CSite { types: Vec.new(), operands: Vec.new(), guards: Vec.new(), strings: Vec.new(), copies: Vec.new() }
+    if fe.pause_defs.len() != 0 { s.task_op = task_io_site(sig) }
     s.aggs = c_sig_abi(m, mut memo, c.target, sig)?.params
     let fixed: u64 = match sig.variadic_from { Option.None => sig.params.len(), Option.Some(value) => value.to_u64() }
     let ret_stk: str = match sig.ret { CRet.StructVal { def } => c_ret_storage(mut fe, c, m, mut memo, mut s, dst, def)?, _ => "" }
@@ -1036,7 +1040,9 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let ret_bool = c_ret_is_bool(c, m, memo.abi, dst, cb_fail_dst)
     let meta = CCallMeta { dst, call_id, ret_bool, fallible_strings, struct_ret, target_int_ret, cb_fail_dst, errno, errno_scalar }
     let emit_ctx = CCallEmitCtx { c, m, ret: sig.ret, meta, res }
-    c_emit_call_inst(mut out, mut fe, mut memo, emit_ctx, spec, ret_stk)?
+    if !task_emit_io(mut out, mut fe, emit_ctx, spec, s) {
+        c_emit_call_inst(mut out, mut fe, mut memo, emit_ctx, spec, ret_stk)?
+    }
     let ceok: str = if fallible_strings { "%ceok_$call_id" } else { "" }
     let merged_buf: str = if !fallible_strings { "" } else if cb_fail_dst is Option.Some || (target_int_ret && !target_int_scalar) { "%ccres_m_$call_id" } else { reg_ssa(fe, dst) }
     let merged: view str = if fallible_strings { merged_buf } else { res }

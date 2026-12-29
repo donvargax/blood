@@ -13,6 +13,7 @@ pub fn task_target(target: LlvmTarget, mode: RtMode) -> bool {
 priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Vec<u32> {
     if input.pause_defs.len() == 0 || f.signal_safe { return [] }
     for op in ops {
+        if op is .CCall { sig, .. } && task_io_site(sig) != 0 { return input.pause_defs.clone() }
         if op is .CallFn || (op is .Call { callee, .. } && input.pause_defs.contains(callee)) {
             return input.pause_defs.clone()
         }
@@ -48,35 +49,39 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
 /// On a second wait the same caller stays suspended with the same child frame.
 priv fn task_emit_after_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, ty: str, value: str) fails { BodyGap } {
     let n = fresh_tmp(mut fe)
-    inst_push(mut e.out, fe, "  %wait_state_$n = load i64, ptr %task_state, align 8")
-    inst_push(mut e.out, fe, "  %pending_$n = icmp eq i64 %wait_state_$n, $CONT_STATE_PARKING_IR")
-    inst_push(mut e.out, fe, "  br i1 %pending_$n, label %wait_$n, label %sync_$n")
-    push_ir_label_id(mut e.out, "sync_", n)
-    push_ir_br(mut e.out, fe, "continue_$n")
-    push_ir_label_id(mut e.out, "wait_", n)
-    inst_push(mut e.out, fe, "  %child_$n = load ptr, ptr %task_top, align 8")
-    push_ir_br(mut e.out, fe, "park_$n")
-    push_ir_label_id(mut e.out, "park_", n)
-    inst_push(mut e.out, fe, "  store ptr %task_handle, ptr %task_top, align 8")
-    inst_push(mut e.out, fe, "  %pause_$n = call i8 @llvm.coro.suspend(token none, i1 false)")
-    inst_push(mut e.out, fe, "  switch i8 %pause_$n, label %task_parked [i8 0, label %resume_$n i8 1, label %task_free]")
-    push_ir_label_id(mut e.out, "resume_", n)
-    inst_push(mut e.out, fe, "  %leaf_$n = icmp eq ptr %child_$n, null")
-    inst_push(mut e.out, fe, "  br i1 %leaf_$n, label %continue_$n, label %descend_$n")
-    push_ir_label_id(mut e.out, "descend_", n)
-    inst_push(mut e.out, fe, "  call void @llvm.coro.resume(ptr %child_$n)")
-    inst_push(mut e.out, fe, "  %after_$n = load i64, ptr %task_state, align 8")
-    inst_push(mut e.out, fe, "  %again_$n = icmp eq i64 %after_$n, $CONT_STATE_PARKING_IR")
-    inst_push(mut e.out, fe, "  br i1 %again_$n, label %park_$n, label %received_$n")
-    push_ir_label_id(mut e.out, "received_", n)
-    if ty != "" { inst_push(mut e.out, fe, "  %received_value_$n = load $ty, ptr %task_result, align 1") }
-    push_ir_br(mut e.out, fe, "continue_$n")
-    push_ir_label_id(mut e.out, "continue_", n)
-    if ty == "" { return }
-    let cell = uses_reg_cell(m, mut e.memo.abi, body_reg_ty(c, dst))
-    let result = if cell { "%answer_$n" } else { reg_ssa(fe, dst) }
-    inst_push(mut e.out, fe, "  $result = phi $ty [ $value, %sync_$n ], [ zeroinitializer, %resume_$n ], [ %received_value_$n, %received_$n ]")
+    let cell = ty != "" && uses_reg_cell(m, mut e.memo.abi, body_reg_ty(c, dst))
+    let result = if ty == "" { "" } else if cell { "%answer_$n" } else { reg_ssa(fe, dst) }
+    task_emit_site(mut e.out, mut fe, n, ty, value, result)
     if cell { inst_push(mut e.out, fe, "  store $ty $result, ptr %areg_$dst, align 1") }
+}
+
+priv fn task_emit_site(mut out: str, mut fe: FnEmitter, n: u64, ty: str, value: str, result: str) {
+    inst_push(mut out, fe, "  %wait_state_$n = load i64, ptr %task_state, align 8")
+    inst_push(mut out, fe, "  %pending_$n = icmp eq i64 %wait_state_$n, $CONT_STATE_PARKING_IR")
+    inst_push(mut out, fe, "  br i1 %pending_$n, label %wait_$n, label %sync_$n")
+    push_ir_label_id(mut out, "sync_", n)
+    push_ir_br(mut out, fe, "continue_$n")
+    push_ir_label_id(mut out, "wait_", n)
+    inst_push(mut out, fe, "  %child_$n = load ptr, ptr %task_top, align 8")
+    push_ir_br(mut out, fe, "park_$n")
+    push_ir_label_id(mut out, "park_", n)
+    inst_push(mut out, fe, "  store ptr %task_handle, ptr %task_top, align 8")
+    inst_push(mut out, fe, "  %pause_$n = call i8 @llvm.coro.suspend(token none, i1 false)")
+    inst_push(mut out, fe, "  switch i8 %pause_$n, label %task_parked [i8 0, label %resume_$n i8 1, label %task_free]")
+    push_ir_label_id(mut out, "resume_", n)
+    inst_push(mut out, fe, "  %leaf_$n = icmp eq ptr %child_$n, null")
+    inst_push(mut out, fe, "  br i1 %leaf_$n, label %continue_$n, label %descend_$n")
+    push_ir_label_id(mut out, "descend_", n)
+    inst_push(mut out, fe, "  call void @llvm.coro.resume(ptr %child_$n)")
+    inst_push(mut out, fe, "  %after_$n = load i64, ptr %task_state, align 8")
+    inst_push(mut out, fe, "  %again_$n = icmp eq i64 %after_$n, $CONT_STATE_PARKING_IR")
+    inst_push(mut out, fe, "  br i1 %again_$n, label %park_$n, label %received_$n")
+    push_ir_label_id(mut out, "received_", n)
+    if ty != "" { inst_push(mut out, fe, "  %received_value_$n = load $ty, ptr %task_result, align 1") }
+    push_ir_br(mut out, fe, "continue_$n")
+    push_ir_label_id(mut out, "continue_", n)
+    if ty == "" { return }
+    inst_push(mut out, fe, "  $result = phi $ty [ $value, %sync_$n ], [ zeroinitializer, %resume_$n ], [ %received_value_$n, %received_$n ]")
 }
 
 priv fn task_return_ty(ret: RetAbi) -> str {

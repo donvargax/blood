@@ -629,6 +629,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
     let local_arena = Map.new<blood.link.UnitId, bool>()
     let local_frame = Map.new<blood.link.UnitId, bool>()
     let local_alloc = Map.new<blood.link.UnitId, bool>()
+    let task_io = Set.new<blood.link.UnitId>()
     let heap_budget_units = Set.new<blood.link.UnitId>()
     let arena = ArenaUse.Absent; let proc = blood.link.ProcessUse.Absent
     let arena_pre_adopt = false
@@ -643,6 +644,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         let uid = row.id
         if has_dead && dead.contains(uid) { i += 1u64; continue }
         if reaches[i].binds_objc { unit_binds_objc = true }
+        if emit_task_io(reaches[i]) { let _ = task_io.insert(uid) }
         if row.uses_arena { arena = ArenaUse.Used }
         if row.arena_pre_adopt { arena_pre_adopt = true }
         if row.process { proc = blood.link.ProcessUse.Used }
@@ -662,7 +664,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         edges.insert(uid, ue)
         i += 1u64
     }
-    let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc)
+    let cones = blood.link.cone_ids_with_alloc(edges, local_arena, local_frame, local_alloc, task_io)
     (EmitFlags {
         arena, process: proc, arena_pre_adopt,
         step_cone: cones.step_cone, step_impure: cones.step_impure,

@@ -1,0 +1,75 @@
+/// Lower a known blocking Linux call after C argument staging. Physical types
+/// and values come from c_operand, before attributes are rendered. Native
+/// callers use the original call, including its errno and out-parameter path.
+namespace compiler;
+
+pub fn task_io_op(symbol: str) -> u64 {
+    match symbol {
+        "poll" => std.rt.SM_IO_POLL
+        "recv" => std.rt.SM_IO_RECV
+        "send" => std.rt.SM_IO_SEND
+        _ => 0u64
+    }
+}
+
+priv fn task_io_site(sig: CSignature) -> u64 {
+    if !(sig.kind is .Plain) || sig.callbacks.len() != 0 { return 0 }
+    task_io_op(sig.symbol)
+}
+
+priv fn task_io_store(mut out: str, fe: FnEmitter, name: str, off: u64, value: str) {
+    inst_push(mut out, fe, "  $name = getelementptr inbounds i8, ptr %task_tls, i64 $off")
+    inst_push(mut out, fe, "  store i64 $value, ptr $name, align 8")
+}
+
+priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: CCalleeSpec, site: CSite) -> bool {
+    if site.task_op == 0 || site.task_args.len() != site.operands.len() { return false }
+    let expected = if site.task_op == std.rt.SM_IO_POLL { 3u64 } else { 4u64 }
+    if site.task_args.len() != expected { return false }
+    let scalar = match ctx.ret {
+        .Int { scalar: v } => v
+        .TargetInt { kind, signed } => c_target_int_scalar(ctx.c.target, kind, signed)
+        _ => return false
+    }
+    let ty = llvm_scalar(scalar)
+    if ty != "i32" && ty != "i64" { return false }
+    for (arg_ty, _) in site.task_args {
+        if arg_ty != "ptr" && arg_ty != "i32" && arg_ty != "i64" { return false }
+    }
+    let n = ctx.meta.call_id
+    let result = if ctx.meta.target_int_ret { "%ctr_$n" } else { "${ctx.res}" }
+    inst_push(mut out, fe, "  %io_slot_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_IO}")
+    inst_push(mut out, fe, "  %io_entry_$n = load ptr, ptr %io_slot_$n, align 8")
+    inst_push(mut out, fe, "  %io_direct_$n = icmp eq ptr %io_entry_$n, null")
+    inst_push(mut out, fe, "  br i1 %io_direct_$n, label %native_io_$n, label %task_io_$n")
+    push_ir_label_id(mut out, "task_io_", n)
+    task_io_store(mut out, fe, "%io_op_$n", std.rt.TLS_SM_OP, ir_id("", site.task_op))
+    for i in 0..site.task_args.len() {
+        let (arg_ty, v) = site.task_args[i]
+        let word = if arg_ty == "i64" { v.clone() } else {
+            let op = if arg_ty == "ptr" { "ptrtoint" } else { "zext" }
+            let arg = "%io_arg_${n}_$i"
+            inst_push(mut out, fe, "  $arg = $op $arg_ty $v to i64")
+            arg
+        }
+        task_io_store(mut out, fe, "%io_at_${n}_$i", std.rt.TLS_SM_ARGS + 8 * i, word)
+    }
+    inst_push(mut out, fe, "  call fastcc i8 %io_entry_$n(ptr null)")
+    task_emit_site(mut out, mut fe, n, "", "", "")
+    inst_push(mut out, fe, "  %io_out_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_RESULT}")
+    inst_push(mut out, fe, "  %io_res_$n = load $ty, ptr %io_out_$n, align 8")
+    push_ir_br(mut out, fe, "io_done_$n")
+    push_ir_label_id(mut out, "native_io_", n)
+    inst_push(mut out, fe, "  %io_raw_$n = call $ty ${spec.callee}")
+    push_ir_br(mut out, fe, "io_done_$n")
+    push_ir_label_id(mut out, "io_done_", n)
+    inst_push(mut out, fe, "  $result = phi $ty [ %io_res_$n, %continue_$n ], [ %io_raw_$n, %native_io_$n ]")
+    if ctx.meta.target_int_ret {
+        if ty == "i64" { inst_push(mut out, fe, "  ${ctx.res} = add i64 $result, 0") }
+        else {
+            let widen = if is_signed_int(scalar) { "sext" } else { "zext" }
+            inst_push(mut out, fe, "  ${ctx.res} = $widen i32 $result to i64")
+        }
+    }
+    true
+}

@@ -20,6 +20,13 @@ test "only surviving task calls produce resumable frames and affect the unit key
     assert !emit_fn_unit(leaf)?.contains("presplitcoroutine")
 }
 
+test "resumed results fit between the I/O request and the current task" {
+    assert std.rt.TLS_SM_ARGS + 6 * 8 <= std.rt.TLS_SM_RESULT
+    assert std.rt.TLS_SM_RESULT + 8 <= std.rt.TLS_CONT_RESULT
+    assert std.rt.TLS_CONT_RESULT + REG_AGGREGATE_BYTES <= std.rt.TLS_SM_TASK
+    assert std.rt.TLS_SM_TASK + 8 <= std.rt.TLS_BYTES
+}
+
 test "task dispatch belongs to the Linux program runtime" {
     assert task_target(.X86_64Linux, .Program)
     assert !task_target(.X86_64Linux, .Library)

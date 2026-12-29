@@ -429,11 +429,11 @@ priv fn emit_scan_merge(
         emit_stamp_uncounted_body(mut re, cu, uncounted_bases)
         let slot = edges.put(cu.id, re)
         if slot == cone_seeds.len() {
-            cone_seeds.push(blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma })
+            cone_seeds.push(blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma, task_io: emit_task_io(tr) })
         } else {
             // Duplicate UnitIds: arena and frame are last-wins, while alloc stays monotone.
             let prev_alloc = cone_seeds[slot].alloc
-            cone_seeds[slot] = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: prev_alloc || lma }
+            cone_seeds[slot] = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: prev_alloc || lma, task_io: emit_task_io(tr) }
         }
         i += 1u64
     }

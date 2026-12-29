@@ -371,7 +371,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..45; words 46..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..45, 48..56, 58..62):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -387,6 +387,9 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
 /// - word 44 (`352`): [[TLS_STEPS_RESERVE]]
 /// - word 45 (`360`): [[TLS_CONTRACT_STEPS]]
+/// - words 48..56: [[TLS_SM_IO]], [[TLS_SM_OP]], [[TLS_SM_ARGS]], [[TLS_SM_RESULT]]
+/// - words 58..61: [[TLS_CONT_RESULT]]
+/// - word 62: [[TLS_SM_TASK]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].
@@ -444,9 +447,9 @@ pub const TLS_STEPS_RESERVE: u64 = 352
 /// contract suspension inside the current export frame (word 45; `0` means unarmed, so zero-init
 /// and `u64::MAX` both encode unarmed). Saved in export-frame slot 9 and cleared on export entry.
 pub const TLS_CONTRACT_STEPS: u64 = 360
-/// Scalar or register-pair return from a resumed task call, consumed by its caller
+/// Scalar or register aggregate from a resumed call, consumed by its caller
 /// before it can switch tasks. Aggregate returns already have a stable sret home.
-pub const TLS_CONT_RESULT: u64 = 368u64
+pub const TLS_CONT_RESULT: u64 = 464u64
 
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;

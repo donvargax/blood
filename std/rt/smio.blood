@@ -1,0 +1,161 @@
+/// The compiler passes the physical arguments of a supported Linux syscall
+/// here before entering the task's I/O job. The job takes local copies before
+/// parking. A carrier can therefore reuse these slots between tasks.
+namespace std.rt;
+
+pub const TLS_SM_IO: u64 = 384u64
+pub const TLS_SM_OP: u64 = 392u64
+pub const TLS_SM_ARGS: u64 = 400u64
+pub const TLS_SM_RESULT: u64 = 448u64
+pub const SM_IO_POLL: u64 = 1u64
+pub const SM_IO_RECV: u64 = 2u64
+pub const SM_IO_SEND: u64 = 3u64
+
+priv const SM_MSG_DONTWAIT: i32 = 0x40i32
+priv const SM_GETFL: i32 = 3i32
+priv const SM_NONBLOCK: i32 = 0o4000i32
+priv const SM_READ: u64 = 1u64
+priv const SM_WRITE: u64 = 4u64
+
+/// A noncapturing Blood job gives the backend one calling convention for all
+/// request shapes. Clear the hook while issuing native calls, including on
+/// subsequent resumes. Otherwise our own poll would itself enter this job.
+@overflow(wrap)
+priv fn sm_io_job() {
+    let io = tls_get(TLS_SM_IO)
+    tls_set(TLS_SM_IO, 0)
+    let op = tls_get(TLS_SM_OP)
+    let a = tls_get(TLS_SM_ARGS)
+    let b = tls_get(TLS_SM_ARGS + 8)
+    let d = tls_get(TLS_SM_ARGS + 16)
+    let result = if op == SM_IO_POLL {
+        sm_poll(a, b, d.to_u32().to_i32()).to_i64()
+    } else {
+        sm_socket(op, a.to_u32().to_i32(), b, d, tls_get(TLS_SM_ARGS + 24).to_u32().to_i32())
+    }
+    tls_set(TLS_SM_RESULT, result.to_u64())
+    tls_set(TLS_SM_IO, io)
+}
+
+priv fn sm_wait_fds(fds: u64, n: u64, due: u64) {
+    let t = tls_get(TLS_SM_TASK)
+    rt_store_u64(t, T_FDS, fds)
+    rt_store_u64(t, T_NFDS, n)
+    rt_store_u64(t, T_DUE, due)
+    sm_suspend()
+}
+
+/// A zero-time poll both preserves native errors and fills the caller's
+/// revents. A second waiter may drain a descriptor before this task resumes.
+@overflow(wrap)
+priv fn sm_poll(fds: u64, n: u64, ms: i32) -> i32 {
+    let due = if ms < 0 { 0u64 } else { monotonic_ns() + ms.to_u32().to_u64() * 1_000_000 }
+    loop {
+        let found = provide { SmSys } { SmSys.poll(fds, n, 0) }
+        if found != 0 || ms == 0 || (due != 0 && monotonic_ns() >= due) { return found }
+        sm_wait_fds(fds, n, due)
+    }
+}
+
+/// Per-call nonblocking I/O avoids changing a shared socket's status flags.
+/// Preserve EAGAIN when the caller or the file description requests it.
+@overflow(wrap)
+priv fn sm_socket(op: u64, fd: i32, bytes: u64, len: u64, flags: i32) -> i64 {
+    let t = tls_get(TLS_SM_TASK)
+    let write = op == SM_IO_SEND
+    let events = if write { SM_WRITE } else { SM_READ }
+    loop {
+        let result = provide { SmSys } {
+            if write { SmSys.send(fd, bytes, len, flags | SM_MSG_DONTWAIT) }
+            else { SmSys.recv(fd, bytes, len, flags | SM_MSG_DONTWAIT) }
+        }
+        if result >= 0 || (flags & SM_MSG_DONTWAIT) != 0 || rt_posix_errno(0) != std.os.EAGAIN {
+            return result
+        }
+        let status = provide { SmSys } { SmSys.get_flags(fd, SM_GETFL) }
+        if status < 0 || (status & SM_NONBLOCK) != 0 { return result }
+        rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (events << 32))
+        sm_wait_fds(t + T_SOCKET, 1, 0)
+    }
+}
+
+/// Each input array lives in its sleeping caller's stable frame. The carrier
+/// uses its own packed pollfd vector, so duplicates and negative descriptors
+/// retain normal poll semantics and no descriptor has to support epoll.
+@overflow(wrap)
+priv fn sm_watch(c: u64, t: u64) {
+    let head = rt_load_u64(c, C_WATCH)
+    rt_store_u64(t, T_PREV, c + C_WATCH)
+    rt_store_u64(t, T_NEXT, head)
+    if head != 0 { rt_store_u64(head, T_PREV, t + T_NEXT) }
+    rt_store_u64(c, C_WATCH, t)
+    rt_store_u64(c, C_NFDS, rt_load_u64(c, C_NFDS) + rt_load_u64(t, T_NFDS))
+}
+
+@overflow(wrap)
+priv fn sm_unwatch(c: u64, t: u64) {
+    let next = rt_load_u64(t, T_NEXT)
+    let link = rt_load_u64(t, T_PREV)
+    rt_store_u64(link, 0, next)
+    if next != 0 { rt_store_u64(next, T_PREV, link) }
+    rt_store_u64(c, C_NFDS, rt_load_u64(c, C_NFDS) - rt_load_u64(t, T_NFDS))
+    rt_store_u64(t, T_NFDS, 0)
+    rt_store_u64(t, T_PREV, 0)
+}
+
+@overflow(wrap)
+priv fn sm_poll_buffer(c: u64, n: u64) -> u64 {
+    let cap = rt_load_u64(c, C_CAP)
+    let old = rt_load_u64(c, C_FDS)
+    if n <= cap { return old }
+    let more = if n > 2 * cap { n } else { 2 * cap }
+    let buf_a = sm_zeroed(more * 8)
+    rt_store_u64(c, C_FDS, buf_a)
+    rt_store_u64(c, C_CAP, more)
+    if old != 0 { rt_free(old) }
+    buf_a
+}
+
+@overflow(wrap)
+priv fn sm_any_event(fds: u64, at: u64, n: u64) -> bool {
+    for i in 0..n {
+        if rt_load_u64(fds, at + i * 8) >> 48 != 0 { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn sm_poll_carrier(c: u64, ms: i32) {
+    let wake = rt_load_u64(c, C_WAKE)
+    let n = rt_load_u64(c, C_NFDS) + 1
+    let fds = sm_poll_buffer(c, n)
+    rt_store_u64(fds, 0, wake | (SM_READ << 32))
+    let head = rt_load_u64(c, C_WATCH)
+    let t = head
+    let at = 8u64
+    while t != 0 {
+        let bytes = rt_load_u64(t, T_NFDS) * 8
+        rt_memcpy(fds, at, rt_load_u64(t, T_FDS), 0, bytes)
+        at += bytes
+        t = rt_load_u64(t, T_NEXT)
+    }
+    let ready = provide { SmSys } { SmSys.poll(fds, n, ms) }
+    if ready == 0 { return }
+    // The combined vector can exceed the kernel's per-call descriptor
+    // limit even when each individual poll is valid. Probe each separately.
+    if ready < 0 || rt_load_u64(fds, 0) >> 48 != 0 {
+        let _ = provide { SmSys } { SmSys.read(wake.to_u32().to_i32(), c + C_COUNT, 8) }
+    }
+    at = 8
+    t = head
+    while t != 0 {
+        let next = rt_load_u64(t, T_NEXT)
+        let count = rt_load_u64(t, T_NFDS)
+        let fired = if ready < 0 {
+            (provide { SmSys } { SmSys.poll(fds + at, count, 0) }) != 0
+        } else { sm_any_event(fds, at, count) }
+        if fired { sm_wake(c, t) }
+        at += count * 8
+        t = next
+    }
+}
