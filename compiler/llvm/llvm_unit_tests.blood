@@ -496,8 +496,9 @@ test "UnitInput key tracks step mode and located flag, filters per-unit rt_decls
     let in_off = fixture_unit_input(w1, 2, StepCount.Off, false)?
     let in_shared = fixture_unit_input(w1, 2, StepCount.Shared, false)?
     let in_loc = fixture_unit_input(w1, 2, StepCount.Off, true)?
-    assert in_off.rt_decls.len() == 0
-    assert in_shared.rt_decls.len() > 0
+    // With steps off a unit still declares the trap its loop checks raise, and nothing else does.
+    assert in_off.rt_decls.len() < in_shared.rt_decls.len()
+    for d in in_off.rt_decls { assert d.sym.contains("budget") || d.line.contains("budget") }
     let k_off = unit_input_key(in_off, test_emitter_id(1, "-O0")?)
     let k_shared = unit_input_key(in_shared, test_emitter_id(1, "-O0")?)
     let k_loc = unit_input_key(in_loc, test_emitter_id(1, "-O0")?)
