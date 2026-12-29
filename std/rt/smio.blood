@@ -151,12 +151,13 @@ priv fn sm_any_event(fds: u64, at: u64, n: u64) -> bool {
 @overflow(wrap)
 priv fn sm_poll_carrier(c: u64, ms: i32) {
     let wake = rt_load_u64(c, C_WAKE)
-    let n = rt_load_u64(c, C_NFDS) + 1
+    let n = rt_load_u64(c, C_NFDS) + 2
     let fds = sm_poll_buffer(c, n)
     rt_store_u64(fds, 0, wake | (SM_READ << 32))
+    rt_store_u64(fds, 8, rt_load_u64(sm_state(), SM_JOBS) | (SM_READ << 32))
     let head = rt_load_u64(c, C_WATCH)
     let t = head
-    let at = 8u64
+    let at = 16u64
     while t != 0 {
         let bytes = rt_load_u64(t, T_NFDS) * 8
         rt_memcpy(fds, at, rt_load_u64(t, T_FDS), 0, bytes)
@@ -170,7 +171,7 @@ priv fn sm_poll_carrier(c: u64, ms: i32) {
     if ready < 0 || rt_load_u64(fds, 0) >> 48 != 0 {
         let _ = provide { SmSys } { SmSys.read(wake.to_u32().to_i32(), c + C_COUNT, 8) }
     }
-    at = 8
+    at = 16
     t = head
     while t != 0 {
         let next = rt_load_u64(t, T_NEXT)

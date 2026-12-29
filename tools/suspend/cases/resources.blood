@@ -71,3 +71,49 @@ priv fn divide() -> bool needs { std.tasks.Tasks } {
         crash.join_ok() == 0
     }
 }
+
+priv fn clock_wait() -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let entered = std.sync.Latch.new(1)
+    let ran = std.sync.Latch.new(1)
+    scope {
+        let sleeper = fork {
+            entered.count_down()
+            std.sys.Clock.sleep(std.time.millis(250))
+            ran.try_wait()
+        }
+        entered.wait()
+        let probe = fork { ran.count_down() }
+        let during = sleeper.join_ok()
+        probe.join_ok()
+        during
+    }
+}
+
+/// Put one probe in each inbox while a job keeps one carrier computing.
+/// With one carrier the measurement documents the lack of CPU preemption.
+priv fn steal() -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let entered = std.sync.Latch.new(1)
+    let width = std.tasks.Tasks.width()
+    scope {
+        let busy = fork {
+            nap()
+            let start = std.sys.Clock.now()
+            entered.count_down()
+            while std.sys.Clock.now() - start < 1_500_000_000 {}
+        }
+        entered.wait()
+        let before = std.sys.Clock.now()
+        let probes = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..width {
+            probes.push_linear(fork { std.sys.Clock.now() - before })
+        }
+        let last = 0u64
+        for probe in move probes {
+            let elapsed = probe.join_ok()
+            if elapsed > last { last = elapsed }
+        }
+        busy.join_ok()
+        std.sys.Stdio.eprintln("width=$width last_probe_ns=$last")
+        width == 1 || last < 750_000_000
+    }
+}

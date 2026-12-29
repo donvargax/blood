@@ -178,6 +178,8 @@ pub fn main() -> u8 {
             "forks" => fork_jobs(),
             "threads" => os_threads(),
             "arena" => arenas(),
+            "clock" => clock_wait(),
+            "steal" => steal(),
             "divide" => divide(),
             "term" | "stuck" | "handler" => signal_case(args[0]),
             "poll0" | "negative" | "poll2" | "duplicate" | "null" | "zero" | "ready" | "error" | "pipe" => poll_case(args[0]),

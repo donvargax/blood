@@ -13,7 +13,8 @@ pub const TLS_SM_TASK: u64 = 496u64
 priv const SM_CARRIERS: u64 = 0u64;
 priv const SM_TURN: u64 = 8u64;
 priv const SM_IO_JOB: u64 = 16u64
-priv const SM_FIRST_LINE: u64 = 24u64
+priv const SM_JOBS: u64 = 24u64
+priv const SM_FIRST_LINE: u64 = 32u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 128u64;
@@ -215,18 +216,51 @@ priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
     if tail == 0 { rt_store_u64(c, queue, t) } else { rt_store_u64(tail, T_NEXT, t) }
     rt_store_u64(c, queue + Q_TAIL, t)
     mutex_unlock_raw(c + C_LOCK)
-    let wake = rt_load_u64(c, C_WAKE).to_u32().to_i32()
-    let _ = provide { SmSys } { SmSys.eventfd_write(wake, 1) }
+    // Only the original carrier may touch a suspended frame. Any idle
+    // carrier may claim a newly submitted job, even if its owner is busy.
+    let wake = if queue == C_INBOX { rt_load_u64(sm_state(), SM_JOBS) } else { rt_load_u64(c, C_WAKE) }
+    sm_ring(wake.to_u32().to_i32())
 }
 
+@overflow(wrap)
+priv fn sm_ring(fd: i32) {
+    while provide { SmSys } { SmSys.eventfd_write(fd, 1) } != 0 {
+        if rt_posix_errno(0) != std.os.EINTR { break }
+    }
+}
+
+/// Ready frames are local and can be detached together. Leave unstarted
+/// work in the inbox until its carrier or a thief is about to run it.
 @overflow(wrap)
 priv fn sm_take(c: u64, queue: u64) -> u64 {
     mutex_lock_raw(c + C_LOCK)
     let t = rt_load_u64(c, queue)
-    rt_store_u64(c, queue, 0)
-    rt_store_u64(c, queue + Q_TAIL, 0)
+    if t != 0 {
+        let next = if queue == C_INBOX { rt_load_u64(t, T_NEXT) } else { 0u64 }
+        rt_store_u64(c, queue, next)
+        if next == 0 { rt_store_u64(c, queue + Q_TAIL, 0) }
+    }
     mutex_unlock_raw(c + C_LOCK)
     t
+}
+
+/// One shared semaphore ticket per new job. Scan the local inbox first,
+/// then steal from peers. Concurrent pops and pushes can move the only
+/// remaining job behind our scan. Return the ticket in that case.
+@overflow(wrap)
+priv fn sm_steal(state: u64, c: u64) -> u64 {
+    let jobs = rt_load_u64(state, SM_JOBS).to_u32().to_i32()
+    if (provide { SmSys } { SmSys.read(jobs, c + C_COUNT, 8) }) != 8 { return 0 }
+    let first = state + SM_FIRST_CARRIER
+    let n = rt_load_u64(state, SM_CARRIERS)
+    let owner = (c - first) / C_STRIDE
+    for i in 0..n {
+        let at = first + ((owner + i) % n) * C_STRIDE
+        let job = sm_take(at, C_INBOX)
+        if job != 0 { return job }
+    }
+    sm_ring(jobs)
+    0
 }
 
 /// Swap only task-owned state. Allocator caches and thread identity remain with the carrier.
@@ -322,12 +356,8 @@ pub fn sm_carrier(c: u64) -> u64 {
             sm_wake(c, t)
             t = next
         }
-        t = sm_take(c, C_INBOX)
-        while t != 0 {
-            let next = rt_load_u64(t, T_NEXT)
-            sm_run(c, t)
-            t = next
-        }
+        let job = sm_steal(state, c)
+        if job != 0 { sm_run(c, job) }
     }
     0u64
 }
@@ -340,6 +370,10 @@ priv fn sm_boot() -> u64 {
     let (io, _, _) = rt_job_parts_fn({ => sm_io_job() })
     rt_store_u64(state, SM_IO_JOB, io)
     provide { SmSys } {
+        // EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE.
+        let jobs = SmSys.eventfd(0u32, 0o2004001i32)
+        if jobs < 0 { sm_fail(7) }
+        rt_store_u64(state, SM_JOBS, jobs.to_u32().to_u64())
         for i: u64 in 0u64..n {
             let c = state + SM_FIRST_CARRIER + i * C_STRIDE
             let wake = SmSys.eventfd(0u32, 0o2004000i32)
