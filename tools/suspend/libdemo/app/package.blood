@@ -1,0 +1,4 @@
+Package {
+    name: "libdemo"
+    ffi: Ffi { symbols: ["poll", "app_wait"] }
+}

@@ -1,0 +1,16 @@
+/// The library `suspend libdemo` builds: one export, which waits. Nothing here says it can pause.
+namespace libdemo
+
+priv extern service Libc {
+    fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll";
+}
+
+@inline(never)
+priv fn twice_after(ms: u64) -> u64 needs { Libc } {
+    let _ = Libc.poll(0, 0, ms.to_i32())
+    ms * 2
+}
+
+/// Waits `ms` milliseconds, then answers twice that.
+@export("app_wait")
+fn app_wait(ms: u64) -> u64 { provide { Libc } { twice_after(ms) } }

@@ -4,6 +4,7 @@
 ///     suspend build DIR ENTRY OUT          build a program with the pass
 ///     suspend demo                         fetch Myaku's demo and build it, stock and with the pass
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
+///     suspend libdemo                      build a library whose wait pauses, and run its host
 /// Run under a name that starts with `clang` it is the BLOOD_CC wrapper `build` uses.
 namespace suspend
 
@@ -124,8 +125,25 @@ priv fn clang_wrapper() -> u8 needs { std.sys.Env, std.sys.Process } fails { std
 
 // ---------------------------------------------------------------- setup
 
+/// Compile one of the two link passes against the installed LLVM.
+priv fn pass_plugin(source: str, out: str, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let argv: Vec<str> = []
+    argv.push("g++")
+    for flag in output(words("llvm-config --cxxflags"))?.split("\n") {
+        for one in words(flag.clone()) {
+            argv.push(one.clone())
+        }
+    }
+    for a in ["-fPIC", "-shared", "-O2", "-Wno-deprecated-declarations", "-o"] {
+        argv.push(a.clone())
+    }
+    argv.push(out.clone())
+    argv.push(source.clone())
+    must(argv, dir)?
+}
+
 /// This tree's compiler and std store, built by the stock release compiler in build/stock, then the
-/// link pass.
+/// two link passes.
 priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
     let b = "$here/build"
@@ -141,17 +159,9 @@ priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std
     must(["cp", "-r", "$b/stock/share", "$b/fork/share"], here)?
     must(["env", "BLOOD_CACHE_DIR=$tmp/cache-std", "$b/fork/blood", "build", "--std-store", "$b/fork/std-store"], here)?
     must(["rm", "-rf", tmp.clone()], here)?
-    let argv: Vec<str> = []
-    argv.push("g++")
-    for flag in output(words("llvm-config --cxxflags"))?.split("\n") {
-        for one in words(flag.clone()) {
-            argv.push(one.clone())
-        }
-    }
-    for a in ["-fPIC", "-shared", "-O2", "-Wno-deprecated-declarations", "-o", "$b/blood_suspend_exe.so", "$here/tools/suspend/pass/blood_suspend_exe.cpp"] {
-        argv.push(a.clone())
-    }
-    must(argv, here)?
+    pass_plugin("$here/tools/suspend/pass/blood_suspend_exe.cpp", "$b/blood_suspend_exe.so", here)?
+    // Beside the compiler, where a release `--emit cdylib` link looks for it.
+    pass_plugin("$here/tools/suspend/pass/blood_suspend_lib.cpp", "$b/fork/blood_suspend.so", here)?
     must(["cp", std.sys.Process.self_path()?, "$b/clang-suspend"], here)?
     say("setup done: $b/fork/blood")?
 }
@@ -171,6 +181,20 @@ priv fn build(dir: str, entry: str, out: str) needs { std.sys.Fs, std.sys.Proces
     }
     must(["mv", "$tmp/pass.log", "$to.pass"], here.clone())?
     must(["rm", "-rf", tmp.clone()], here.clone())?
+}
+
+// ---------------------------------------------------------------- libdemo
+
+/// Build libdemo/app as a library with the fork's compiler, and run libdemo/host.c on it.
+priv fn libdemo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let b = "$here/build"
+    std.sys.Fs.make_dir_all("$b/libdemo")?
+    let tmp = scratch()?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/fork/blood", "--db", "$tmp/db", "build", "--release", "--emit", "cdylib", "libdemo", "-o", "$b/libdemo/app.so"], "$here/tools/suspend/libdemo/app")?
+    must(["rm", "-rf", tmp.clone()], here.clone())?
+    must(["clang", "-O2", "-rdynamic", "-o", "$b/libdemo/host", "$here/tools/suspend/libdemo/host.c", "-ldl"], here.clone())?
+    must(["$b/libdemo/host", "$b/libdemo/app.so"], here)?
 }
 
 // ---------------------------------------------------------------- demo
@@ -300,7 +324,7 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
 // ----------------------------------------------------------------
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | demo | compare CLIENTS SECONDS RUNS")
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | libdemo | demo | compare CLIENTS SECONDS RUNS")
     2
 }
 
@@ -316,6 +340,8 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         setup()?
     } else if verb == "build" && args.len() == 4 {
         build(args[1].clone(), args[2].clone(), args[3].clone())?
+    } else if verb == "libdemo" && args.len() == 1 {
+        libdemo()?
     } else if verb == "demo" && args.len() == 1 {
         demo()?
     } else if verb == "compare" && args.len() == 4 {
