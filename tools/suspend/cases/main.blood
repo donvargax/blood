@@ -160,7 +160,7 @@ priv fn cancel() -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, SignalSys, PollSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, SignalSys, PollSys, std.sys.Threads.Live } {
         let args = std.os.args()
         if args.is_empty() { return 2 }
         let ok = match args[0] {
@@ -173,6 +173,10 @@ pub fn main() -> u8 {
             "barrier" => barrier(),
             "flag" => flag(),
             "cancel" => cancel(),
+            "forks" => fork_jobs(),
+            "threads" => os_threads(),
+            "arena" => arenas(),
+            "divide" => divide(),
             "term" | "stuck" | "handler" => signal_case(args[0]),
             "poll0" | "negative" | "poll2" | "duplicate" | "null" | "zero" | "ready" | "error" | "pipe" => poll_case(args[0]),
             _ => return 2,

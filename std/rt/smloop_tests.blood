@@ -1,0 +1,55 @@
+namespace std.rt
+
+/// A result larger than the register ABI, including an owned value.
+priv fn sm_test_reply(input: str) -> (str, u64, u64, u64) needs { std.tasks.Tasks } {
+    let id = current_job_id()
+    let t = tls_get(TLS_SM_TASK)
+    let _ = try std.tasks.sleep(std.time.millis(1))
+    let _ = try std.tasks.sleep(std.time.millis(1))
+    (input.clone(), id, current_job_id(), if tls_get(TLS_SM_TASK) == t { t } else { 0u64 })
+}
+
+test "carrier resumes a borrowed call with its task id and aggregate result intact" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let (value, before, after, token) = provide { std.tasks.PoolTasks } {
+        scope {
+            let child = fork {
+                let message = "hello ${std.u64.black_box(42)}"
+                sm_test_reply(message)
+            }
+            child.join_ok()
+        }
+    }
+    assert value == "hello 42"
+    assert before != 0 && before == after
+    assert token != 0 && token != tls_get(TLS_SM_TASK)
+}
+
+priv fn sm_test_family() -> (u64, u64, u64) needs { std.tasks.Tasks } {
+    let id = current_job_id()
+    let inner = scope {
+        let child = fork {
+            let _ = try std.tasks.sleep(std.time.millis(1))
+            current_job_id()
+        }
+        child.join_ok()
+    }
+    (id, inner, current_job_id())
+}
+
+test "a waiting parent and its child keep separate job identities" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let (before, child_id, after) = provide { std.tasks.PoolTasks } {
+        scope {
+            let parent = fork { sm_test_family() }
+            parent.join_ok()
+        }
+    }
+    assert before == after && before != child_id
+}

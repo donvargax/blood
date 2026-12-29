@@ -1,0 +1,73 @@
+namespace waits
+
+priv fn report_threads() needs { std.sys.Fs, std.sys.Stdio } {
+    let content: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    if content is .Some(text) {
+        for line in text.lines() {
+            if line.starts_with("Threads:") { std.sys.Stdio.eprintln(line) }
+        }
+    }
+}
+
+priv fn fork_jobs() -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let started = std.sync.Latch.new(200)
+    scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..200 {
+            jobs.push_linear(fork {
+                started.count_down()
+                let _ = try std.tasks.sleep(std.time.millis(500))
+            })
+        }
+        started.wait()
+        report_threads()
+        for t in move jobs { t.join_ok() }
+    }
+    true
+}
+
+priv fn os_threads() -> bool needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let workers = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..200 {
+        match std.sys.Thread.spawn(500u64, { move ms =>
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }) {
+            .Ok(t) => workers.push_linear(move t)
+            .Err(_) => break
+        }
+    }
+    let all = workers.len() == 200
+    report_threads()
+    for t in move workers { t.join() }
+    all
+}
+
+priv fn arena_task(id: u64) -> bool needs { std.tasks.Tasks } {
+    let good = true
+    for turn in 0..20 {
+        provide { std.mem.Arena } {
+            let tag = id * 20 + turn
+            let data = std.slice.new<u64>(256, tag)
+            let _ = try std.tasks.sleep(std.time.millis(1))
+            for x in data { if x != tag { good = false } }
+        }
+    }
+    good
+}
+
+priv fn arenas() -> bool needs { std.tasks.Tasks } {
+    scope {
+        let jobs = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for i in 0..200 { jobs.push_linear(fork { arena_task(i) }) }
+        let all = true
+        for t in move jobs { if !t.join_ok() { all = false } }
+        all
+    }
+}
+
+priv fn divide() -> bool needs { std.tasks.Tasks } {
+    scope {
+        let crash = fork { nap(); 1u64 / std.u64.black_box(0u64) }
+        crash.join_ok() == 0
+    }
+}
