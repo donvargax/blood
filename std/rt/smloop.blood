@@ -295,6 +295,7 @@ priv fn sm_wake(c: u64, t: u64) {
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
+    provide { ThreadSys } { ThreadSys.thread_init() }
     let state = sm_state()
     while state < 2u64 { state = sm_state() }
     while c != 0u64 { // a carrier has no end

@@ -101,13 +101,18 @@ priv fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
         .None => 0u64
     }
     let line = sm_line_for(sm_state(), word)
-    mutex_lock_raw(line)
-    if atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect {
+    // Timed park_point callers treat an unchanged word as a timeout. A
+    // delivery without a store must recheck and keep the original deadline.
+    loop {
+        mutex_lock_raw(line)
+        if atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect {
+            mutex_unlock_raw(line)
+            return
+        }
+        sm_link(line, t, word)
         mutex_unlock_raw(line)
-        return
+        rt_store_u64(t, T_DUE, due)
+        sm_suspend()
+        if due == 0 || monotonic_ns() >= due { return }
     }
-    sm_link(line, t, word)
-    mutex_unlock_raw(line)
-    rt_store_u64(t, T_DUE, due)
-    sm_suspend()
 }
