@@ -820,7 +820,7 @@ priv fn admit_batch_base(mut s: Session, fd: std.os.Fd, tree: IndexTree, missing
 /// delegates to [[Session.load_page]]; for large batches sorts by `digest_order`, reads
 /// overlapping 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies
 /// digests in bounded parallel chunks before inserting via [[forest_admit_verified]].
-priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let missing: Vec<blood_core.ContentDigest> = []
     for h in digests {
         if !h.is_zero() && !s.store.pages.has(h) { missing.push(h) }

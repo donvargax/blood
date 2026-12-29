@@ -1,0 +1,105 @@
+/// Cuts one source file into its top-level items, byte for byte: joined in order, the pieces are
+/// the file. A piece starts at a column-0 declaration, together with the comment and attribute
+/// lines directly above it; what precedes the first one is `@head`.
+namespace blood.drive;
+
+priv struct TruthPiece { priv label: str, priv text: str }
+
+priv fn truth_is_decl(line: str) -> bool {
+    if line.len() == 0u64 { return false }
+    if line.starts_with("namespace ") || line.starts_with("use ") { return false }
+    let c = line.byte(0u64)
+    if c >= 'a' && c <= 'z' { return true }
+    c == '@' && (line.contains(" fn ") || line.contains(" struct ") || line.contains(" enum "))
+}
+
+priv fn truth_is_lead(line: str) -> bool { line.starts_with("//") || line.starts_with("@") }
+
+/// The declaration line up to where its parameters, type or body begin.
+priv fn truth_label(line: str) -> str {
+    let whole = line.starts_with("test ") || line.starts_with("impl") || line.starts_with("pub impl") || line.starts_with("bench ")
+    let n = line.len()
+    let end = n
+    let from: u64 = 0
+    if line.starts_with("@") {
+        let at = try { line.find(" fn ")? } catch { NotFound {} => 0u64 }
+        from = at
+    }
+    for i in from..n {
+        let c = line.byte(i)
+        if c == '{' && (!whole || i + 1u64 == n) { end = i; break }
+        if !whole && (c == '(' || c == '=' || c == ':' || c == '<') { end = i; break }
+    }
+    line[0u64..end].trim().clone()
+}
+
+/// Byte offset and end (without the newline) of every line.
+priv fn truth_lines(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            out.push((start, i))
+            start = i + 1u64
+        }
+    }
+    if start < n { out.push((start, n)) }
+    out
+}
+
+priv fn truth_triple_quotes(line: str) -> u64 {
+    let n = line.len()
+    if n < 3u64 { return 0u64 }
+    let found: u64 = 0
+    let i: u64 = 0
+    while i + 2u64 < n {
+        if line.byte(i) == '"' && line.byte(i + 1u64) == '"' && line.byte(i + 2u64) == '"' {
+            found += 1u64
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    found
+}
+
+priv fn truth_split(text: str) -> Vec<TruthPiece> {
+    let lines = truth_lines(text)
+    let cuts: Vec<(u64, str)> = []
+    let quoted = false
+    for k in 0..lines.len() {
+        let (a, b) = lines[k]
+        let line = text[a..b]
+        if !quoted && truth_is_decl(line) {
+            let first = k
+            while first > 0u64 {
+                let (pa, pb) = lines[first - 1u64]
+                if !truth_is_lead(text[pa..pb]) { break }
+                first -= 1u64
+            }
+            let (at, _) = lines[first]
+            cuts.push((at, truth_label(line)))
+        }
+        if truth_triple_quotes(line) % 2u64 == 1u64 { quoted = !quoted }
+    }
+    let out: Vec<TruthPiece> = []
+    let seen: Map<str, u64> = []
+    let from: u64 = 0
+    let label = "@head"
+    for i in 0..=cuts.len() {
+        let to = if i < cuts.len() { let (at, _) = cuts[i]; at } else { text.len() }
+        if to > from {
+            let times = (seen.lookup(label) ?? 0u64) + 1u64
+            seen.insert(label.clone(), times)
+            let name = if times == 1u64 { label.clone() } else { "$label #$times" }
+            out.push(TruthPiece { label: name, text: text[from..to].clone() })
+            from = to
+        }
+        if i < cuts.len() {
+            let (_, next) = cuts[i]
+            label = next.clone()
+        }
+    }
+    out
+}

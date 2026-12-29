@@ -203,6 +203,21 @@ priv fn daemon_run_invocation(
     format_raw: u8,
     args: Vec<str>,
 ) -> DaemonReply needs { std.os.Libc } {
+    let disk = blood.drive_core.system_disk()
+    daemon_run_on_disk(mut disk, mut srv, cwd, root, default_db, db_explicit, format_raw, args)
+}
+
+/// `daemon_run_invocation` over the caller's disk, so the source-tree server can lend its texts.
+priv fn daemon_run_on_disk(
+    mut disk: blood.drive_core.Disk,
+    mut srv: DaemonServer,
+    cwd: str,
+    root: str,
+    default_db: str,
+    db_explicit: bool,
+    format_raw: u8,
+    args: Vec<str>,
+) -> DaemonReply needs { std.os.Libc } {
     if std.os.target_os() > 1u8 {
         return .Error { message: "blood daemon requires Linux or macOS" }
     }
@@ -226,7 +241,7 @@ priv fn daemon_run_invocation(
     if !(inv.profile is ProfileOutput.Off) {
         return .Error { message: "profiling flags bypass the resident daemon" }
     }
-    if !(inv.cmd is .Check { .. } || inv.cmd is .Build { .. }) {
+    if !(inv.cmd is .Check { .. } || inv.cmd is .Build { .. } || disk.has_tree() && inv.cmd is .Test) {
         return .Error { message: "daemon supports only `check` and `build` invocations" }
     }
     let orig_cwd = blood.drive_core.call_cwd() ?? "/"
@@ -241,7 +256,6 @@ priv fn daemon_run_invocation(
     if inv.db_explicit && inv.db.len() == 0 {
         return .Error { message: "daemon run request has empty root or db path" }
     }
-    let disk = blood.drive_core.system_disk()
     // Canonicalize `root` (and `inv.db` below) via `std.sys.Fs.resolve` (expanding symlinks before
     // folding `..`) so `symlink/..` and `missing/..` never collapse lexically to the wrong store
     // and distinct checkouts never share a `DaemonState` slot or `ResidentState` key.
@@ -315,7 +329,11 @@ priv fn daemon_run_invocation(
             }
             let emit_retention = daemon_emit_retention(srv.max_rss_bytes, srv.pressure_stage)
             let ignored_cc: Option<ObservedBuildCc> = .None
-            qv2_run_with_warnings(mut slot, inv.clone(), abs_root, mut srv.std_lib, srv.identity, mut prof, Qv2RunOpts { build_resolved, emit_retention }, mut warnings, mut ignored_cc)?
+            if inv.cmd is .Test {
+                dispatch_test_plan_k2_on(mut disk, inv.clone(), srv.identity, mut prof)
+            } else {
+                qv2_run_on_disk(mut disk, mut slot, inv.clone(), abs_root, mut srv.std_lib, srv.identity, mut prof, Qv2RunOpts { build_resolved, emit_retention }, mut warnings, mut ignored_cc)?
+            }
         }
     } catch {
         blood.drive_core.BackingRefused { dir, fault } => {

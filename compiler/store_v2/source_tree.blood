@@ -1,0 +1,62 @@
+/// Whole-head reads for a host that keeps source in the store (`compiler/drive/truth`).
+namespace blood.store_v2
+
+pub struct SourceRow { pub entry: blood_core.DefEntry, pub content: blood_core.DefContent }
+pub struct SourceAsset { pub entry: blood_core.AssetEntry, pub bytes: Vec<u8> }
+
+/// Every definition at the head with its content.
+pub fn Session.source_rows(mut s: Session) -> Vec<SourceRow> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let entries = s.admit_catalog()?
+    if s.durable_count > 1 {
+        let fd = read_part(s.dir, s.anchor.format, "objects")?
+        defer std.sys.close_quiet(move fd)
+        let bfd: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd)
+        let blobs: Vec<blood_core.ContentDigest> = [e.content.blob for e in entries]
+        s.admit_batch(fd, mut bfd, blobs.view_of())?
+    }
+    let rows: Vec<SourceRow> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        let raw = s.store.pages.bytes(e.content.blob) ?? fail DiskFault.Corrupt
+        let content = blood_core.unpacked<blood_core.DefContent>(raw) ?? fail DiskFault.Corrupt
+        rows.push(SourceRow { entry: move e, content: move content })
+    }
+    rows
+}
+
+/// Every asset at the head with its bytes.
+pub fn Session.source_assets(mut s: Session) -> Vec<SourceAsset> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let head = s.current()
+    if s.durable_count > 1 {
+        let fd = read_part(s.dir, s.anchor.format, "objects")?
+        defer std.sys.close_quiet(move fd)
+        let bfd: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd)
+        admit_trees(mut s, fd, mut bfd, [head.image.assets])?
+        let listed = s.store.pages.files(head) ?? fail DiskFault.Corrupt
+        let blobs: Vec<blood_core.ContentDigest> = [e.blob for e in listed]
+        s.admit_batch(fd, mut bfd, blobs.view_of())?
+    }
+    let entries = s.store.pages.files(head) ?? fail DiskFault.Corrupt
+    let out: Vec<SourceAsset> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        let raw = s.store.pages.bytes(e.blob) ?? fail DiskFault.Corrupt
+        let bytes = raw.to_vec()
+        out.push(SourceAsset { entry: move e, bytes: move bytes })
+    }
+    out
+}
+
+pub fn snapshot_text(s: blood_core.Snapshot) -> str {
+    let d = s.id().root
+    "${d.a}.${d.b}.${d.c}.${d.d}"
+}
+
+/// The recorded revision `id` names, loading the history a restart left on disk.
+pub fn Session.find_revision(mut s: Session, id: str) -> Option<blood_core.Snapshot> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    s.admit_history()?
+    for v in s.store.history() {
+        if snapshot_text(v) == id { return .Some(v) }
+    }
+    .None
+}

@@ -517,10 +517,15 @@ priv fn qv2_run_observing_cc(mut daemon: Option<DaemonState>, raw_inv: CliInvoca
 }
 
 priv fn qv2_run_with_warnings(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let disk = blood.drive_core.system_disk()
+    qv2_run_on_disk(mut disk, mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut warnings, mut observed_cc)?
+}
+
+priv fn qv2_run_on_disk(mut disk: blood.drive_core.Disk, mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let active_store_dir = k2_store_dir(db)
-    let result = qv2_run_in_resident_body(mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings, mut observed_cc)?
+    let result = qv2_run_in_resident_body(mut disk, mut daemon, raw_inv, root, mut lib, identity, mut prof, opts, mut active_store_dir, mut warnings, mut observed_cc)?
     if result.code != 0u8 && result.text.contains(SUPERSEDED_MSG) {
         return cli_annotate_superseded(move result, fmt, blood.drive_core.system_disk(), db, active_store_dir)
     }
@@ -588,7 +593,7 @@ priv fn qv2_wants_std_proofs(sites: ImportSites, upstream_mounted: bool, staged_
     sites.library.catalog is .Some(_) || (upstream_mounted && staged_edit)
 }
 
-priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn qv2_run_in_resident_body(mut disk: blood.drive_core.Disk, mut daemon: Option<DaemonState>, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if query_v2_validate(raw_inv) is .Unsupported {
         let verb = if raw_inv.verb != "" { raw_inv.verb.clone() } else if raw_inv.cmd is .Test { "test" } else { "" }
         let msg = if verb != "" {
@@ -653,7 +658,6 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     }
     let verb = query_v2_verb(cmd)
     let rule = blood.ingest.CommitRule.WhenClean
-    let disk = blood.drive_core.system_disk()
     let request = qv2_request(db, cmd, identity)
     request.copy_answers = false
     let source_request = qv2_source_request(cmd, root)

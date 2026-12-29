@@ -1812,7 +1812,8 @@ priv fn checkout_discover_with_manifest(
     need_manifest: bool,
 ) -> Result<DiscoveredCheckout, str> needs { std.os.Libc } {
     let pre: Option<blood.Hash> = if need_manifest { qv2_manifest_hash(mut disk, root) } else { .None }
-    if reuse {
+    // The probe compares directory listings on disk, which a source tree held in memory lacks.
+    if reuse && !disk.has_tree() {
         let probed = if include_tests {
             blood.drive_core.probe_discovery_with(mut disk, root, stats.discovery.view_of(), blood.drive_core.DiscoveryPurpose.CheckoutWithTests)
         } else {
