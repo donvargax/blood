@@ -1,10 +1,18 @@
 # Experiment with forked tasks as state machines
 
-This fork of Blood v0.0.25 targets x86-64 Linux. Blood's compiler determines which
-calls can park a pool task and emits LLVM coroutine states for those calls. The run
-loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames.
-The source of the program stays the same. The tables below record the starting
-point of the experiment and will be updated as the cases are rerun.
+This fork of Blood v0.0.25 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
+determines which calls can park a pool task and emits LLVM switched-resume coroutine states for
+them, and the run loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames. An
+earlier version did this with C++ LLVM passes; both are removed. The source of the program stays the
+same.
+
+A call that can park has two bodies: a native one for ordinary threads and a resumable one for tasks.
+The C calls handled are `poll`, `recv`, `send`, `usleep`, `epoll_wait`, `read`, `accept` and `accept4`
+on the loop, and `open`, `write`, the vector and positioned reads and writes, `fsync`, `fdatasync`,
+`close`, `connect`, the other socket messages, `sendfile`, `pthread_join`, `nanosleep`, `waitpid`,
+`wait4`, `select` and the other poll variants on the blocking pool (`compiler/llvm/task_io.blood`).
+Joins and `std.sync` waits park too. Any other blocking C call still holds its carrier, as does a
+computing task: there is no preemption.
 
 ## Run it
 
@@ -49,20 +57,20 @@ The `cases` argument supplies the timeout in seconds for each process.
 
 ## Libraries
 
-`libdemo` builds [one Blood function](tools/suspend/libdemo/app/main.blood)
+`libdemo` builds [one Blood package](tools/suspend/libdemo/app/main.blood)
 with `build --release --emit cdylib libdemo` and runs the
-[local C host](tools/suspend/libdemo/host.c). No C++ compiler or pass plugin
-is needed. Stock finishes the two calls in sequence. With the fork, the
-host calls the 300 ms export and then the 100 ms export on the same thread.
-Each returns pending. Re-entering the second returns 200 first, then
-re-entering the first returns 600. The host checks both results and order.
+[local C host](tools/suspend/libdemo/host.c). No C++ compiler or pass plugin is needed. At
+`7e6945a60`, `build/suspend cases 6` ran it at 1 carrier and at the default (8):
 
-The compiler uses optional `blood_sm_current`, `blood_sm_set` and
-`blood_sm_wait_poll` hooks. A host selects the call on the same thread
-before re-entering it. This test covers register arguments and results and
-a timed poll. `cases` also loads a library that runs the same pool jobs as
-the executable. Those jobs park on the library's own carriers. The foreign
-thread can still block in the synchronous export that joins them.
+| | stock 0.0.25 | this branch |
+|---|---|---|
+| a 300 ms call, then a 100 ms call, one host thread | one after the other, 401 ms | both return pending at 0 ms; B answers at 100 ms, A at 300 ms |
+| seven further exports (repeated waits, sleep, flag, indirect call, notify, trap) | answer without pausing | pause and resume as the host expects |
+
+The host provides `blood_sm_current`, `blood_sm_set` and `blood_sm_wait_poll`, and re-enters a call
+on the thread that started it. Only an export whose arguments and result are plain register values can
+pause this way; other exports, and a host without the hooks, run synchronously. `fork` jobs inside a
+library run on the library's own carriers. This is a test host, not an application server.
 
 ## Image
 
@@ -73,7 +81,7 @@ docker build -f tools/suspend/Dockerfile -t blood-suspend .
 `/opt/blood-suspend` in it holds `blood`, `share`, `std-store`, the
 licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
 the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 20.
-The current tests used LLVM 23 locally. This image has not been built or published here.
+The tests above used LLVM 23; this image has not been built at this head, or published.
 
 ## A server that keeps the source
 
@@ -92,92 +100,121 @@ The compiler emits a check on loop back edges outside `std.rt`, `std.sync`,
 `blood_cpu_flag_addr`. Ordinary programs pay for the reads too. The compiler
 drops memory attributes for affected functions. The cost has not been measured.
 
-## Measured on the earlier link pass
+## What was run, and what does not work
 
-`load http 127.0.0.1:8080 10000 10` (10,000 clients for 10 s, the demo taking 50 ms a request), three
-runs each, stock and this branch taking turns, measured with the sources of
-`ff1dbef38`; after it only this file and one comment in the pass changed. Machine: 16-CPU x86-64 (8 cores), Linux under WSL2, LLVM 23.1.4. Server and load tool were both
-limited to 10 CPUs (5 cores, `taskset -c 0-5,12-15`); the 1-minute load was 1.3 to 4.5 before each run.
-Expect other rates elsewhere: an earlier set with the other 6 CPUs fully busy gave this branch 98,000
-to 108,000 requests/s.
+### Case results
 
-| | stock 0.0.25 | this branch |
+The cases are in [`tools/suspend/cases`](tools/suspend/cases); each runs in a fresh process with a
+6 s timeout, at 1 carrier (`BLOOD_THREADS=1`) and at the default, plus `steal` at 2. A "carrier" is
+one of the loop's threads.
+
+**At `7e6945a60`** (`build/suspend cases 6`, unpinned, Intel i7-4790K, 8 logical CPUs, x86-64 Linux,
+LLVM 23.1.4, other work on the machine): **284 of 284** expected outcomes, exit 0: 71 each for stock
+executables, stock libraries, this branch's executables and its libraries (35 cases at both widths,
+plus `steal` at 2).
+
+**At `3c936610`** the same command, then with 31 cases, gave **252 of 252** expected outcomes for
+stock and this branch, executables and libraries (pinned to 10 of 16 logical CPUs, default 10).
+
+The rows below are the executable results at `7e6945a60`. "OK" means the case's own check passed.
+
+| case | stock 0.0.25 | this branch, 1 and default carriers |
 |---|---|---|
-| clients served, of 10,000 | 254, 254, 254 | 10,000, 10,000, 10,000 |
-| errors | 525, 528, 529 | 0, 0, 0 |
-| requests/s | 4,989, 4,987, 5,020 | 176,645, 174,646, 175,398 |
-| median latency | 50.3 to 50.4 ms | 54.2 to 54.4 ms |
-| 99th percentile latency | 52 ms | 81 to 94 ms |
-| server threads | 255 | 11 |
-| server resident memory | 10 to 11 MB | 28 MB |
+| a task forks a task and joins it (`join`); 100 such tasks (`fan`) | OK | OK |
+| channel, mutex, semaphore, latch, barrier, wait flag | OK | OK |
+| SIGTERM, also with a task stuck (`term`, `stuck`) | exit 143 | exit 143 |
+| your own SIGTERM handler (`handler`) | runs (exit 15) | runs (exit 15) |
+| `cancel` of a task in a 2 s sleep, 10 ms after it starts | ends after about 10 ms | ends after about 10 ms |
+| FIFO open and read while a sibling writes (`fifo`) | OK | OK |
+| `open`, `write`, `fsync`, `pread` in a task (`flush`) | OK | OK |
+| `poll` with 0 or 2 descriptors, `/dev/null`, a negative or repeated descriptor, zero timeout, ready, error, pipe | OK | OK |
+| pipe read, `epoll_wait`, thread join, `Clock.sleep`, reads that must return at once | OK | OK |
+| 65 tasks reading one pipe (`readers`) | **stuck until the timeout** (expected: they fill the blocking pool) | OK |
+| 200 sleeping `fork` jobs | 202 threads | 2 threads at 1 carrier, 9 at 8 |
+| 200 sleeping `std.sys.Thread`s | 201 threads | 201 threads: only pool jobs are converted |
+| probes queued while one task computes for 1.5 s, 2 carriers | last one in 0.03 ms | last one in 0.08 ms (idle carriers take new jobs) |
+| division by zero in a task | exit 101 | exit 101 |
+| arena blocks held across a sleep, 200 tasks, 20 rounds | no wrong values | no wrong values seen; not a proof |
+| 5,000 waits on one descriptor (`wave`, not run here) | not rerun | not rerun |
 
-Stock's latency is that of the 254 clients it serves; the rest wait and fail.
+Still true: with 1 carrier a computing task makes every other task wait. A parked task stays on the
+carrier that started it. An unlisted blocking C call holds its carrier.
 
-## What does not work on the earlier link pass
+### Runtime tests
 
-Each row was run as a plain executable, on this branch and on stock 0.0.25. "Converted" means a task
-the pass turned into a state machine. A "carrier" is one of the loop's threads; there are as many as
-the pool is wide (`BLOOD_THREADS`, or one per CPU). The poll, pool-only, work-stealing and arena
-points also come from reading `std/rt/smloop.blood` and the pass.
+Not rerun at `7e6945a60`. At `d2fd9f39`: native `std/sync` and `std/rt` 942 of 943 (4 skips) and 33
+of 33 VM tests. The one native failure was a sandbox refusing a Unix socket; run with permission it
+exposed a hang in `accept4`, fixed in `1a163f23`, after which that test passed alone at default width
+and at 1 carrier.
 
-| case | stock 0.0.25 | this branch |
-|---|---|---|
-| a converted task forks a task and joins it, 1 carrier | finishes | **hangs** |
-| 100 tasks each fork one task and join it, 10 carriers | finishes | **hangs** |
-| converted task waits on a channel with no time limit, 1 carrier | finishes | **hangs** |
-| the same with a mutex held by a sleeping task, 1 carrier | finishes | traps as a deadlock, exit 101 |
-| the channel and mutex cases at 10 carriers, two tasks | finish | finish (they happened to land on different carriers; no guarantee) |
-| SIGTERM while a carrier is stuck like that | process ends | **signal is ignored**; only SIGKILL ends it |
-| SIGTERM otherwise, after the first converted fork | ends, exit 143 | prints the loop's counters and exits 143; your own SIGTERM handling does not run |
-| `cancel` of a task in a 2 s `sleep` | sleep ends at once | sleeps the full 2 s, then reports cancelled |
-| reading a file (a FIFO) inside a converted task, 1 carrier | other task runs meanwhile | blocks the carrier and every task on it |
-| `poll` that would wait, with 0 or 2 descriptors | returns | **process exits 70** |
-| `poll` that would wait, on a descriptor `epoll` cannot watch (`/dev/null`) | returns | **process exits 70** |
-| `poll` with zero timeout, a ready descriptor or an error; one pipe that would wait | returns | same as stock |
-| a task queued behind one that computes for 1.5 s, 2 threads | runs at once | waits 1.5 s: no work stealing |
-| 200 sleeping `std.sys.Thread`s | 201 threads | 201 threads: only `fork` jobs on the pool are converted |
-| 200 sleeping `fork` jobs | 202 threads | 11 threads |
-| division by zero in a task | process exits 101 | same: nothing new here |
-| arena blocks held across a `sleep`, 200 tasks, 20 rounds | no wrong values | no wrong values seen. The loop does nothing about per-task arenas, so this is not shown to be safe |
+### A real consumer: Vexxel
 
-A task whose only wait is one the pass does not know (a channel or a join with no `recv`, `send`,
-`poll` or `sleep`) is not converted and runs on the pool as before. `accept`, `connect`, file reads,
-`epoll_wait` and every other blocking call hold the carrier. Ordinary calls from `main` are untouched.
+[Vexxel](https://github.com/donvargax/vexxel) at `05cce6d6`, unchanged, against a development build of
+this compiler from just before `3c936610`. **It does not run.** Of 16 tagged scenarios, 15 tried to
+serve natively and all stopped at Vexxel's startup requirement for the plugin file
+`blood_suspend.so`; no native app served a request. Only the control with native serving disabled
+passed. Its shim also exports `blood_sm_vx_*` names that its own C++ pass used to connect to the
+`blood_vx_*` calls, and this compiler does not do that rewrite, nor implement its request and
+cancellation protocol.
+
+## Speed
+
+All figures: Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
+10` (10,000 clients, 10 s), server and load tool both pinned with `taskset -c 0-5,12-15`, Ryzen 9
+7940HS (8 cores, 16 logical CPUs), Linux under WSL2, LLVM 23.1.4. **These are quick runs.** No speed
+was measured at `7e6945a60`.
+
+| build | carriers | runs | served | errors | requests/s |
+|---|---|---:|---:|---:|---:|
+| stock 0.0.25 | 10 | 3 | 254 | 430 to 529 | 5,018 |
+| this branch, `1a163f23`, release | 10 | 3 | 10,000 | 0 | 147,533 to 149,578 |
+| this branch, `1a163f23`, release | 1 | 1 | 3,833 | 0 | 34,118 |
+| stock 0.0.25 | 1 | 1 | 254 | 528 | 5,020 |
+| diagnostic: `6541e095` plus the change in `9b04d98d` | 1 | 1 | **10,000** | 0 | 27,544 |
+| diagnostic: same build | 10 | 1 | 10,000 | 0 | 121,232 |
+| earlier C++ link pass, sources of `ff1dbef38` | 10 | 3 | 10,000 | 0 | 174,646 to 176,645 |
+
+The diagnostic program was a release build made by a development compiler. The C++ pass rows were
+measured separately (1-minute load 1.3 to 4.5 before each run), with median latency 54 ms and 99th
+percentile 81 to 94 ms, 11 threads, 28 MB. **The new mechanism measured lower than the earlier link
+pass, and why has not been investigated.** The diagnostic default-width rate was also lower than the
+`1a163f23` runs; that is not explained either.
 
 ## The changes
 
-The executable path uses Blood's closed call graph and existing LLVM unit emitter.
-The compiler emits the calls to save, suspend, resume and free each frame. The
-carrier keeps the task's arena, scope, cancellation context and lock ownership
-with the task. Wait registration and notification use the address of the same word
-as the native wait. New jobs and wakeups have separate queues on each carrier.
-
-Earlier changes inherited from the fork include the following.
-
-| commit | change |
+| commits | change |
 |---|---|
-| `333320520` | compiler: `--truth-serve`, the server that keeps a program in a store |
-| `927ad3664` | compiler: edits that add names no longer restage the whole program |
-| `7baac0af5` | compiler: that quick path reads source held in memory |
-| `31149fa4f` | compiler: `try` an edit and its tests without recording it; `package.blood` admits `setenv` and `unsetenv` |
-| `7ce93f84d` | compiler: a CPU-budget check in app loops, and the `blood_cpu_flag_addr` export |
-| `d24ea0112`, `85c2fe3fe` | Original library support, since replaced by Blood emission in `3c936610` |
-| `e0cefee49` | Image recipe |
+| `89b5e89e` to `10b95b8e` | wait cases; pause reachability over the call graph |
+| `c9085521`, `574cc188`, `33f95c62` | resumable frames emitted by the compiler; joins and `std.sync` waits park; executable C++ pass removed |
+| `769e3c1a`, `f5492ac0`, `3bdf01bc` | SIGTERM left to the program; poll and socket calls park |
+| `0947b691` to `c7845d46` | timed wakes, file I/O, `epoll_wait`, thread joins, clock sleeps |
+| `893ef50a`, `9e18bb66`, `fcb62cc0` | idle carriers take new jobs; VM tests stay on VM fibers; separate native and resumable bodies |
+| `3471a697`, `e7c17bfb`, `f431347d` | thread-join cases, the `cases` command, unwind state switched with tasks |
+| `3c936610` | library calls emitted by Blood; library C++ plugin removed; ThinLTO default for release libraries restored |
+| `d2fd9f39`, `1a163f23`, `6541e095`, `9b04d98d` | finite polls, `accept4`, shared-pipe readers, queued jobs admitted per turn |
+| `363ca840`, `bb2429e5`, `7e6945a6` | library address waits pause and traps restore the host slot; variadic `open` checked; each suspended library call keeps its arena and task context |
+| after `7e6945a6` | test and documentation fixes: `BLOOD_CHECKOUT_FULL` listed as a setting, loop-check and host-hook expectations |
+| `333320520` to `31149fa4` | `--truth-serve`, the server that keeps a program in a store, and `try` |
+| `7ce93f84` | CPU-budget check in app loops and `blood_cpu_flag_addr` |
+| `e0cefee4` | image recipe |
+
+The three test and documentation fixes have not been run against this head's compiler.
 
 ## Numbers and settings
 
 None of these was asked for by a user of Blood; agents chose or copied them. Change what you like.
 
-- Carriers: the pool's width (Blood's own setting and its own maximum of 4096).
-- Up to 256 events are taken per `epoll_wait`; the rest come on the next turn.
-- Each carrier's timer list starts with room for 256 and doubles.
-- A converted `poll` handles one descriptor (see the table).
-- The loop exits with status 70 when it cannot go on (no memory, `epoll` refused, an unsupported
-  `poll`), and 143 on SIGTERM.
+- Carriers: the pool's width (`BLOOD_THREADS` or one per CPU; Blood's own maximum of 4096).
+- Blocking pool: Blood's default of 64 threads and a queue of 1024; when the queue is full the task
+  yields and tries again.
+- A blocking call handled for a task takes at most 6 arguments; one with more runs on the carrier.
+- Wait addresses are hashed into 256 lists. Each carrier's timer list starts at 256 and doubles.
+- The loop exits with status 70 when it cannot go on (for example no memory or no thread).
+- `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
+  waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.
 - `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
-- Myaku's load tool gives up connecting after 4 s and dials with 256 workers; the demo server takes
-  50 ms per request.
+- Myaku's load tool gives up connecting after 4 s and dials with 256 workers.
 - The local C host is compiled with `-O2 -rdynamic`. Its two waits are 300 and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.
