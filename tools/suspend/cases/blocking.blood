@@ -48,7 +48,21 @@ priv fn fifo() -> bool needs { std.tasks.Tasks, std.sys.Fs, WaitSys, PollSys, st
     }
 }
 
-priv fn raw_wait(mode: str) -> bool needs { std.tasks.Tasks, PollSys, WaitSys } {
+priv fn read_one(fd: i32) -> bool needs { WaitSys } {
+    let bytes: [u8; 1] = [0]
+    let n: Option<i64> = try WaitSys.read(fd, mut bytes)
+    let err = try WaitSys.read(-1, mut bytes)
+    n == .Some(1) && bytes[0] == 1 && err is .Err(e) && e.code == std.os.EBADF
+}
+
+priv fn join_thread(fd: i32) -> bool needs { std.sys.Threads, WaitSys } {
+    match std.sys.Thread.spawn(fd, { move raw => read_one(raw) }) {
+        .Ok(worker) => worker.join()
+        .Err => false
+    }
+}
+
+priv fn raw_wait(mode: str) -> bool needs { std.tasks.Tasks, PollSys, WaitSys, std.sys.Threads } {
     let pair = std.sys.PipePair { read: -1, write: -1 }
     if PollSys.pipe(mut pair) != 0 { return false }
     defer { let _ = PollSys.close(pair.read); let _ = PollSys.close(pair.write) }
@@ -66,11 +80,10 @@ priv fn raw_wait(mode: str) -> bool needs { std.tasks.Tasks, PollSys, WaitSys } 
                 let found = WaitSys.epoll_wait(ep, mut events, 1, 2000)
                 let _ = PollSys.close(ep)
                 ready && found == 1 && std.os.ep_event_data(events, std.os.epoll_layout(.X86_64), 0) == 42
+            } else if mode == "threadjoin" {
+                join_thread(read)
             } else {
-                let bytes: [u8; 1] = [0]
-                let n: Option<i64> = try WaitSys.read(read, mut bytes)
-                let err = try WaitSys.read(-1, mut bytes)
-                n == .Some(1) && bytes[0] == 1 && err is .Err(e) && e.code == std.os.EBADF
+                read_one(read)
             }
         }
         started.wait()

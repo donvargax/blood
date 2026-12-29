@@ -53,3 +53,38 @@ test "a waiting parent and its child keep separate job identities" {
     }
     assert before == after && before != child_id
 }
+
+priv fn sm_test_blocking_child(entered: std.sync.Latch, gate: std.sync.Latch) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let child = fork {
+            entered.count_down()
+            gate.wait()
+            gate.try_wait()
+        }
+        child.join_ok()
+    }
+}
+
+test "a task joining an off-pool worker parks until its sibling releases the worker" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let entered = std.sync.Latch.new(1)
+    let gate = std.sync.Latch.new(1)
+    let done = provide { std.tasks.PoolTasks } {
+        scope {
+            let parent = fork {
+                provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
+                    sm_test_blocking_child(entered, gate)
+                }
+            }
+            entered.wait()
+            let release = fork { gate.count_down() }
+            let joined = parent.join_ok()
+            release.join_ok()
+            joined
+        }
+    }
+    assert done
+}

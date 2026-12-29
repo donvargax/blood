@@ -174,7 +174,7 @@ pub fn main() -> u8 {
             "flag" => flag(),
             "cancel" => cancel(),
             "fifo" => provide { std.os.Libc, std.mem.Arena } { fifo() },
-            "read" | "epoll" => raw_wait(args[0]),
+            "read" | "epoll" | "threadjoin" => raw_wait(args[0]),
             "forks" => fork_jobs(),
             "threads" => os_threads(),
             "arena" => arenas(),
