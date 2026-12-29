@@ -41,7 +41,14 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     inst_push(mut out, fe, "  %task_tls = $tls")
     inst_push(mut out, fe, "  %task_state = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_STATE_OFF")
     inst_push(mut out, fe, "  %task_top = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_END_OFF")
-    inst_push(mut out, fe, "  %task_result = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
+    // An ordinary caller (including an off-pool job) never consumes a TLS
+    // result. Keep its TLS tail pristine even when the callee can suspend.
+    inst_push(mut out, fe, "  %task_current = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_TASK}")
+    inst_push(mut out, fe, "  %task_active = load i64, ptr %task_current, align 8")
+    inst_push(mut out, fe, "  %task_direct = icmp eq i64 %task_active, 0")
+    inst_push(mut out, fe, "  %task_local = alloca [$REG_AGGREGATE_BYTES x i8], align 8")
+    inst_push(mut out, fe, "  %task_shared = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
+    inst_push(mut out, fe, "  %task_result = select i1 %task_direct, ptr %task_local, ptr %task_shared")
 }
 
 /// A normal call returns through the existing fastcc ABI. A parking call publishes
@@ -100,9 +107,9 @@ priv fn task_emit_return(mut out: str, fe: FnEmitter, ty: str, value: str) {
 priv fn task_emit_exit(mut out: str, fe: FnEmitter, ret: RetAbi) {
     let ty = task_return_ty(ret)
     push_ir_label(mut out, "task_free")
+    if ty != "" { inst_push(mut out, fe, "  %task_value = load $ty, ptr %task_result, align 1") }
     inst_push(mut out, fe, "  %task_storage = call ptr @llvm.coro.free(token %task_id, ptr %task_handle)")
     inst_push(mut out, fe, "  call void @free(ptr %task_storage)")
-    if ty != "" { inst_push(mut out, fe, "  %task_value = load $ty, ptr %task_result, align 1") }
     push_ir_br(mut out, fe, "task_exit")
     push_ir_label(mut out, "task_parked")
     push_ir_br(mut out, fe, "task_exit")
