@@ -153,3 +153,27 @@ priv fn immediate_read(flags: i32) -> bool needs { std.tasks.Tasks, PollSys, Wai
         child.join_ok()
     }
 }
+
+/// The third argument to open is variadic. The worker must use the real
+/// physical signature and keep the C string and output buffer alive.
+priv fn sync_file(path: str) -> bool needs { std.os.Libc, PollSys } fails { std.os.Errno } {
+    let fd = std.os.Libc.open(path, std.os.O_CREAT | std.os.O_RDWR, 0o600)?
+    defer { let _ = PollSys.close(fd) }
+    let sent = std.os.Libc.write(fd, b"ok")?
+    let data = std.os.Libc.fdatasync(fd)?
+    let all = std.os.Libc.fsync(fd)?
+    let bytes: [u8; 2] = [0; 2]
+    let got = std.os.Libc.pread(fd, mut bytes, 0)?
+    sent == 2 && data == 0 && all == 0 && got == 2 && bytes[0] == 'o' && bytes[1] == 'k'
+}
+
+priv fn flush() -> bool needs { std.tasks.Tasks, std.os.Libc, PollSys } {
+    let root: Option<str> = try std.os.temp_dir("/tmp", "blood_flush")
+    let .Some(dir) = root else { return false }
+    defer { let _ = try std.os.remove_all(dir) }
+    let path = std.path.join(dir, "data")
+    scope {
+        let child = fork { sync_file(path) ?? false }
+        child.join_ok()
+    }
+}
