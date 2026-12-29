@@ -899,7 +899,7 @@ priv fn emit_build_frozen_table(
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len())
     let has_step = step_impure.len() > 0
-    let tasks = prog.rt_mode is .Program && compiler.target_from_triple(prog.target) is .Some(.X86_64Linux)
+    let tasks = compiler.target_from_triple(prog.target) is .Some(t) && compiler.task_target(t, prog.rt_mode)
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }

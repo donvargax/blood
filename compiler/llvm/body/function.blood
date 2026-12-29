@@ -164,7 +164,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let f = c.f
     // `@cold` outranks every size tier: the body stays out of line and LLVM lays its callers'
     // paths into it as unlikely. `IrFnDef.cold` writes `cold noinline` (`push_ir_fn_def`).
-    let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
+    let pausing = c.pause_defs.len() != 0
+    let attrs: str = if pausing { "presplitcoroutine " } else if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
         InlineAttr.Always => "alwaysinline "
         InlineAttr.Hint => "inlinehint "
         InlineAttr.Auto => if f.always_inline { "alwaysinline " } else if f.inline_hint { "inlinehint " } else {
@@ -186,7 +187,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
-    let has_cont_req: bool = run.cont_req is Option.Some
+    let has_cont_req: bool = pausing || run.cont_req is Option.Some
     let checked: bool = run.loop_checks && cpu_checked_body(f)
     let mem: str = if has_cont_req || checked { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
     let decl_attrs: str = if !has_cont_req && !checked && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
@@ -207,13 +208,13 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         debug: if e.md.debug { DebugInfo.Dwarfd { location: dbg0 } } else { DebugInfo.Off },
         blame_sym, chk_prefix, strip_blame, ptr_width: e.memo.abi.ptr, target: c.target,
         rt_mode: c.rt_mode, simd_isa: c.simd_isa, target_attrs: c.target_attrs.clone(),
-        source: run.source.clone(), signal_safe: f.signal_safe,
+        source: run.source.clone(), signal_safe: f.signal_safe, pause_defs: c.pause_defs.clone(),
         clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
     }
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
-    if has_cont_req {
+    if run.cont_req is Option.Some {
         for ri in 0u64..homes.regs.len() {
             if !(homes.regs[ri] is RegHome.Dead) { homes.regs[ri] = RegHome.ScratchAlloca }
         }
@@ -241,6 +242,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         }
     }
     call_allocas(mut e, mut run, m)?
+    if pausing { task_emit_entry(mut e.out, mut run.state, c) }
     run.state.frame.homes = homes.regs
     step_entry(mut e.out, mut run.state, steps, ops)
     let cache_glue = unit_glue_cache_ready(m, e.memo)
@@ -266,7 +268,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     deadline_entry(mut e.out, mut run.state, f)
     // The entry block ends after parameter binding and any debug declarations.
     division_entry(mut e.out, mut run.state, f, m)
-    let cont_on: bool = false
+    let cont_on: bool = pausing
     if std.mem.replace(mut run.cont_req, Option<ContSplitRequest>.None) is Option.Some(creq) {
         let cplan = cont_bind_emit_plan(m, mut e.memo, c, mut run.state, move creq)?
         cont_emit_prologue(mut e.out, mut run.state, c, cplan.layout, "cont_enter")?
@@ -454,7 +456,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     }
     let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
     let has_tri = !run.flow.tri_preheaders.is_empty()
-    let cont_on = run.cont_plan is Option.Some
+    let cont_on = run.ctx.pause_defs.len() != 0 || run.cont_plan is Option.Some
     let tre_gates = TreGates {
         steps: run.state.steps,
         saves_heap: run.state.saves_heap,
@@ -466,7 +468,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, tre_gates)
     let tre_ret = tre_ret_of(tre)
-    let ret = RetEmit { plan: return_epilogue(m, mut e.memo.abi, run.ctx) }
+    let ret = RetEmit { plan: if run.ctx.pause_defs.len() != 0 { .Inline } else { return_epilogue(m, mut e.memo.abi, run.ctx) } }
     let cm = if cont_on { CoercedMerge {} } else { coerced_merge_plan(run, ret) }
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
@@ -675,7 +677,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                             cont_emit_post_call_split(mut e.out, mut run.state, run.ctx, m, mut e.memo, ac, Option.None)?
                         }
                     }
-                    if cont_on { cont_canonicalize_def_units(m, run.ctx, mut run.state, run.ops[next]) }
+                    if run.cont_plan is Option.Some { cont_canonicalize_def_units(m, run.ctx, mut run.state, run.ops[next]) }
                     if cont_hit_sid != 0u16 {
                         cont_cur_pred = "cont_ok_$cont_hit_sid"
                         // `cont_ok_*` is also entered from `cont_resume_*`; drop pre-split defs.
@@ -734,6 +736,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     }
     push_coerced_merge_epilogue(mut e.out, mut run.state, cm)
     push_return_epilogue(mut e.out, mut run.state, run.ctx, m, mut e.memo, ret)?
+    if run.ctx.pause_defs.len() != 0 { task_emit_exit(mut e.out, run.state, run.ctx.abi.ret) }
 }
 
 priv fn place_step_pure(place: BirPlace, slots: Vec<BirSlot>) -> bool {

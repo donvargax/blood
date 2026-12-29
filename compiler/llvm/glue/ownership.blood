@@ -564,7 +564,9 @@ priv fn same_slots(a: Vec<u32>, b: Vec<u32>) -> bool {
 pub fn push_return(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, pred: str, value: str, ty: str, mut ret: RetEmit) fails { BodyGap } {
     if ret.plan is RetEpilogue.Inline {
         cleanup_slots(mut out, mut fe, c, m, mut memo)?
-        if ty == "" { inst_push(mut out, fe, "  ret void") } else { inst_ir2(mut out, fe, "  ret ~0 ~1", ty, value) }
+        if fe.pause_defs.len() != 0 {
+            task_emit_return(mut out, fe, ty, value)
+        } else if ty == "" { inst_push(mut out, fe, "  ret void") } else { inst_ir2(mut out, fe, "  ret ~0 ~1", ty, value) }
     } else {
         let arm: str = "ret_arm_$pred"
         push_ir_br(mut out, fe, arm)

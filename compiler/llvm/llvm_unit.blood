@@ -265,6 +265,8 @@ priv fn emit_unit_body_in(
     }
     let flags = unit_flags()
     let abi = for_function(m, mut e.memo.abi, f)
+    let pause_defs = task_pause_defs(input, f, ops)
+    if pause_defs.len() != 0 { abi.escape = [] }
     let strings = static_strings()
     let refs = empty_unit_refs()
     scan_unit_ops(m, mut e.memo, f, ops, mut strings, mut refs)?
@@ -335,6 +337,8 @@ priv fn emit_unit_body_in(
             simd_features: eff_mask,
             spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name),
             frame_addr_def: unit_frame_address_def(input.callees),
+            sm_enabled_def: if task_target(target, input.rt_mode) { unit_callee_def(input.callees, { name => unit_name_is_sm_enabled(name) }) } else { .None },
+            pause_defs: move pause_defs,
             check_mode: if unit_name_is_test_skip(input.self_sym.unit_name) { .Skip } else { .Assert },
         },
         key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,

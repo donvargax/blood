@@ -1,0 +1,29 @@
+namespace compiler;
+
+test "only surviving task calls produce resumable frames and affect the unit key" {
+    let wire = three_fn_wire(42, false)
+    let input = fixture_unit_input(wire, 1, .Off, false)?
+    let emitter = test_emitter_id(1, "-O3")?
+    let plain = unit_input_key(input, emitter)
+    assert !emit_fn_unit(input)?.contains("presplitcoroutine")
+    input.pause_defs = [1, 2]
+    assert hash_hex(plain, 64) != hash_hex(unit_input_key(input, emitter), 64)
+    let ir = emit_fn_unit(input)?
+    assert ir.contains("presplitcoroutine")
+    assert ir.contains("call i8 @llvm.coro.suspend")
+    assert ir.contains("call void @llvm.coro.resume")
+    assert ir.contains("call ptr @llvm.coro.free")
+    assert ir.contains("call void @llvm.coro.end")
+    assert ir.contains("phi i8")
+    let leaf = fixture_unit_input(wire, 2, .Off, false)?
+    leaf.pause_defs = [2]
+    assert !emit_fn_unit(leaf)?.contains("presplitcoroutine")
+}
+
+test "task dispatch belongs to the Linux program runtime" {
+    assert task_target(.X86_64Linux, .Program)
+    assert !task_target(.X86_64Linux, .Library)
+    assert !task_target(.X86_64Linux, .Shared)
+    assert !task_target(.Wasm32Wasi, .Program)
+    assert unit_rt_ir(test_rt_input())?.contains("call void @llvm.coro.resume(ptr %frame)")
+}

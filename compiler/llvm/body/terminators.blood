@@ -330,6 +330,13 @@ priv fn llvm_zero_value(value: AbiValue) -> str {
 priv fn push_interrupt(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo) fails { BodyGap } {
     cleanup_slots(mut out, mut fe, c, m, mut memo)?
     push_interrupt_set(mut out, mut fe, c)
+    if fe.pause_defs.len() != 0 {
+        if c.abi.ret is RetAbi.Sret { size, .. } && size > 0 {
+            zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot)
+        }
+        task_emit_return(mut out, fe, task_return_ty(c.abi.ret), "zeroinitializer")
+        return
+    }
     match c.abi.ret {
         RetAbi.Sret { size, .. } => {
             if size > 0 { zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot) }
