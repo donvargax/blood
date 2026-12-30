@@ -688,6 +688,27 @@ test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reser
     }
 }
 
+test "the carrier frame table survives a park and honors the no-cache setting" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let outside = tls_get(TLS_SM_FRAMES)
+    let (before, after, disabled) = provide { std.tasks.PoolTasks } {
+        scope {
+            let child = fork {
+                let table = tls_get(TLS_SM_FRAMES)
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                (table, tls_get(TLS_SM_FRAMES), rt_nocache_enabled())
+            }
+            child.join_ok()
+        }
+    }
+    assert before == after
+    assert (before == 0) == disabled
+    assert tls_get(TLS_SM_FRAMES) == outside
+}
+
 test "TLS_FLAG_EXT_512 is a single high bit disjoint from CACHE_ALLOC_FAST_MASK and low-32 flags" {
     assert TLS_FLAG_EXT_512 == (1u64 << 32u64)
     assert TLS_FLAG_EXT_512 != 0u64 && (TLS_FLAG_EXT_512 & (TLS_FLAG_EXT_512 - 1u64)) == 0u64
