@@ -235,14 +235,20 @@ test "zero timeout and nonblocking socket calls bypass the task I/O job" {
         std.test.skip("requires the native Linux task backend")
         return
     }
-    provide { std.tasks.PoolTasks, SmTestSys } {
+    provide { std.tasks.PoolTasks, SmTestSys, std.os.EpollSys } {
         let pair = std.sys.PipePair { read: -1, write: -1 }
         assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
         let (read, write) = (pair.read, pair.write)
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
+        assert ep >= 0
+        let entry = std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, 42)
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, read, entry) == 0
         let direct = scope {
             let child = fork {
                 let saved = tls_get(TLS_SM_OP)
                 tls_set(TLS_SM_OP, 0)
+                let events = std.os.EpollEvents { words: [0; 256] }
+                let before = std.os.EpollSys.epoll_wait(ep, mut events, 1, 0) ?? -1
                 let value = 42u64
                 let data = 0u64
                 let empty = SmTestSys.recv(read, mut data, 1, SM_MSG_DONTWAIT)
@@ -250,13 +256,17 @@ test "zero timeout and nonblocking socket calls bypass the task I/O job" {
                 let first = sm_test_readable(read, 0)
                 let sent = SmTestSys.send(write, mut value, 1, SM_MSG_DONTWAIT)
                 let ready = sm_test_readable(read, 0)
+                let after = std.os.EpollSys.epoll_wait(ep, mut events, 1, 0) ?? -1
                 let got = SmTestSys.recv(read, mut data, 1, SM_MSG_DONTWAIT)
                 let untouched = tls_get(TLS_SM_OP) == 0
                 tls_set(TLS_SM_OP, saved)
+                assert before == 0 && after == 1
+                assert std.os.ep_event_data(events, std.os.epoll_layout(std.os.host_cpu()), 0) == 42
                 (blocked, first, sent, ready, got, data, untouched)
             }
             child.join_ok()
         }
+        assert SmTestSys.close(ep) == 0
         assert SmTestSys.close(read) == 0
         assert SmTestSys.close(write) == 0
         assert direct.0
