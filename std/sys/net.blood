@@ -608,8 +608,8 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
         if step == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
         // EAGAIN already probed the socket. The next attempt checks readiness
         // again, even when another task drained the socket before we resumed.
-        if std.rt.sm_wait_socket_retry(raw, events, step) is .Some(due) {
-            if hint && std.rt.monotonic_ns() >= due { std.rt.pool_block_hint() }
+        if std.rt.sm_wait_socket_retry(raw, events, step) is .Some(expired) {
+            if hint && expired { std.rt.pool_block_hint() }
         } else {
             let _ = net_poll_slice(raw, events, step, hint)?
         }

@@ -78,10 +78,10 @@ priv fn sm_wait_ready(at: u64, n: u64, due: u64) {
 }
 
 /// Waits one finite slice after a nonblocking socket operation returned EAGAIN.
-/// Returns the slice deadline when the task parked. The caller must retry
-/// the operation on wake. Longer slices require the regular close probes.
+/// Returns whether the timer fired when the task parked. The caller must
+/// retry the operation on wake. Longer slices require regular close probes.
 @overflow(wrap)
-pub fn sm_wait_socket_retry(fd: i32, events: i16, ms: i32) -> Option<u64> {
+pub fn sm_wait_socket_retry(fd: i32, events: i16, ms: i32) -> Option<bool> {
     if !sm_enabled() || fd < 0 || ms <= 0 { return .None }
     let ns = ms.to_u32().to_u64() * 1_000_000
     if ns > SM_RECHECK_NS { return .None }
@@ -92,7 +92,7 @@ pub fn sm_wait_socket_retry(fd: i32, events: i16, ms: i32) -> Option<u64> {
     rt_store_u64(t, T_EPOLL, SM_MAY_ARM)
     sm_set_fds(t, t + T_SOCKET, 1, due)
     sm_suspend()
-    .Some(due)
+    .Some(sm_timer_wake(t))
 }
 
 /// A zero-time poll both preserves native errors and fills the caller's

@@ -31,9 +31,12 @@ After a nonblocking socket operation returns `EAGAIN`, a task in the standard li
 sliced wait can park directly for a positive slice of at most 250 ms. It retries the
 operation after a wake or timeout. This saves the polls before and after a wait. Longer
 and untimed slices keep the poll path, as do callers asking for readiness itself.
-The socket timeout, the pool's timeout hint and the scope's cancellation checks still
-apply. Scope slices start at 20 ms and then use one eighth of the elapsed wait, bounded
+Scope slices start at 20 ms and then use one eighth of the elapsed wait, bounded
 to 20–250 ms. Cancellation can take that long to be observed, plus scheduling delay.
+The socket timeout still caps the wait. The carrier tells the task whether its timer
+expired, saving another clock read. As with an ordinary poll, a pool-requested timeout
+gives the pool a hint. Readiness handled before the timer wins even if the task resumes
+after the deadline. It gets the same retry and gives no timeout hint.
 
 Linux can silently drop a closed descriptor from epoll. A parked `poll` with descriptors
 and a parked `recv` or `send` recheck at most 250 ms of idle time apart, even for an

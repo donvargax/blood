@@ -269,6 +269,33 @@ test "zero timeout and nonblocking socket calls bypass the task I/O job" {
     }
 }
 
+test "a socket timer wake does not carry into the next readiness wake" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
+        let read = pair.read
+        let write = pair.write
+        let (timed, ready) = scope {
+            let child = fork {
+                let byte = 1u64
+                let timeout = sm_wait_socket_retry(read, std.os.POLLIN, 1)
+                assert SmTestSys.send(write, mut byte, 1, SM_MSG_DONTWAIT) == 1
+                let data = sm_wait_socket_retry(read, std.os.POLLIN, 250)
+                (timeout, data)
+            }
+            child.join_ok()
+        }
+        assert SmTestSys.close(read) == 0
+        assert SmTestSys.close(write) == 0
+        assert timed is .Some(true)
+        assert ready is .Some(false)
+    }
+}
+
 test "a socket retry after EAGAIN parks without an intermediate poll job" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")

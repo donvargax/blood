@@ -142,7 +142,7 @@ pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
         mutex_unlock_raw(line)
         rt_store_u64(t, T_DUE, due)
         sm_suspend()
-        if due == 0 || monotonic_ns() >= due { return }
+        if due == 0 || sm_timer_wake(t) || monotonic_ns() >= due { return }
     }
 }
 

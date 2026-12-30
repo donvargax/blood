@@ -39,6 +39,9 @@ priv const C_SLOTS: u64 = 136u64
 priv const C_NSLOTS: u64 = 144u64
 priv const C_EVENTS: u64 = 152u64
 priv const C_NO_PWAIT2: u64 = 160u64
+/// Nonzero only while this carrier resumes expired timers. Readiness
+/// events and address notifications run outside that loop.
+priv const C_EXPIRING: u64 = 168
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
 priv const C_READY: u64 = 72u64;
@@ -187,6 +190,7 @@ priv const SM_TIMER_CHILDREN: u64 = 4
 priv const SM_TIMER_BYTES: u64 = 16
 
 priv fn sm_due(task: u64) -> u64 { rt_load_u64(task, T_DUE) }
+priv fn sm_timer_wake(t: u64) -> bool { rt_load_u64(rt_load_u64(t, T_CARRIER), C_EXPIRING) != 0 }
 
 @overflow(wrap)
 priv fn sm_timer_task(heap: u64, i: u64) -> u64 { rt_load_u64(heap, i * SM_TIMER_BYTES) }
@@ -423,6 +427,7 @@ pub fn sm_carrier(c: u64) -> u64 {
         let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
         sm_poll_carrier(c, due)
         let now = std.rt.monotonic_ns()
+        rt_store_u64(c, C_EXPIRING, 1)
         while rt_load_u64(c, C_NTIMERS) != 0 {
             let heap = rt_load_u64(c, C_TIMERS)
             if sm_timer_due(heap, 0) > now { break }
@@ -430,6 +435,7 @@ pub fn sm_carrier(c: u64) -> u64 {
             sm_heap_remove(c, t)
             if sm_expire(t) { sm_wake(c, t) }
         }
+        rt_store_u64(c, C_EXPIRING, 0)
         let t = sm_take(c, C_READY)
         while t != 0 {
             let next = rt_load_u64(t, T_NEXT)
