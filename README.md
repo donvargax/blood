@@ -109,9 +109,10 @@ library run on the library's own carriers. This is a test host, not an applicati
 
 [A workflow](.github/workflows/suspend-image.yml) builds the image for each push to `suspend` and
 publishes it as `ghcr.io/donvargax/blood-suspend:COMMIT`, where `COMMIT` is the full 40-character id of
-the pushed commit. The same run checks that image: `check`, the runtime tests, the wait cases, a live edit
-and an offline app block publishing; the library and compiler tests, speed runs and an anonymous pull only
-report. The workflow file says which is which. A commit has an image only if its blocking checks passed.
+the pushed commit. The same run checks that image: `check`, the runtime tests, the wait cases, a live edit,
+an offline app and a release `libdemo` library built with the image's own Clang block publishing; the
+library and compiler tests, speed runs and an anonymous pull only report. The workflow file says which
+is which. A commit has an image only if its blocking checks passed.
 To build it yourself:
 
 ```sh
@@ -120,7 +121,8 @@ docker build -f tools/suspend/Dockerfile -t blood-suspend .
 
 `/opt/blood-suspend` in it holds `blood`, `share`, `std-store`, the
 licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
-the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 20.
+the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 23 (23.1.8 or later, from the apt repository at
+apt.llvm.org).
 
 It also holds `v1/pkgs/native`, the pinned static AWS-LC and Argon2 archive for x86-64 Linux that
 `crypto.awslc` and `tls.awslc` link. The image build downloads it with `blood pkg fetch`. A build that
@@ -137,12 +139,12 @@ outside the source tree will do. Run the build with the same value. If `BLOOD_PK
 into that folder instead. This covers these archives only: not other targets, and not any other
 package or dependency a build may need to fetch. An image that copies `/opt/blood-suspend` gets the
 archive with it and still needs this copy step.
-The tests and measurements above used LLVM 23, not this image.
+The tests and measurements above used LLVM 23, outside this image.
 
-The image's LLVM 20 has a limit: it cannot build `libdemo` with `--release --emit cdylib`. Clang stops
-on `llvm.coro.end` ("Intrinsic has incorrect return type"). Use the image's compiler with LLVM 23 for
-such a library. The workflow's checks do that, so they do not show that the image's own LLVM can build
-one.
+The nine images published for commits up to `70df852a1` have LLVM 20, which has a limit: it cannot
+build `libdemo` with `--release --emit cdylib`. Clang stops on `llvm.coro.end` ("Intrinsic has
+incorrect return type"). With one of them, use its compiler with LLVM 23 for such a library. The first
+commit whose image has LLVM 23 is titled "fix(suspend): build the image with LLVM 23".
 
 ### Images and builds with the `std.sync` refusal
 

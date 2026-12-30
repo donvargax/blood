@@ -128,7 +128,7 @@ jobs:
         run: exit 1
 
   offline:
-    name: offline crypto and TLS app [blocks]
+    name: offline crypto and TLS app, libdemo library [blocks]
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -144,6 +144,10 @@ jobs:
         run: zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
       - name: Build and run the app with no network
         run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/suspend/offline
+      - name: Build the resumable libdemo library with the image's own Clang
+        run: >-
+          docker run --rm --network none -v "$PWD/tools/suspend/libdemo/app:/app:ro" -w /app "$IMAGE"
+          blood build --release --emit cdylib libdemo -o /tmp/libdemo.so
       - name: Deliberate failure
         if: inputs.fail == github.job
         run: exit 1
@@ -241,7 +245,7 @@ jobs:
         run: echo "Every blocking check passed. A push would publish $IMAGE."
 
   anonymous-pull:
-    name: anonymous pull builds and runs an app [reports]
+    name: anonymous pull builds an app and libdemo [reports]
     needs: publish
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -254,3 +258,7 @@ jobs:
         run: docker pull "$IMAGE"
       - name: Build and run the app in it
         run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/suspend/offline
+      - name: Build the resumable libdemo library with the image's own Clang
+        run: >-
+          docker run --rm --network none -v "$PWD/tools/suspend/libdemo/app:/app:ro" -w /app "$IMAGE"
+          blood build --release --emit cdylib libdemo -o /tmp/libdemo.so

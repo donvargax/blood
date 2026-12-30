@@ -18,8 +18,7 @@ runs:
         # Only what `suspend setup` would have left there: no second copy of std and pkg.
         image=$(docker create "ghcr.io/donvargax/blood-suspend:$GITHUB_SHA")
         for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/fork/$part"; done
-    # The fork's checks use LLVM 23 (README). LLVM 20, which the image has, rejects the coroutine
-    # IR of libdemo's release library.
+    # The fork's checks use LLVM 23 (README), as the image does.
     - uses: ./.github/actions/install-clang-23
       with:
         packages: clang-23 lld-23 libclang-rt-23-dev

@@ -7,12 +7,19 @@
 # `std-store`, `src` (std, pkg and package.blood, for a consumer that patches or vendors them) and
 # `v1/pkgs/native` (the pinned AWS-LC archive of crypto.awslc and tls.awslc: a consumer copies it to
 # $BLOOD_CACHE_DIR/v1/pkgs/native to build them with no network).
-# x86-64 Linux, Clang and LLD 20.
+# x86-64 Linux, Clang and LLD 23 (23.1.8 or later) from apt.llvm.org.
 # About 9 GiB of memory at the peak and ten minutes.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS llvm
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-20 lld-20 libc6-dev && \
+ADD https://apt.llvm.org/llvm-snapshot.gpg.key /usr/share/keyrings/llvm.asc
+RUN chmod a+r /usr/share/keyrings/llvm.asc && \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+    echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
+        > /etc/apt/sources.list.d/llvm23.list
+# 23.1.8 is the checks' minimum too: LLVM 23.1.6 miscompiles some loops.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-23 lld-23 libc6-dev && \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' clang-23)" ge '1:23.1.8~' && \
     rm -rf /var/lib/apt/lists/*
-ENV PATH=/usr/lib/llvm-20/bin:$PATH
+ENV PATH=/usr/lib/llvm-23/bin:$PATH
 
 # The stock release that builds this tree.
 FROM llvm AS stock
