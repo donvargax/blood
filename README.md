@@ -176,6 +176,23 @@ carrier that started it. An unlisted blocking C call holds its carrier.
 
 ### Runtime tests
 
+At `73b857cb` all 284 stock and fork process results from `build/suspend cases 6`
+matched their expected exits, including the expected stock timeouts. The same
+checks passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. All 49 carrier and
+slab tests passed at one carrier. In separate one- and ten-carrier probes, closing
+a descriptor after 3 ms woke an untimed single-descriptor poll about 250 ms
+after the wait began. The poll reported `POLLNVAL`.
+
+The larger runtime, sync, task, poll and network selection passed 1,257 of
+1,268 tests with 4 more skipped. Four network cases also failed in narrower
+runs at `5eef74439`, `73b857cb` and `6d01daa7`. Two expect native pool handoff
+tokens on task carriers. The other two race multiple accepts on the same
+listener against cancellation. One hit its 5 s timeout and one failed its
+connection count check. The single accept loop in the HTTP comparison does
+not test that race. Two deterministic-task cases timed out under native
+execution even with 180 s per case on both the start and integration builds.
+Both also rejected a fixture that expected to compile without `.Scheduler`.
+
 Not rerun at `7e6945a60`. At `d2fd9f39`: native `std/sync` and `std/rt` 942 of 943 (4 skips) and 33
 of 33 VM tests. The one native failure was a sandbox refusing a Unix socket; run with permission it
 exposed a hang in `accept4`, fixed in `1a163f23`, after which that test passed alone at default width
@@ -283,6 +300,7 @@ stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 | `7ce93f84` | CPU-budget check in app loops and `blood_cpu_flag_addr` |
 | `e0cefee4` | image recipe |
 | `60c3f433`, `9d03fda0`, `73b857cb` | thread-owned waits, direct nonblocking calls, epoll with close rechecks and reusable task frames |
+| `6d01daa7` | park short socket retries directly after a nonblocking attempt |
 
 The three test and documentation fixes have not been run against this head's compiler.
 
