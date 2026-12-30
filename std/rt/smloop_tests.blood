@@ -1,5 +1,49 @@
 namespace std.rt
 
+test "carrier timers keep exact deadlines and removal indices through growth and cancellation" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    // Cross the initial capacity of 256 with repeated, unordered deadlines.
+    let n = 301u64
+    let c = sm_zeroed(C_STRIDE)
+    defer rt_free(c)
+    let tasks = sm_zeroed(n * T_BYTES)
+    defer rt_free(tasks)
+    for i in 0..n {
+        let t = tasks + i * T_BYTES
+        rt_store_u64(t, T_DUE, 1 + (i * 73) % 97)
+        sm_heap_add(c, t)
+    }
+    let heap = rt_load_u64(c, C_TIMERS)
+    defer rt_free(heap)
+    // Cancel tasks by identity, including interior nodes and leaves.
+    let remaining = n
+    for i in 0..n {
+        if i % 3 == 0 {
+            let t = tasks + i * T_BYTES
+            assert sm_timer_task(heap, rt_load_u64(t, T_HEAP) - 1) == t
+            sm_heap_remove(c, t)
+            assert rt_load_u64(t, T_HEAP) == 0
+            remaining -= 1
+        }
+    }
+    let previous = 0u64
+    while remaining != 0 {
+        assert rt_load_u64(c, C_NTIMERS) == remaining
+        let t = sm_timer_task(heap, 0)
+        assert rt_load_u64(t, T_HEAP) == 1
+        assert sm_due(t) == sm_timer_due(heap, 0)
+        assert sm_due(t) >= previous
+        previous = sm_due(t)
+        sm_heap_remove(c, t)
+        remaining -= 1
+    }
+    assert rt_load_u64(c, C_NTIMERS) == 0
+    for i in 0..n { assert rt_load_u64(tasks + i * T_BYTES, T_HEAP) == 0 }
+}
+
 /// A result larger than the register ABI, including an owned value.
 priv fn sm_test_reply(input: str) -> (str, u64, u64, u64) needs { std.tasks.Tasks } {
     let id = current_job_id()

@@ -179,41 +179,62 @@ priv fn sm_line(name: str, v: u64) {
     sm_put("\n")
 }
 
-// --- timers: a binary heap of task addresses on the carrier ---
+// --- timers: a carrier-local heap of (task, deadline) pairs ---
+
+/// Four siblings occupy 64 bytes. Compare their deadlines without chasing
+/// four task pointers. A parked task keeps the same deadline until removal.
+priv const SM_TIMER_CHILDREN: u64 = 4
+priv const SM_TIMER_BYTES: u64 = 16
 
 priv fn sm_due(task: u64) -> u64 { rt_load_u64(task, T_DUE) }
-priv fn sm_at(c: u64, i: u64) -> u64 { rt_load_u64(rt_load_u64(c, C_TIMERS), i << 3u64) }
+
 @overflow(wrap)
-priv fn sm_set(c: u64, i: u64, t: u64) {
-    rt_store_u64(rt_load_u64(c, C_TIMERS), i << 3u64, t)
-    rt_store_u64(t, T_HEAP, i + 1u64)
+priv fn sm_timer_task(heap: u64, i: u64) -> u64 { rt_load_u64(heap, i * SM_TIMER_BYTES) }
+
+@overflow(wrap)
+priv fn sm_timer_due(heap: u64, i: u64) -> u64 { rt_load_u64(heap, i * SM_TIMER_BYTES + 8) }
+
+@overflow(wrap)
+priv fn sm_set_timer(heap: u64, i: u64, t: u64, due: u64) {
+    rt_store_u64(heap, i * SM_TIMER_BYTES, t)
+    rt_store_u64(heap, i * SM_TIMER_BYTES + 8, due)
+    rt_store_u64(t, T_HEAP, i + 1)
 }
 
 @overflow(wrap)
-priv fn sm_up(c: u64, from: u64) {
+priv fn sm_up(heap: u64, from: u64, t: u64, due: u64) {
     let i = from
-    let t = sm_at(c, i)
-    while i != 0u64 && sm_due(sm_at(c, (i - 1u64) / 2u64)) > sm_due(t) {
-        sm_set(c, i, sm_at(c, (i - 1u64) / 2u64))
-        i = (i - 1u64) / 2u64
+    while i != 0 {
+        let parent = (i - 1) / SM_TIMER_CHILDREN
+        let earlier = sm_timer_due(heap, parent)
+        if earlier <= due { break }
+        sm_set_timer(heap, i, sm_timer_task(heap, parent), earlier)
+        i = parent
     }
-    sm_set(c, i, t)
+    sm_set_timer(heap, i, t, due)
 }
 
 @overflow(wrap)
-priv fn sm_down(c: u64, from: u64) {
+priv fn sm_down(heap: u64, n: u64, from: u64, t: u64, due: u64) {
     let i = from
-    let t = sm_at(c, i)
-    let n = rt_load_u64(c, C_NTIMERS)
     loop {
-        let k = 2u64 * i + 1u64
-        if k >= n { break }
-        if k + 1u64 < n && sm_due(sm_at(c, k + 1u64)) < sm_due(sm_at(c, k)) { k = k + 1u64 }
-        if sm_due(sm_at(c, k)) >= sm_due(t) { break }
-        sm_set(c, i, sm_at(c, k))
-        i = k
+        let first = SM_TIMER_CHILDREN * i + 1
+        if first >= n { break }
+        let best = first
+        let earliest = sm_timer_due(heap, first)
+        let end = std.num.min<u64>(first + SM_TIMER_CHILDREN, n)
+        for k in first + 1..end {
+            let at = sm_timer_due(heap, k)
+            if at < earliest {
+                best = k
+                earliest = at
+            }
+        }
+        if earliest >= due { break }
+        sm_set_timer(heap, i, sm_timer_task(heap, best), earliest)
+        i = best
     }
-    sm_set(c, i, t)
+    sm_set_timer(heap, i, t, due)
 }
 
 @overflow(wrap)
@@ -222,16 +243,17 @@ priv fn sm_heap_add(c: u64, t: u64) {
     let cap = rt_load_u64(c, C_CAPTIMERS)
     if n == cap {
         let more = if cap == 0u64 { 256u64 } else { 2u64 * cap }
-        let grown = sm_zeroed(more << 3u64)
+        let grown = sm_zeroed(more * SM_TIMER_BYTES)
         let old = rt_load_u64(c, C_TIMERS)
-        for i: u64 in 0u64..n { rt_store_u64(grown, i << 3u64, rt_load_u64(old, i << 3u64)) }
-        if old != 0u64 { rt_free(old) }
+        if old != 0 {
+            rt_memcpy(grown, 0, old, 0, n * SM_TIMER_BYTES)
+            rt_free(old)
+        }
         rt_store_u64(c, C_TIMERS, grown)
         rt_store_u64(c, C_CAPTIMERS, more)
     }
     rt_store_u64(c, C_NTIMERS, n + 1u64)
-    sm_set(c, n, t)
-    sm_up(c, n)
+    sm_up(rt_load_u64(c, C_TIMERS), n, t, sm_due(t))
 }
 
 @overflow(wrap)
@@ -240,11 +262,14 @@ priv fn sm_heap_remove(c: u64, t: u64) {
     rt_store_u64(t, T_HEAP, 0u64)
     let n = rt_load_u64(c, C_NTIMERS) - 1u64
     rt_store_u64(c, C_NTIMERS, n)
-    let last = sm_at(c, n)
-    if last == t { return }
-    sm_set(c, i, last)
-    sm_up(c, i)
-    sm_down(c, rt_load_u64(last, T_HEAP) - 1u64)
+    if i == n { return }
+    let heap = rt_load_u64(c, C_TIMERS)
+    let last = sm_timer_task(heap, n)
+    let due = sm_timer_due(heap, n)
+    // An earlier replacement can only violate the parent edge. A later
+    // one can only violate a child edge. The slot is still vacant here.
+    if due < sm_due(t) { sm_up(heap, i, last, due) }
+    else { sm_down(heap, n, i, last, due) }
 }
 
 // --- the carriers ---
@@ -395,11 +420,13 @@ pub fn sm_carrier(c: u64) -> u64 {
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
     while c != 0u64 { // a carrier has no end
-        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_due(sm_at(c, 0)) } else { 0u64 }
+        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
         sm_poll_carrier(c, due)
         let now = std.rt.monotonic_ns()
-        while rt_load_u64(c, C_NTIMERS) != 0u64 && sm_due(sm_at(c, 0u64)) <= now {
-            let t = sm_at(c, 0u64)
+        while rt_load_u64(c, C_NTIMERS) != 0 {
+            let heap = rt_load_u64(c, C_TIMERS)
+            if sm_timer_due(heap, 0) > now { break }
+            let t = sm_timer_task(heap, 0)
             sm_heap_remove(c, t)
             if sm_expire(t) { sm_wake(c, t) }
         }

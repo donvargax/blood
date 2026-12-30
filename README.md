@@ -312,7 +312,11 @@ The implementation and the checks use these settings.
 - Blocking pool: Blood's default of 64 threads and a queue of 1024; when the queue is full the task
   yields and tries again.
 - A blocking call handled for a task takes at most 6 arguments; one with more runs on the carrier.
-- Wait addresses are hashed into 256 lists. Each carrier's timer list starts at 256 and doubles.
+- Wait addresses are hashed into 256 lists. Each carrier's four-child timer heap starts at
+  256 entries and doubles. An entry stores the task and its deadline together, taking 16
+  bytes instead of 8. Each group of four children occupies 64 bytes. This halves the
+  tree depth for large heaps without rounding deadlines. With 10,000 timers on a single
+  carrier, the array grows to 16,384 entries (256 KiB) and keeps that capacity.
 - One extra epoll descriptor per carrier. Failure to create it or register the wake descriptors
   exits 70. A turn collects up to 256 events. More stay ready for later turns. The descriptor
   table grows to the larger of twice its prior capacity and the descriptor number plus one.
