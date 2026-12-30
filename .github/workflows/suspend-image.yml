@@ -67,19 +67,24 @@ jobs:
     name: runtime tests [blocks]
     needs: build
     runs-on: ubuntu-24.04
-    env:
-      BLOOD_THREADS: 1
-      BLOOD_STD_STORE: 0
-      BLOOD_NO_VERDICT_CACHE: 1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: ./.github/actions/suspend-compiler
+      # These settings are for the tests only: the stock build of the tool above fails with
+      # BLOOD_STD_STORE=0.
       - name: Carrier and slab tests
+        env:
+          BLOOD_THREADS: 1
+          BLOOD_STD_STORE: 0
+          BLOOD_NO_VERDICT_CACHE: 1
         run: build/fork/blood --db "$RUNNER_TEMP/db" test --timeout 10 std/rt/smloop_tests.blood std/rt/slab_tests.blood
       - name: The same, scrubbed and uncached
         env:
+          BLOOD_THREADS: 1
+          BLOOD_STD_STORE: 0
+          BLOOD_NO_VERDICT_CACHE: 1
           BLOOD_RT_NOCACHE: 1
           BLOOD_RT_SCRUB: 1
         run: build/fork/blood --db "$RUNNER_TEMP/db" test --timeout 10 std/rt/smloop_tests.blood std/rt/slab_tests.blood

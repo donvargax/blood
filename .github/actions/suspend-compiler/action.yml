@@ -1,7 +1,7 @@
 name: suspend compiler
 description: >-
   Lays out what a fork check needs: the compiler of the image this run built in build/fork, stock
-  Blood in build/stock, Clang 20 and build/suspend.
+  Blood in build/stock, LLVM 23 and build/suspend.
 
 runs:
   using: composite
@@ -18,12 +18,14 @@ runs:
         # Only what `suspend setup` would have left there: no second copy of std and pkg.
         image=$(docker create "ghcr.io/donvargax/blood-suspend:$GITHUB_SHA")
         for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/fork/$part"; done
-    - name: Clang 20
+    # The fork's checks use LLVM 23 (README). LLVM 20, which the image has, rejects the coroutine
+    # IR of libdemo's release library.
+    - uses: ./.github/actions/install-clang-23
+      with:
+        packages: clang-23 lld-23 libclang-rt-23-dev
+    - name: LLVM 23 first on PATH
       shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends clang-20 lld-20
-        echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+      run: echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
     - name: Stock Blood and the suspend tool
       shell: bash
       run: |

@@ -139,6 +139,11 @@ package or dependency a build may need to fetch. An image that copies `/opt/bloo
 archive with it and still needs this copy step.
 The tests and measurements above used LLVM 23, not this image.
 
+The image's LLVM 20 has a limit: it cannot build `libdemo` with `--release --emit cdylib`. Clang stops
+on `llvm.coro.end` ("Intrinsic has incorrect return type"). Use the image's compiler with LLVM 23 for
+such a library. The workflow's checks do that, so they do not show that the image's own LLVM can build
+one.
+
 ## A server that keeps the source
 
 `blood --truth-serve STORE ROOT DB` keeps a program in a store, one record per top-level item, and holds
