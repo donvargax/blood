@@ -185,7 +185,8 @@ carrier that started it. An unlisted blocking C call holds its carrier.
 At one carrier all 49 carrier and slab tests passed at `73b857cb`. The compiler
 at `87ba40d1` passed 53 of 53 with both ordinary settings and scrubbing with no
 cache. The same checks passed after `a7a80b31` changed the frame test to use an
-already due timer. In separate one- and ten-carrier probes on both builds, closing
+already due timer and `448665a4` tested empty and ready zero-time epoll calls.
+In separate one- and ten-carrier probes on both builds, closing
 a descriptor after 3 ms woke an untimed single-descriptor poll about 250 ms
 after the wait began. The poll reported `POLLNVAL`. At `87ba40d1` a 275 ms
 finite poll through the recheck took 275.133–275.424 ms, and a 50 ms sleep took
@@ -370,7 +371,18 @@ stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 | `6d01daa7` | park short socket retries directly after a nonblocking attempt |
 | `a12ba1eb`, `22896b69`, `87ba40d1`, `a7a80b31` | store deadlines in a four-child heap, test the frame table across a park and distinguish timer expiry from readiness |
 
-The three test and documentation fixes have not been run against this head's compiler.
+The compiler at `87ba40d1` passed 11 focused regressions, including the
+`enter_blocking` boundary, the other six thread-owned waits and the checks for
+`BLOOD_CHECKOUT_FULL`, loop checks and library host hooks. The broader compiler
+selection at `73b857cb` passed 208 of 217 on its first run. Four sanitizer
+checks passed on rerun with process access. Five fixture failures reproduced
+on `5eef74439` as well, four at link time and one in a C test harness.
+
+A plain `wasm32-unknown-unknown` library export linked at `73b857cb` and
+`87ba40d1`. A `wasm32-wasip1` program using two forked tasks failed to build
+at both and at `5eef74439`. The compiler rejected the Linux-only
+`__errno_location` reachable from `std.rt.sm_set_errno`. No WebAssembly
+program was run.
 
 ## Numbers and settings
 
