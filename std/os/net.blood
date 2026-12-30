@@ -381,14 +381,13 @@ priv fn std.net_wait_slice_ns(began_ns: u64, pool_ns: u64) -> u64 fails { std.os
     if pool_ns == 0 { scope_ns } else { std.num.min<u64>(pool_ns, scope_ns) }
 }
 
-/// One `poll(2)` of a wait for `events` on POSIX descriptor `raw`: `.Some(true)` when it is ready,
-/// `.Some(false)` without a `poll` once the monotonic instant `end_ns` has passed, `.None` when the `poll`
-/// ended empty. With `began_ns`, the instant the call began to wait, it lasts at most
-/// [[std.net_wait_slice_ns]]: it fails `ECANCELED` when the calling task's scope is cancelled, and calls `std.rt.pool_block_hint()` after an
-/// empty slice the pool asked for, so rescue-less pools never strand. Callers must only pass `began_ns`
+/// Milliseconds for the next POSIX wait and whether the pool needs a hint on timeout.
+/// Zero means the absolute deadline has passed, negative means no deadline.
+/// With `began_ns`, cap the wait at [[std.net_wait_slice_ns]] and check cancellation.
+/// Callers must only pass `began_ns`
 /// while holding an active `std.rt.enter_blocking` bracket (so `std.rt.pool_block_hint()` cannot release
 /// `P` without a matching `std.rt.exit_blocking`).
-priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> Option<bool> needs { std.os.Libc } fails { std.os.Errno } {
+priv fn std.net_poll_limits(end_ns: Option<u64>, began_ns: Option<u64>) -> (i32, bool) fails { std.os.Errno } {
     if std.os.target() is .Windows {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
@@ -401,13 +400,18 @@ priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns:
         .Some(end) => std.os.remaining_ms(end, std.rt.monotonic_ns()),
         .None => -1,
     }
-    if left == 0 { return .Some(false) }
     let step = if slice_ns == 0 {
         left
     } else {
         let cap = std.sys.poll_timeout_ms(.Some(slice_ns))
         if left < 0 || left > cap { cap } else { left }
     }
+    (step, pool_ns != 0)
+}
+
+/// Poll one slice for readiness. Hint after a pool-requested timeout so
+/// rescue-less pools do not strand. Interrupted and empty waits return false.
+priv fn std.net_poll_slice(raw: i32, events: i16, step: i32, hint: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let got: std.os.Attempt<i32> = {
         let pfd: std.os.PollBatch = std.os.poll_batch(raw, events)
         try {
@@ -417,16 +421,18 @@ priv fn std.net_poll_slice(raw: i32, events: i16, end_ns: Option<u64>, began_ns:
         }
     }
     if std.os.settle(got)? is .Some(rc) {
-        if rc > 0 { return .Some(true) }
-        if pool_ns != 0 { std.rt.pool_block_hint() }
+        if rc > 0 { return true }
+        if hint { std.rt.pool_block_hint() }
     }
-    .None
+    false
 }
 
 /// Repeats [[std.net_poll_slice]] and answers whether `raw` became ready before `end_ns`.
 priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, began_ns: Option<u64>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     loop {
-        if std.net_poll_slice(raw, events, end_ns, began_ns)? is .Some(ready) { return ready }
+        let (step, hint) = std.net_poll_limits(end_ns, began_ns)?
+        if step == 0 { return false }
+        if std.net_poll_slice(raw, events, step, hint)? { return true }
     }
 }
 

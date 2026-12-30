@@ -225,6 +225,44 @@ test "zero timeout and nonblocking socket calls bypass the task I/O job" {
     }
 }
 
+test "a socket retry after EAGAIN parks without an intermediate poll job" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
+        let read = std.os.from_raw(pair.read)
+        defer std.sys.Net.close_quiet(move read)
+        let write = pair.write
+        let entered = std.sync.Latch.new(1)
+        let (count, direct) = scope {
+            let receiver = fork {
+                let buf = std.bytes.Bytes.with_capacity(1)
+                let saved = tls_get(TLS_SM_OP)
+                tls_set(TLS_SM_OP, 0)
+                entered.count_down()
+                let n = std.sys.Net.recv_upto(read, mut buf, 1) ?? 0
+                let untouched = tls_get(TLS_SM_OP) == 0
+                tls_set(TLS_SM_OP, saved)
+                (n, untouched)
+            }
+            // On one carrier the receiver must yield before the sender can run.
+            let sender = fork {
+                entered.wait()
+                let byte = 1u64
+                SmTestSys.send(write, mut byte, 1, SM_MSG_DONTWAIT)
+            }
+            assert sender.join_ok() == 1
+            receiver.join_ok()
+        }
+        assert SmTestSys.close(write) == 0
+        assert count == 1
+        assert direct
+    }
+}
+
 test "a descriptor recheck preserves a finite poll deadline with the ppoll fallback" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")

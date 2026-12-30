@@ -27,6 +27,14 @@ vector entries the loop uses `epoll_pwait2`, falling back to `ppoll` on the set 
 unavailable. A wake makes the task retry its own operation, so an old event cannot by
 itself report a new descriptor ready.
 
+After a nonblocking socket operation returns `EAGAIN`, a task in the standard library's
+sliced wait can park directly for a positive slice of at most 250 ms. It retries the
+operation after a wake or timeout. This saves the polls before and after a wait. Longer
+and untimed slices keep the poll path, as do callers asking for readiness itself.
+The socket timeout, the pool's timeout hint and the scope's cancellation checks still
+apply. Scope slices start at 20 ms and then use one eighth of the elapsed wait, bounded
+to 20–250 ms. Cancellation can take that long to be observed, plus scheduling delay.
+
 Linux can silently drop a closed descriptor from epoll. A parked `poll` with descriptors
 and a parked `recv` or `send` recheck at most 250 ms of idle time apart, even for an
 infinite wait. A still-closed descriptor yields `POLLNVAL` on the next poll probe. The

@@ -54,11 +54,14 @@ priv fn sm_io_job() {
     tls_set(TLS_SM_IO, io)
 }
 
-priv fn sm_wait_fds(fds: u64, n: u64, due: u64) {
-    let t = tls_get(TLS_SM_TASK)
+priv fn sm_set_fds(t: u64, fds: u64, n: u64, due: u64) {
     rt_store_u64(t, T_FDS, fds)
     rt_store_u64(t, T_NFDS, n)
     rt_store_u64(t, T_DUE, due)
+}
+
+priv fn sm_wait_fds(fds: u64, n: u64, due: u64) {
+    sm_set_fds(tls_get(TLS_SM_TASK), fds, n, due)
     sm_suspend()
 }
 
@@ -72,6 +75,24 @@ priv fn sm_wait_ready(at: u64, n: u64, due: u64) {
     if n == 1 { rt_store_u64(tls_get(TLS_SM_TASK), T_EPOLL, SM_MAY_ARM) }
     let probe = monotonic_ns().saturating_add(SM_RECHECK_NS)
     sm_wait_fds(at, n, if due == 0 || probe < due { probe } else { due })
+}
+
+/// Waits one finite slice after a nonblocking socket operation returned EAGAIN.
+/// Returns the slice deadline when the task parked. The caller must retry
+/// the operation on wake. Longer slices require the regular close probes.
+@overflow(wrap)
+pub fn sm_wait_socket_retry(fd: i32, events: i16, ms: i32) -> Option<u64> {
+    if !sm_enabled() || fd < 0 || ms <= 0 { return .None }
+    let ns = ms.to_u32().to_u64() * 1_000_000
+    if ns > SM_RECHECK_NS { return .None }
+    let t = tls_get(TLS_SM_TASK)
+    if t == 0 || tls_get(TLS_SM_IO) == 0 { return .None }
+    let due = monotonic_ns() + ns
+    rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (events.to_u16().to_u64() << 32))
+    rt_store_u64(t, T_EPOLL, SM_MAY_ARM)
+    sm_set_fds(t, t + T_SOCKET, 1, due)
+    sm_suspend()
+    .Some(due)
 }
 
 /// A zero-time poll both preserves native errors and fills the caller's
