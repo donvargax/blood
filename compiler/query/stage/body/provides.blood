@@ -17,7 +17,8 @@ priv fn rt_need_is_host_reach_boundary(need: blood.link.RtNeed) -> bool {
 /// Trusted `std.rt` pure in-process runtime boundary functions whose internal sanitizer/profiler
 /// probes, heap/arena/slab allocations (plus `hot_slot_reserve`, which lazily reserves the
 /// anonymous in-process `std.hot` handle table once via `MAP_PRIVATE | MAP_ANON` /
-/// `VirtualAlloc` / `cell_alloc_aligned`), parking/scope-link hooks, monotonic elapsed-time reads
+/// `VirtualAlloc` / `cell_alloc_aligned`), parking/scope-link hooks (also `sm_notify` and
+/// `sm_wait_park`, which every `std.sync` wake and contended lock runs in a state-machine build), monotonic elapsed-time reads
 /// (`monotonic_ns`, matching `ROW_NOW_NS` / `std.perf.now_ns()` having `caps == 0` and lowering to
 /// `std.rt.monotonic_ns`, while `@intrinsic("monotonic_ns")` and `@intrinsic("wall_ns")` keep
 /// `Cap.Clock` and `deterministic` stays `false`), or stderr-only `diag_write` (`std.dbg`) do not
@@ -57,7 +58,7 @@ priv fn rt_host_reach_only_boundary_label(label: str) -> bool {
         | "scope_meta_register" | "scope_box_register" | "scope_box_mark_cancelled"
         | "scope_box_unlink" | "scope_meta_finish" | "scope_oom_trap" | "scope_unwind"
         | "task_box_unlink_tls" | "task_box_reap_tls" | "scope_discard_pending_box"
-        | "pool_done" | "diag_write" => true
+        | "pool_done" | "diag_write" | "sm_notify" | "sm_wait_park" => true
         _ => false
     }
 }

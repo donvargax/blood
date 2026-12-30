@@ -253,6 +253,11 @@ pub fn main() -> u8 {
 namespace puredep
 pub fn zero() -> u32 { 0u32 }
 pub fn get_val(p: u32 = zero()) -> u32 { p }
+pub fn locked() -> u32 {
+    let m = std.sync.Mutex.new<u32>(0u32)
+    m.with(|mut v| { v += 1u32 })
+    std.sync.Mutex.into_inner(move m)
+}
 pub struct Holder {
     pub p: u32 = zero()
     pub items: Vec<u32> = Vec.new()
@@ -278,7 +283,7 @@ namespace app
 pub fn main() -> u8 {
     let h = puredep.Holder {}
     let c = match (puredep.Ev.Hit {}) { .Hit(p) => p }
-    if puredep.get_val() == 0u32 && h.p == 0u32 && h.items.len() == 0u64 && c == 0u32 && (puredep.D {}).m() == 0u32 { 0u8 } else { 1u8 }
+    if puredep.get_val() == 0u32 && h.p == 0u32 && h.items.len() == 0u64 && c == 0u32 && (puredep.D {}).m() == 0u32 && puredep.locked() == 1u32 { 0u8 } else { 1u8 }
 }
 """)
         b2b_put(root, "src/main_tests.blood", """
