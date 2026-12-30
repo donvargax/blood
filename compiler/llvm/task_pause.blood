@@ -4,6 +4,22 @@
 /// A carrier resumes the outer frame and walks back down to the waiting leaf.
 namespace compiler;
 
+/// Byte offset of `TLS_CONT_STATE` inside `RtTls` (word 36).
+pub const CONT_TLS_STATE_OFF: u64 = std.rt.TLS_CONT_STATE
+/// Byte offset of `TLS_CONT_END` inside `RtTls` (word 42): the parked coroutine handle.
+pub const CONT_TLS_END_OFF: u64 = std.rt.TLS_CONT_END
+/// Decimal IR spellings of the task states on `TLS_CONT_STATE`.
+pub const CONT_STATE_RESUMING_IR: str = "1"
+pub const CONT_STATE_PARKING_IR: str = "-2"
+
+/// Adds a declaration or definition to the emitted unit unless its key is there already.
+priv fn cont_push_decl_once(mut fe: FnEmitter, move row: EmitRow) {
+    for i in 0u64..fe.traps.sites.len() {
+        if fe.traps.sites[i].key == row.key { return }
+    }
+    fe.traps.sites.push(move row)
+}
+
 pub fn task_target(target: LlvmTarget, mode: RtMode) -> bool {
     target is .X86_64Linux && (mode is .Program || mode is .Library)
 }
@@ -80,12 +96,19 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
 /// A normal call returns through the existing fastcc ABI. A parking call publishes
 /// its handle for its caller before returning. A null child marks the wait itself.
 /// On a second wait the same caller stays suspended with the same child frame.
-priv fn task_emit_after_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, ty: str, value: str) fails { BodyGap } {
+priv fn task_emit_after_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, ret: RetAbi, ty: str, value: str) fails { BodyGap } {
     let n = fresh_tmp(mut fe)
     let cell = ty != "" && uses_reg_cell(m, mut e.memo.abi, body_reg_ty(c, dst))
     let result = if ty == "" { "" } else if cell { "%answer_$n" } else { reg_ssa(fe, dst) }
     task_emit_site(mut e.out, mut fe, n, ty, value, result)
-    if cell { inst_push(mut e.out, fe, "  store $ty $result, ptr %areg_$dst, align 1") }
+    if !cell { return }
+    // A packed scalar return is wider than the value it carries, so store only the cell's bytes.
+    if ret is .Scalar { value: av } {
+        let rsa = type_size_align(m, mut e.memo.abi, body_reg_ty(c, dst))
+        push_abi_store(mut e.out, fe, av, result, reg_cell(fe, dst), rsa.size, rsa.align, result)
+    } else {
+        inst_push(mut e.out, fe, "  store $ty $result, ptr ${reg_cell(fe, dst)}, align 1")
+    }
 }
 
 priv fn task_emit_site(mut out: str, mut fe: FnEmitter, n: u64, ty: str, value: str, result: str) {

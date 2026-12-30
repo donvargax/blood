@@ -15,7 +15,7 @@ ENV PATH=/usr/lib/llvm-20/bin:$PATH
 # The stock release that builds this tree.
 FROM llvm AS stock
 RUN apt-get update && apt-get install -y --no-install-recommends curl && mkdir /opt/stock && \
-    curl -sSfL https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz | \
+    curl -sSfL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz | \
     tar -xz -C /opt/stock
 
 FROM stock AS build

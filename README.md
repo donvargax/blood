@@ -1,6 +1,6 @@
 # Experiment with forked tasks as state machines
 
-This fork of Blood v0.0.25 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
+This fork of Blood v0.0.26 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
 determines which calls can park a pool task and emits LLVM switched-resume coroutine states for
 them, and the run loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames. An
 earlier version did this with C++ LLVM passes; both are removed. The source of the program stays the
@@ -54,12 +54,12 @@ and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repositor
 git clone "$REPO" blood-experiment
 cd blood-experiment
 
-# the stock 0.0.25 release, which builds this tree's compiler and is the comparison
+# the stock 0.0.26 release, which builds this tree's compiler and is the comparison
 mkdir -p build/stock
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.25/SHA256SUMS.txt
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
 (cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
-tar -xzf build/blood-0.0.25-linux-x86_64.tar.gz -C build/stock
+tar -xzf build/blood-0.0.26-linux-x86_64.tar.gz -C build/stock
 
 # the tool, then the compiler and its std store
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
@@ -225,6 +225,9 @@ passed. Its shim also exports `blood_sm_vx_*` names that its own C++ pass used t
 cancellation protocol.
 
 ## Speed
+
+The measurements in this section, and the library table above, were taken on the fork as it was
+on Blood 0.0.25. They have not been rewritten for the move to 0.0.26.
 
 ### Compiler and link pass on the same CPUs
 
@@ -480,8 +483,7 @@ Blood is a general-purpose programming language. It compiles to native code and 
 Run these commands in a terminal:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood new hello && cd hello
@@ -571,7 +573,7 @@ The `ui` library draws native windows on the GPU and includes controls, layout, 
 
 <img src="docs/assets/ui.png" alt="A release checklist app with four switches, a progress bar and a Publish button" width="400">
 
-This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 64 lines.
+This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 59 lines.
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>

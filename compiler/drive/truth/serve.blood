@@ -91,7 +91,7 @@ priv struct TruthServer {
     priv ids: Map<str, blood_core.DefId> = []
     priv assets: Vec<str> = []
     priv tree: Map<str, blood.drive_core.TreeFile> = []
-    priv compiler: DaemonServer
+    priv compiler: TruthCompiler
     /// Set for a `try`: the edit is checked, `targets` are tested, and nothing is published.
     priv trial: bool = false
     priv targets: Vec<str> = []
@@ -325,12 +325,11 @@ priv fn TruthServer.run(mut srv: TruthServer, move words: Vec<str>) -> TruthRepl
     for w in words { args.push(w.clone()) }
     let disk = blood.drive_core.system_disk()
     disk.set_tree(std.mem.take(mut srv.tree))
-    let reply = daemon_run_on_disk(mut disk, mut srv.compiler, srv.root.clone(), srv.root.clone(), srv.db.clone(), true, 1u8, args)
+    let reply = truth_compile(mut disk, mut srv.compiler, srv.root.clone(), args)
     srv.tree = disk.take_tree()
     match reply {
-        .Ran { code, text, .. } => TruthReply { ok: code == 0u8, body: "exit=$code\n$text" }
-        .Error { message } => TruthReply { ok: false, body: "server: $message" }
-        _ => TruthReply { ok: false, body: "server: unexpected reply" }
+        .Ok(rendered) => TruthReply { ok: rendered.code == 0u8, body: "exit=${rendered.code}\n${rendered.text}" }
+        .Err(message) => TruthReply { ok: false, body: "server: $message" }
     }
 }
 
@@ -682,8 +681,12 @@ priv fn truth_main(args: Vec<str>) -> u8 {
             }
             let session = blood.store_v2.recover_tip(store_dir)?
             let identity = blood.emit.resolve_image_identity_cached(.ReadWrite)?
-            let srv = TruthServer { store_dir, root, db, session, compiler: daemon_server_new(identity, 0u64) }
-            defer daemon_server_close(mut srv.compiler)
+            let srv = TruthServer { store_dir, root, db, session, compiler: truth_compiler(identity) }
+            defer resident_close(mut srv.compiler.resident)
+            // Builds run in this process and may warn on stderr. A parent may close that pipe
+            // after startup, and the server must go on answering.
+            let pipe = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move pipe)
             truth_serve(mut srv)?
             0u8
         } catch {
@@ -707,8 +710,8 @@ test "truth: a tiny tree is recorded, loaded and read back" {
         let cuts = blood.store_v2.Cuts {}
         blood.store_v2.initialize_atomic("$top/truth", 1u64, "main", mut cuts)?
         let session = blood.store_v2.recover_tip("$top/truth")?
-        let srv = TruthServer { store_dir: "$top/truth", root: "$top/root", db: "$top/db", session, compiler: daemon_server_new(store_only_identity()?, 0u64) }
-        defer daemon_server_close(mut srv.compiler)
+        let srv = TruthServer { store_dir: "$top/truth", root: "$top/root", db: "$top/db", session, compiler: truth_compiler(store_only_identity()?) }
+        defer resident_close(mut srv.compiler.resident)
         dbg(srv.record_tree("$top/src")?)
         srv.load()?
         srv.write_assets("$top/root")?
