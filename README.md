@@ -245,6 +245,10 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
   takes 192 bytes and each task record 264 bytes. Long idle descriptor waits can cost four
   extra probes a second.
+- Each carrier keeps 16 free lists for task frames, in 64-byte steps through 1,024 bytes.
+  These retain each size class's high-water allocation until process exit. Larger frames,
+  frames needing alignment above 16 bytes, threads without a table and builds run with
+  `BLOOD_RT_NOCACHE=1` use libc directly.
 - The loop exits with status 70 when it cannot go on (for example no memory or no thread).
 - `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
   waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.

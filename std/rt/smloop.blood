@@ -13,6 +13,10 @@ pub const TLS_SM_TASK: u64 = 496u64
 /// A server is running a resumable export on this thread. There is no
 /// carrier task record in this case. The host owns the pending handle.
 pub const TLS_SM_HOST: u64 = 504u64
+/// A carrier's table of free task frames, by size ([[SM_FRAME_LISTS]]). Zero on every other thread.
+pub const TLS_SM_FRAMES: u64 = 368u64
+/// Lists in that table: one per 64 bytes of frame.
+pub const SM_FRAME_LISTS: u64 = 16u64
 
 
 // state page
@@ -387,6 +391,7 @@ priv fn sm_wake(c: u64, t: u64) {
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
+    if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
     while c != 0u64 { // a carrier has no end
