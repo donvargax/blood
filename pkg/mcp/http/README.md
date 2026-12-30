@@ -20,13 +20,13 @@ Pure-Blood, zero-`unsafe` Model Context Protocol (MCP) Streamable HTTP package
 `pkg/mcp/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` to match its
 `pkg/http` dependency, and has no `provide` sites of its own.
 
-## TLS providers (`http.Tls`, `http.tls`, `tls.openssl`)
+## TLS providers (`http.Tls`, `http.tls`, `tls.awslc`)
 
 `mcp.http.Client` depends only on the `http.Client` service. Callers choose the transport and TLS
 layer in `provide { ... }`:
 
 - `http.ClientFetch` / `http.Client.Live` / `http.Client.Reactor` require `tls.Tls` (for example
-  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/openssl` where an OpenSSL
+  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/awslc` where the AWS-LC
   backend is provided).
 - Lower-level `http.HttpStream` callers use `http.Tls` (`http.tls.Live` or `http.TlsNone`).
 - `Client.Config.client_fetch_config()` enables `allow_http` and `allow_private_ips` only for a
@@ -93,6 +93,13 @@ layer in `provide { ... }`:
   (including incremental `POST` SSE and legacy `GET` SSE listen streams) use `to_http_response_head`
   with `http.Outcome.Pull` / `http.Outcome.Sse`, `Server.take_stream_frames`, and
   `Server.disconnect`.
+- **Session and extension bridge (`Server.with_session`, `Server.request_id`):** call
+  `Server.with_session(stream_id) { sess, call => ... }` to invoke `mcp.Session` helpers that are
+  not wrapped directly on `Server`, including `subscriptions/listen` (`ack_subscription`,
+  `notify_subscription*`, `close_subscription`), `Session.log_call`, and extension packages
+  (`mcp.tasks`, `mcp.skills`, `mcp.events`). Outbound frames are drained and routed into the stream
+  on both normal return and failure, marking the stream finished when a reply is queued.
+  `Server.request_id(stream_id)` returns the opening JSON-RPC wire `id` for an active call stream.
 
 ## Supported server protocol surface
 

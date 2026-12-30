@@ -732,9 +732,11 @@ priv fn record_folded_owner(env: Env, mut s: State, path: blood.SlotPath, at: bl
     let row = row_of(env, path, at)?
     if row > std.u32.MAX.to_u64() { fail missing(at, blood.Construct.Malformed) }
     let r = row.to_u32()
-    if s.folded_rows.len() == 0 || s.folded_rows[s.folded_rows.len() - 1] != r {
-        s.folded_rows.push(r)
-    }
+    let dup = if s.folded_rows is .Some(rows) {
+        let v = rows.view()
+        v.len() != 0 && v[v.len() - 1] == r
+    } else { false }
+    if !dup { boxed_vec_push(mut s.folded_rows, r) }
 }
 
 priv fn agg_default_value_owner(
