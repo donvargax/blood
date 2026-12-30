@@ -77,6 +77,25 @@ static int run_export(void *lib, const char *name, uint64_t expected, int pauses
   return !ok;
 }
 
+// Sets this thread's loop-check flag, so the first check refuses the call. The
+// check clears the flag, and the next call has to answer.
+static int run_over_budget(void *lib, const char *name) {
+  uint64_t (*run)(uint64_t) = (uint64_t (*)(uint64_t))dlsym(lib, name);
+  int32_t (*trapped)(void) = (int32_t (*)(void))dlsym(lib, "blood_cdylib_last_trap");
+  uint64_t *(*flag)(void) = (uint64_t *(*)(void))dlsym(lib, "blood_cpu_flag_addr");
+  if (!run || !trapped || !flag) return 1;
+  Call call = {0};
+  current = &call;
+  *flag() = 1;
+  uint64_t refused = run(10);
+  int first = trapped() != 0;
+  uint64_t value = run(10);
+  int ok = first && refused == 0 && !trapped() && value == 45 && !call.machine;
+  printf("%s trapped=%d then value=%" PRIu64 " %s\n", name, first, value,
+         ok ? "ok" : "failed");
+  return !ok;
+}
+
 static int exercise(void *lib, int plain) {
   int failed = run_export(lib, "app_repeat", 42, 2, plain);
   failed |= run_export(lib, "app_sleep", 10, 1, plain);
@@ -85,6 +104,10 @@ static int exercise(void *lib, int plain) {
   failed |= run_export(lib, "app_notify", 10, 1, plain);
   failed |= run_export(lib, "app_fail", 0, 1, plain);
   failed |= run_export(lib, "app_wait", 20, 1, plain);
+  if (!plain) { // stock Blood has no loop checks
+    failed |= run_over_budget(lib, "app_count");
+    failed |= run_over_budget(lib, "app_count_nested");
+  }
   return failed;
 }
 

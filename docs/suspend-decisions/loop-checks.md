@@ -1,4 +1,4 @@
-# Loop checks are compiled in, and a set flag raises a trap
+# Loop checks are compiled in, and a set flag refuses the call
 
 ## Problem
 
@@ -9,8 +9,10 @@ Nothing in the task loop preempts it.
 
 The compiler puts checks on loop back edges into the program, with no build switch.
 [The emitter](../../compiler/llvm/cpu_check.blood) holds the rule for which code gets none. A check does
-nothing until the host sets the thread's flag. A set flag raises the step-budget trap, which can refuse
-the running call or, as observed below, end the host process.
+nothing until the host sets the thread's flag. A set flag raises the step-budget trap, and a library
+export turns it into a refused call. The check clears the flag first, so the host can call again. An
+export that loops, itself or in a function it calls, keeps its trap boundary even when nothing else in
+it can trap.
 [The README](../../README.md#loop-checks) says how a host sets the flag.
 
 ## Not chosen
@@ -26,8 +28,7 @@ the running call or, as observed below, end the host process.
 - Programs that have no host pay for the check as well, and there is no build switch. The cost has not
   been settled by measurement.
 - C code between checks is not interrupted.
-- A trap is not always only a refused call. In a local trial on the unmodified fork, a loop check that
-  tripped in a simple one-loop export ended the host process with exit 101.
+- Such an export sets up the trap boundary on every call. That cost has not been measured.
 - A trapped call may leave memory allocated. A separate trial on the unmodified fork used a failed
   assertion, not a loop check, in calls that each held 16 MiB. After four calls with the assertion in the
   function that owned the buffers, glibc held 12,640 bytes. With the assertion one call deeper, it held
@@ -35,5 +36,7 @@ the running call or, as observed below, end the host process.
 
 ## Held by
 
-No test in this tree trips a check. The [unit tests](../../compiler/llvm/llvm_unit_tests.blood) cover
-that a unit declares the trap, not what happens when a check trips.
+[`suspend libdemo`](../../tools/suspend/libdemo/host.c) sets the flag before calling two exports, one
+that loops itself and one that loops in a function it calls. Each call has to be refused and the next
+one has to answer. The [unit tests](../../compiler/llvm/llvm_unit_tests.blood) cover that a unit
+declares the trap.

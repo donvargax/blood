@@ -1,4 +1,4 @@
 Package {
     name: "libdemo"
-    ffi: Ffi { symbols: ["poll", "app_wait", "app_repeat", "app_sleep", "app_flag", "app_indirect", "app_notify", "app_fail"] }
+    ffi: Ffi { symbols: ["poll", "app_wait", "app_repeat", "app_sleep", "app_flag", "app_indirect", "app_notify", "app_fail", "app_count", "app_count_nested"] }
 }

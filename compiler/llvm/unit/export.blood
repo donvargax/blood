@@ -417,6 +417,8 @@ priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirF
         return false
     }
     if ((f.target_mask.to_u64() >> target_os_tag(cx.target).to_u64()) & 1u64) == 0u64 { return false }
+    // A loop check traps, and no terminator or op below shows it.
+    if cpu_checked_body(f) { return false }
     if export_ty_needs_trap_guard(m, mut memo, f.return_type) { return false }
     for p in f.params { if export_ty_needs_trap_guard(m, mut memo, p.ty) { return false } }
     for s in f.slots { if export_ty_needs_trap_guard(m, mut memo, s.ty) { return false } }
@@ -453,7 +455,8 @@ priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirF
 /// Provably trap-free pure-leaf `@export`: a strict subset of [[export_is_pure_leaf]] whose body
 /// and acyclic transitive local callees (in `leaves` / `m.functions`) are non-stubs (`llvm_unit`
 /// strips `f.counted` into `FnCtx.ownership` before wrapper emission, so `export_fn_is_stub` is
-/// the canonical check), match `target`'s OS mask, reach no owning/unresolved types, and execute
+/// the canonical check), match `target`'s OS mask, hold no loop a check covers
+/// ([[cpu_checked_body]]), reach no owning/unresolved types, and execute
 /// only non-trapping ops and terminators (with every bounds/place access proved under
 /// `BoundsPolicy.Checked`).
 priv fn export_is_trap_free_leaf(m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction, target: LlvmTarget, steps: StepCount) -> bool {

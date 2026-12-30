@@ -84,3 +84,30 @@ pub fn app_fail(ms: u64) -> u64 {
     let value = provide { Libc } { twice_after(ms) }
     value / std.u64.black_box(0)
 }
+
+/// A loop and nothing else that can trap: only its loop check can refuse the call.
+@export("app_count") @overflow(wrap)
+pub fn app_count(n: u64) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < n {
+        total += i
+        i += 1
+    }
+    total
+}
+
+@inline(never) @overflow(wrap)
+priv fn count(n: u64) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < n {
+        total += i
+        i += 1
+    }
+    total
+}
+
+/// The same, with the check one call below the export.
+@export("app_count_nested")
+pub fn app_count_nested(n: u64) -> u64 { count(n) }

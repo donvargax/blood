@@ -51,7 +51,7 @@ Why the fork is built this way, what was not chosen and what that costs:
 
 - [Waiting tasks are state machines made by Blood's compiler](docs/suspend-decisions/waiting-tasks.md)
 - [The host resumes a library's paused calls](docs/suspend-decisions/libraries.md)
-- [Loop checks are compiled in, and a set flag raises a trap that can end the host](docs/suspend-decisions/loop-checks.md)
+- [Loop checks are compiled in, and a set flag refuses the call](docs/suspend-decisions/loop-checks.md)
 
 Narrower choices are explained where the code makes them, such as
 [why a runtime wait stays on its thread](std/rt/smwait.blood) and
