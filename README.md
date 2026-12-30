@@ -253,6 +253,28 @@ the load exited. B and I then ended on SIGTERM and L's handler exited 143. The s
 the machine with the load generator. The slowest one-carrier B run was 17% below its
 median.
 
+### Where the remaining time went
+
+User-cycle samples during the same load showed work in socket polling, frame
+allocation, timer removal and clock reads. Full LTO on I reduced instructions,
+but its median rate in six alternating pairs at ten carriers was 0.5% lower.
+The release link settings stayed the same.
+
+At `6d01daa7`, parking a short socket retry directly removed two readiness
+probes and several resumable calls. In four pairs against I, the median
+rose 3.0% at ten carriers and 11.2% at one. The four-child heap and timer
+wake checks together raised the median another 2.1% and 2.8% in a separate
+six-pair comparison against `6d01daa7`. All six runs used fewer user cycles
+per response than any of the six controls at each width. The paired 95%
+intervals for the rate ratios were 1.002–1.073 and 0.993–1.109. Neither
+establishes a 2% throughput improvement.
+
+Larger heaps benefited most. In an isolated test of a million insertions
+and removals, cancelling every third task, the new heap took 24.8 ns per
+pair against 49.2 ns at 10,000 timers. At 1,000 timers it took 14.5 ns
+against 13.3 ns. These are medians of six runs with no socket traffic.
+The new layout doubles the array storage per timer.
+
 ### Earlier 10-second runs
 
 These used Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
@@ -304,6 +326,7 @@ stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 | `e0cefee4` | image recipe |
 | `60c3f433`, `9d03fda0`, `73b857cb` | thread-owned waits, direct nonblocking calls, epoll with close rechecks and reusable task frames |
 | `6d01daa7` | park short socket retries directly after a nonblocking attempt |
+| `a12ba1eb`, `22896b69`, `87ba40d1` | store deadlines in a four-child heap, test the frame table across a park and distinguish timer expiry from readiness |
 
 The three test and documentation fixes have not been run against this head's compiler.
 
@@ -337,6 +360,11 @@ The implementation and the checks use these settings.
 - `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers.
+- The 6 s comparisons above used port 18990 and an open-file limit of 1,048,576.
+  The local runner deferred a start at 3% busy on either CPU group, checked for a
+  listener up to 500 times at 10 ms intervals and gave the load 30 s after the
+  1 s thread sample to finish. It checked survival 1 s after disconnect. A later
+  crash would escape that check.
 - The local C host is compiled with `-O2 -rdynamic`. Its two waits are 300 and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.
