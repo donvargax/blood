@@ -139,11 +139,14 @@ The cases are in [`tools/suspend/cases`](tools/suspend/cases); each runs in a fr
 6 s timeout, at 1 carrier (`BLOOD_THREADS=1`) and at the default, plus `steal` at 2. A "carrier" is
 one of the loop's threads.
 
-**At `73b857cb`** the command `taskset -c 6-11 build/suspend cases 6` gave **284 of 284**
-expected outcomes, exit 0, with a default width of 6. The four timeouts were stock Blood's
-65-reader case in both build modes at both widths. The library demo returned pending at
-0 ms and answered at 100 and 300 ms at both widths. A single carrier still took about
-1.5 s to run the probes queued behind a computing task in one library run.
+**At `73b857cb` and `87ba40d1`** the command `taskset -c 6-11 build/suspend cases 6`
+gave **284 of 284** expected outcomes, exit 0, with a default width of 6. Both builds
+also passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. The four timeouts per run
+were stock Blood's 65-reader case in both build modes at both widths. The library
+demo returned pending at 0 ms and answered at 100 and 300 ms on the first build,
+101 and 300 ms on the second, at both widths with normal settings. A single carrier
+still took about 1.5 s to run the probes queued behind a computing task in one
+library run.
 
 **At `7e6945a60`** (`build/suspend cases 6`, unpinned, Intel i7-4790K, 8 logical CPUs, x86-64 Linux,
 LLVM 23.1.4, other work on the machine): **284 of 284** expected outcomes, exit 0: 71 each for stock
@@ -179,16 +182,19 @@ carrier that started it. An unlisted blocking C call holds its carrier.
 
 ### Runtime tests
 
-At `73b857cb` all 284 stock and fork process results from `build/suspend cases 6`
-matched their expected exits, including the expected stock timeouts. The same
-checks passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. All 49 carrier and
-slab tests passed at one carrier. In separate one- and ten-carrier probes, closing
+At one carrier all 49 carrier and slab tests passed at `73b857cb`. The compiler
+at `87ba40d1` passed 53 of 53 with both ordinary settings and scrubbing with no
+cache. The same checks passed after `a7a80b31` changed the frame test to use an
+already due timer. In separate one- and ten-carrier probes on both builds, closing
 a descriptor after 3 ms woke an untimed single-descriptor poll about 250 ms
-after the wait began. The poll reported `POLLNVAL`.
+after the wait began. The poll reported `POLLNVAL`. At `87ba40d1` a 275 ms
+finite poll through the recheck took 275.133–275.424 ms, and a 50 ms sleep took
+50.114–50.750 ms. These ranges do not bound late wakes on a busy carrier.
 
-The larger runtime, sync, task, poll and network selection passed 1,257 of
-1,268 tests with 4 more skipped. Four network cases also failed in narrower
-runs at `5eef74439`, `73b857cb` and `6d01daa7`. Two expect native pool handoff
+The larger runtime, sync, task, poll and network selection at `73b857cb` passed
+1,257 of 1,268 tests with 4 more skipped. A scrubbed carrier, slab, poll and
+socket selection at `87ba40d1` passed 168 of 172. The same four network cases
+failed at `5eef74439`, `73b857cb` and `6d01daa7`. Two expect native pool handoff
 tokens on task carriers. The other two race multiple accepts on the same
 listener against cancellation. One hit its 5 s timeout and one failed its
 connection count check. The single accept loop in the HTTP comparison does
@@ -275,6 +281,42 @@ pair against 49.2 ns at 10,000 timers. At 1,000 timers it took 14.5 ns
 against 13.3 ns. These are medians of six runs with no socket traffic.
 The new layout doubles the array storage per timer.
 
+### All four builds in alternating order
+
+F is `87ba40d1`, rebuilt from stock with its own sealed standard library.
+The server matched the combined trial byte for byte. Each width repeated
+the same 6 s Myaku load with all four builds in order BILF, IFBL, FLIB,
+LBFI, BLIF, LFBI, FILB, IBFL. Each build ran twice in each position.
+Use the controls from this series when comparing F.
+
+| build | carriers | eight rates in round order | median | MAD |
+|---|---:|---|---:|---:|
+| B | 10 | 133539, 123066, 129068, 131380, 128384, 131432, 131709, 126004 | 130,224 | 1,662 |
+| I | 10 | 145834, 135160, 139149, 138147, 138321, 139329, 127546, 137660 | 138,234 | 1,006 |
+| F | 10 | 142501, 146571, 142519, 143386, 144647, 148506, 148225, 147165 | 145,609 | 2,420 |
+| L | 10 | 163940, 158066, 162133, 160949, 162791, 163282, 144250, 165217 | 162,462 | 1,495 |
+| B | 1 | 36225, 35485, 35927, 35482, 35841, 36768, 33165, 34714 | 35,663 | 413 |
+| I | 1 | 38262, 37984, 37637, 38040, 38074, 38475, 38303, 37934 | 38,057 | 164 |
+| F | 1 | 43582, 43648, 42012, 43101, 43508, 43029, 42885, 43375 | 43,238 | 307 |
+| L | 1 | 52063, 50639, 51730, 51681, 51120, 51407, 46427, 52676 | 51,544 | 471 |
+
+At ten carriers F's median was **11.8% above B, 5.3% above I and 10.4% below L**.
+It beat I in seven rounds. The median p99 latency fell from 157 to 138 ms
+against I, but the p99 for the first response rose from 286 to 326 ms.
+Server user cycles per completion fell from 23,967 to 19,538, still well
+above L's 10,219. Counters include dialing and disconnects while the load
+tool runs and exclude kernel execution.
+
+At one carrier F's median was **21.2% above B, 13.6% above I and 16.1% below L**.
+It beat I in all eight rounds. At ten and one carriers the 95% paired bootstrap
+intervals for the F/I rate ratio were 1.024–1.084 and 1.118–1.143 respectively
+(2,000 resamples). The small sample and the shared machine limit precision.
+
+All 64 loads connected and served 10,000 of 10,000 with zero errors. All servers
+survived the one-second disconnect check. B, I and F ended on SIGTERM and L
+exited 143. The same thread sample as above showed 11 threads at ten carriers
+and 2 at one. Three starts waited for quieter CPUs. All completed runs count.
+
 ### Earlier 10-second runs
 
 These used Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
@@ -326,7 +368,7 @@ stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 | `e0cefee4` | image recipe |
 | `60c3f433`, `9d03fda0`, `73b857cb` | thread-owned waits, direct nonblocking calls, epoll with close rechecks and reusable task frames |
 | `6d01daa7` | park short socket retries directly after a nonblocking attempt |
-| `a12ba1eb`, `22896b69`, `87ba40d1` | store deadlines in a four-child heap, test the frame table across a park and distinguish timer expiry from readiness |
+| `a12ba1eb`, `22896b69`, `87ba40d1`, `a7a80b31` | store deadlines in a four-child heap, test the frame table across a park and distinguish timer expiry from readiness |
 
 The three test and documentation fixes have not been run against this head's compiler.
 
