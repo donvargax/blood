@@ -206,32 +206,55 @@ pub fn std.rt.mutex_unlock_raw(state_a: u64) {
     }
 }
 
+/// The uncontended step shared by both kinds of lock: the word's old state, whether `tid` now owns it,
+/// and lockdep's timestamp for [[mutex_lock_done]].
 @inline
-priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
+priv fn mutex_lock_first(state_a: u64, owner_a: u64, id_a: u64, tid: u64) -> (u32, bool, u64) {
     let ld_ts = if std.rt.lockdep_maybe_on() {
         if id_a != 0u64 { std.rt.lockdep_before_lock_id(id_a, std.dbg_site()) }
         else { std.rt.lockdep_before_lock(state_a, std.dbg_site()) }
     } else { 0u64 };
-    let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
-    if won {
-        std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
-        if ld_ts != 0u64 {
-            let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
-            if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
-        }
-        return ()
-    }
-    mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable);
+    if won { std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release) }
+    (cur, won, ld_ts)
+}
+
+@inline
+priv fn mutex_lock_done(state_a: u64, id_a: u64, ld_ts: u64) {
     if ld_ts != 0u64 {
         let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
         if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
     }
 }
 
+/// A program's lock. Its owner is the task, so a task that waits for it parks.
+@inline
+priv fn mutex_lock_task(state_a: u64, owner_a: u64, id_a: u64) {
+    let (cur, won, ld_ts) = mutex_lock_first(state_a, owner_a, id_a, mutex_self_tid());
+    if !won { mutex_lock_slow_inner(state_a, owner_a, cur, true, true) }
+    mutex_lock_done(state_a, id_a, ld_ts)
+}
+
+/// The runtime's own lock. Its owner is the OS thread.
+@inline
+priv fn mutex_lock_thread(state_a: u64, owner_a: u64) {
+    let (cur, won, ld_ts) = mutex_lock_first(state_a, owner_a, 0u64, mutex_os_tid());
+    if !won { std.rt.mutex_lock_slow_at(state_a, owner_a, cur, true) }
+    mutex_lock_done(state_a, 0u64, ld_ts)
+}
+
+/// Waits for a lock that belongs to an OS thread. The wait stays on that thread also in a task
+/// ([[std.rt.sm_thread_begin]]).
+@cold
+pub fn std.rt.mutex_lock_slow_at(state_a: u64, owner_a: u64, initial: u32, hint: bool) {
+    let left = std.rt.sm_thread_begin()
+    mutex_lock_slow_inner(state_a, owner_a, initial, hint, false)
+    std.rt.sm_thread_end(left)
+}
+
 @inline
 pub fn std.rt.mutex_lock_at(state_a: u64, owner_a: u64) {
-    mutex_lock_impl(state_a, owner_a, 0u64, false)
+    mutex_lock_thread(state_a, owner_a)
 }
 
 /// Hint-free, non-allocating runtime mutex acquisition for unwind paths (including VM-reachable
@@ -249,7 +272,7 @@ pub fn std.rt.mutex_lock_no_hint_at(state_a: u64, owner_a: u64) {
         if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
         return ()
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, false, false);
+    std.rt.mutex_lock_slow_at(state_a, owner_a, cur, false);
     if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
 }
 
@@ -491,7 +514,7 @@ pub fn std.rt.mutex_unwind_leave(token: u64) {
 priv fn mutex_lock_linked(
     state_a: u64, owner_a: u64, id_a: u64, node_a: u64, depth: u64,
 ) -> u64 {
-    mutex_lock_impl(state_a, owner_a, id_a, true)
+    mutex_lock_task(state_a, owner_a, id_a)
     if depth != 0 {
         mutex_unwind_link_slot(node_a, state_a, owner_a, depth)
     } else {
@@ -532,7 +555,7 @@ priv fn mutex_unlock_linked(state_a: u64, owner_a: u64, id_a: u64, tok: u64) {
 /// Non-suspendable counterpart of [[mutex_lock_linked]] for raw `(state_a, owner_a)` runtime locks.
 @inline
 priv fn mutex_lock_at_linked(state_a: u64, owner_a: u64, node_a: u64, depth: u64) -> u64 {
-    mutex_lock_impl(state_a, owner_a, 0, false)
+    mutex_lock_thread(state_a, owner_a)
     if depth != 0 {
         mutex_unwind_link_slot(node_a, state_a, owner_a, depth)
     } else {

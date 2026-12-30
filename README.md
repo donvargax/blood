@@ -14,6 +14,37 @@ on the loop, and `open`, `write`, the vector and positioned reads and writes, `f
 Joins and `std.sync` waits park too. Any other blocking C call still holds its carrier, as does a
 computing task: there is no preemption.
 
+On Linux a task calls libc directly for `recv` and `send` with `MSG_DONTWAIT` and for `poll` and
+`epoll_wait` with a zero timeout. A runtime mutex owned by the OS thread, the blocking handoff,
+a retired pool thread's join, pool sizing, the cancellation wake hook, the runtime's diagnostic
+write and the fallback sleep for a native wait stay on the calling thread. They do not make
+their callers resumable. A contended runtime lock or a blocked diagnostic descriptor can delay
+every task on that carrier. A program's `std.sync.Mutex` still parks a waiting task.
+
+A wait on a single descriptor can use the carrier's epoll set. Multi-descriptor polls, a second
+waiter on the same descriptor and files that epoll refuses share a `ppoll` vector. With no
+vector entries the loop uses `epoll_pwait2`, falling back to `ppoll` on the set itself if
+unavailable. A wake makes the task retry its own operation, so an old event cannot by
+itself report a new descriptor ready.
+
+After a nonblocking socket operation returns `EAGAIN`, a task in the standard library's
+sliced wait can park directly for a positive slice of at most 250 ms. It retries the
+operation after a wake or timeout. This saves the polls before and after a wait. Longer
+and untimed slices keep the poll path, as do callers asking for readiness itself.
+Scope slices start at 20 ms and then use one eighth of the elapsed wait, bounded
+to 20–250 ms. Cancellation can take that long to be observed, plus scheduling delay.
+The socket timeout still caps the wait. The carrier tells the task whether its timer
+expired, saving another clock read. As with an ordinary poll, a pool-requested timeout
+gives the pool a hint. Readiness handled before the timer wins even if the task resumes
+after the deadline. It gets the same retry and gives no timeout hint.
+
+Linux can silently drop a closed descriptor from epoll. A parked `poll` with descriptors
+and a parked `recv` or `send` recheck at most 250 ms of idle time apart, even for an
+infinite wait. A still-closed descriptor yields `POLLNVAL` on the next poll probe. The
+original finite deadline stays in force. An occupied carrier can delay a probe, and a
+number already reused by the time of the probe refers to the new file. Synchronize close
+and reuse when that distinction matters.
+
 ## Run it
 
 Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`),
@@ -114,6 +145,15 @@ The cases are in [`tools/suspend/cases`](tools/suspend/cases); each runs in a fr
 6 s timeout, at 1 carrier (`BLOOD_THREADS=1`) and at the default, plus `steal` at 2. A "carrier" is
 one of the loop's threads.
 
+**At `73b857cb` and `87ba40d1`** the command `taskset -c 6-11 build/suspend cases 6`
+gave **284 of 284** expected outcomes, exit 0, with a default width of 6. Both builds
+also passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. The four timeouts per run
+were stock Blood's 65-reader case in both build modes at both widths. The library
+demo returned pending at 0 ms and answered at 100 and 300 ms on the first build,
+101 and 300 ms on the second, at both widths with normal settings. A single carrier
+still took about 1.5 s to run the probes queued behind a computing task in one
+library run.
+
 **At `7e6945a60`** (`build/suspend cases 6`, unpinned, Intel i7-4790K, 8 logical CPUs, x86-64 Linux,
 LLVM 23.1.4, other work on the machine): **284 of 284** expected outcomes, exit 0: 71 each for stock
 executables, stock libraries, this branch's executables and its libraries (35 cases at both widths,
@@ -148,6 +188,27 @@ carrier that started it. An unlisted blocking C call holds its carrier.
 
 ### Runtime tests
 
+At one carrier all 49 carrier and slab tests passed at `73b857cb`. The compiler
+at `87ba40d1` passed 53 of 53 with both ordinary settings and scrubbing with no
+cache. The same checks passed after `a7a80b31` changed the frame test to use an
+already due timer and `448665a4` tested empty and ready zero-time epoll calls.
+In separate one- and ten-carrier probes on both builds, closing
+a descriptor after 3 ms woke an untimed single-descriptor poll about 250 ms
+after the wait began. The poll reported `POLLNVAL`. At `87ba40d1` a 275 ms
+finite poll through the recheck took 275.133–275.424 ms, and a 50 ms sleep took
+50.114–50.750 ms. These ranges do not bound late wakes on a busy carrier.
+
+The larger runtime, sync, task, poll and network selection at `73b857cb` passed
+1,257 of 1,268 tests with 4 more skipped. A scrubbed carrier, slab, poll and
+socket selection at `87ba40d1` passed 168 of 172. The same four network cases
+failed at `5eef74439`, `73b857cb` and `6d01daa7`. Two expect native pool handoff
+tokens on task carriers. The other two race multiple accepts on the same
+listener against cancellation. One hit its 5 s timeout and one failed its
+connection count check. The single accept loop in the HTTP comparison does
+not test that race. Two deterministic-task cases timed out under native
+execution even with 180 s per case on both the start and integration builds.
+Both also rejected a fixture that expected to compile without `.Scheduler`.
+
 Not rerun at `7e6945a60`. At `d2fd9f39`: native `std/sync` and `std/rt` 942 of 943 (4 skips) and 33
 of 33 VM tests. The one native failure was a sandbox refusing a Unix socket; run with permission it
 exposed a hang in `accept4`, fixed in `1a163f23`, after which that test passed alone at default width
@@ -165,7 +226,107 @@ cancellation protocol.
 
 ## Speed
 
-All figures: Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
+### Compiler and link pass on the same CPUs
+
+The server and load tool are unchanged from Myaku `d9e981ac0`. Each client sends another
+request as soon as it receives a reply. The server waits 50 ms per request. Both processes
+shared CPUs `0-5,12-15` on a Ryzen 9 7940HS (8 cores, 16 logical CPUs, 23.5 GiB of RAM
+visible to Linux under WSL2). Builds and tests used CPUs 6–11 and stopped for timings.
+Each run started with less than 3% CPU use on each group over the previous second.
+
+Stock Blood 0.0.25 built the development compilers at `5eef74439` (B) and `73b857cb` (I).
+Each compiled its own standard library and built the server with `build --release`,
+LLVM 23.1.4. L is the earlier full-LTO C++ link pass server supplied for `3ccac2020`
+(same code as `ff1dbef38`). It was reused as built. This comparison includes the link
+mode and runtime differences. In particular, for calls it converts, L tests socket
+readiness before `recv` and `send` without checking `MSG_DONTWAIT`. It also treats a
+timed park as a sleep that scope cancellation cannot end early. The current implementation
+honors the flag and lets cancellation wake a parked sleeper.
+
+Each width ran six rounds in order BIL, ILB, LBI, BLI, LIB, IBL. Each start used a
+fresh server and `load http 127.0.0.1:18990 10000 6` with server counters from
+`perf stat`. Rates are requests per second rounded after calculation. MAD is the
+median absolute deviation.
+
+| build | carriers | six rates in round order | median | MAD |
+|---|---:|---|---:|---:|
+| B | 10 | 115827, 129406, 129234, 126252, 122708, 120941 | 124,480 | 4,146 |
+| I | 10 | 130695, 137916, 140162, 137987, 140094, 137076 | 137,951 | 1,509 |
+| L | 10 | 157687, 139637, 161380, 161417, 161560, 164125 | 161,398 | 1,444 |
+| B | 1 | 36336, 36418, 36716, 36144, 36431, 30228 | 36,377 | 143 |
+| I | 1 | 37540, 37233, 37402, 37066, 37921, 34596 | 37,317 | 237 |
+| L | 1 | 52031, 51603, 51987, 50391, 50399, 50531 | 51,067 | 672 |
+
+At 10 carriers the integrated median was **10.8% above B and 14.5% below L**.
+At one carrier it was 2.6% above B and 26.9% below L. All 36 runs connected and served
+10,000 of 10,000 with zero reported errors. All servers survived the first second after
+the load exited. B and I then ended on SIGTERM and L's handler exited 143. The server's
+`Threads` count from `/proc/<server-pid>/status`, sampled once 1 s after starting
+`perf stat`, was 11 at default width and 2 at one carrier. These short runs share
+the machine with the load generator. The slowest one-carrier B run was 17% below its
+median.
+
+### Where the remaining time went
+
+User-cycle samples during the same load showed work in socket polling, frame
+allocation, timer removal and clock reads. Full LTO on I reduced instructions,
+but its median rate in six alternating pairs at ten carriers was 0.5% lower.
+The release link settings stayed the same.
+
+At `6d01daa7`, parking a short socket retry directly removed two readiness
+probes and several resumable calls. In four pairs against I, the median
+rose 3.0% at ten carriers and 11.2% at one. The four-child heap and timer
+wake checks together raised the median another 2.1% and 2.8% in a separate
+six-pair comparison against `6d01daa7`. All six runs used fewer user cycles
+per response than any of the six controls at each width. The paired 95%
+intervals for the rate ratios were 1.002–1.073 and 0.993–1.109. Neither
+establishes a 2% throughput improvement.
+
+Larger heaps benefited most. In an isolated test of a million insertions
+and removals, cancelling every third task, the new heap took 24.8 ns per
+pair against 49.2 ns at 10,000 timers. At 1,000 timers it took 14.5 ns
+against 13.3 ns. These are medians of six runs with no socket traffic.
+The new layout doubles the array storage per timer.
+
+### All four builds in alternating order
+
+F is `87ba40d1`, rebuilt from stock with its own sealed standard library.
+The server matched the combined trial byte for byte. Each width repeated
+the same 6 s Myaku load with all four builds in order BILF, IFBL, FLIB,
+LBFI, BLIF, LFBI, FILB, IBFL. Each build ran twice in each position.
+Use the controls from this series when comparing F.
+
+| build | carriers | eight rates in round order | median | MAD |
+|---|---:|---|---:|---:|
+| B | 10 | 133539, 123066, 129068, 131380, 128384, 131432, 131709, 126004 | 130,224 | 1,662 |
+| I | 10 | 145834, 135160, 139149, 138147, 138321, 139329, 127546, 137660 | 138,234 | 1,006 |
+| F | 10 | 142501, 146571, 142519, 143386, 144647, 148506, 148225, 147165 | 145,609 | 2,420 |
+| L | 10 | 163940, 158066, 162133, 160949, 162791, 163282, 144250, 165217 | 162,462 | 1,495 |
+| B | 1 | 36225, 35485, 35927, 35482, 35841, 36768, 33165, 34714 | 35,663 | 413 |
+| I | 1 | 38262, 37984, 37637, 38040, 38074, 38475, 38303, 37934 | 38,057 | 164 |
+| F | 1 | 43582, 43648, 42012, 43101, 43508, 43029, 42885, 43375 | 43,238 | 307 |
+| L | 1 | 52063, 50639, 51730, 51681, 51120, 51407, 46427, 52676 | 51,544 | 471 |
+
+At ten carriers F's median was **11.8% above B, 5.3% above I and 10.4% below L**.
+It beat I in seven rounds. The median p99 latency fell from 157 to 138 ms
+against I, but the p99 for the first response rose from 286 to 326 ms.
+Server user cycles per completion fell from 23,967 to 19,538, still well
+above L's 10,219. Counters include dialing and disconnects while the load
+tool runs and exclude kernel execution.
+
+At one carrier F's median was **21.2% above B, 13.6% above I and 16.1% below L**.
+It beat I in all eight rounds. At ten and one carriers the 95% paired bootstrap
+intervals for the F/I rate ratio were 1.024–1.084 and 1.118–1.143 respectively
+(2,000 resamples). The small sample and the shared machine limit precision.
+
+All 64 loads connected and served 10,000 of 10,000 with zero errors. All servers
+survived the one-second disconnect check. B, I and F ended on SIGTERM and L
+exited 143. The same thread sample as above showed 11 threads at ten carriers
+and 2 at one. Three starts waited for quieter CPUs. All completed runs count.
+
+### Earlier 10-second runs
+
+These used Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
 10` (10,000 clients, 10 s), server and load tool both pinned with `taskset -c 0-5,12-15`, Ryzen 9
 7940HS (8 cores, 16 logical CPUs), Linux under WSL2, LLVM 23.1.4. **These are quick runs.** No speed
 was measured at `7e6945a60`.
@@ -186,9 +347,13 @@ into the 10 s run; it is not a peak or an average. Where a row has several runs,
 
 The diagnostic program was a release build made by a development compiler. The C++ pass rows were
 measured separately (1-minute load 1.3 to 4.5 before each run), with median latency 54 ms and 99th
-percentile 81 to 94 ms, 11 threads, 28 MB. **The new mechanism measured lower than the earlier link
-pass, and why has not been investigated.** The diagnostic default-width rate was also lower than the
-`1a163f23` runs; that is not explained either.
+percentile 81 to 94 ms, 11 threads, 28 MB. The diagnostic default-width rate was lower than the
+`1a163f23` runs. Those runs alone do not establish a cause.
+
+The load tool stops counting before all server-side disconnect handling has finished. A zero
+error count alone cannot show that the server survived. At `5eef74439`, keeping
+`std.rt.enter_blocking` on the calling thread fixed a crash during that cleanup. The server
+stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 
 ## The changes
 
@@ -204,28 +369,63 @@ pass, and why has not been investigated.** The diagnostic default-width rate was
 | `d2fd9f39`, `1a163f23`, `6541e095`, `9b04d98d` | finite polls, `accept4`, shared-pipe readers, queued jobs admitted per turn |
 | `363ca840`, `bb2429e5`, `7e6945a6` | library address waits pause and traps restore the host slot; variadic `open` checked; each suspended library call keeps its arena and task context |
 | after `7e6945a6` | test and documentation fixes: `BLOOD_CHECKOUT_FULL` listed as a setting, loop-check and host-hook expectations |
+| `5eef74439` | keep the blocking handoff on the calling thread, including in a task |
 | `333320520` to `31149fa4` | `--truth-serve`, the server that keeps a program in a store, and `try` |
 | `7ce93f84` | CPU-budget check in app loops and `blood_cpu_flag_addr` |
 | `e0cefee4` | image recipe |
+| `60c3f433`, `9d03fda0`, `73b857cb` | thread-owned waits, direct nonblocking calls, epoll with close rechecks and reusable task frames |
+| `6d01daa7` | park short socket retries directly after a nonblocking attempt |
+| `a12ba1eb`, `22896b69`, `87ba40d1`, `a7a80b31` | store deadlines in a four-child heap, test the frame table across a park and distinguish timer expiry from readiness |
 
-The three test and documentation fixes have not been run against this head's compiler.
+The compiler at `87ba40d1` passed 11 focused regressions, including the
+`enter_blocking` boundary, the other six thread-owned waits and the checks for
+`BLOOD_CHECKOUT_FULL`, loop checks and library host hooks. The broader compiler
+selection at `73b857cb` passed 208 of 217 on its first run. Four sanitizer
+checks passed on rerun with process access. Five fixture failures reproduced
+on `5eef74439` as well, four at link time and one in a C test harness.
+
+A plain `wasm32-unknown-unknown` library export linked at `73b857cb` and
+`87ba40d1`. A `wasm32-wasip1` program using two forked tasks failed to build
+at both and at `5eef74439`. The compiler rejected the Linux-only
+`__errno_location` reachable from `std.rt.sm_set_errno`. No WebAssembly
+program was run.
 
 ## Numbers and settings
 
-None of these was asked for by a user of Blood; agents chose or copied them. Change what you like.
+The implementation and the checks use these settings.
 
 - Carriers: the pool's width (`BLOOD_THREADS` or one per CPU; Blood's own maximum of 4096).
 - Blocking pool: Blood's default of 64 threads and a queue of 1024; when the queue is full the task
   yields and tries again.
 - A blocking call handled for a task takes at most 6 arguments; one with more runs on the carrier.
-- Wait addresses are hashed into 256 lists. Each carrier's timer list starts at 256 and doubles.
+- Wait addresses are hashed into 256 lists. Each carrier's four-child timer heap starts at
+  256 entries and doubles. An entry stores the task and its deadline together, taking 16
+  bytes instead of 8. Each group of four children occupies 64 bytes. This halves the
+  tree depth for large heaps without rounding deadlines. With 10,000 timers on a single
+  carrier, the array grows to 16,384 entries (256 KiB) and keeps that capacity.
+- One extra epoll descriptor per carrier. Failure to create it or register the wake descriptors
+  exits 70. A turn collects up to 256 events. More stay ready for later turns. The descriptor
+  table grows to the larger of twice its prior capacity and the descriptor number plus one.
+  It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
+  takes 192 bytes and each task record 264 bytes. Long idle descriptor waits can cost four
+  extra probes a second.
+- Each carrier keeps 16 free lists for task frames, in 64-byte steps through 1,024 bytes.
+  These retain each size class's high-water allocation until process exit. Larger frames,
+  frames needing alignment above 16 bytes, threads without a table and builds run with
+  `BLOOD_RT_NOCACHE=1` use libc directly.
 - The loop exits with status 70 when it cannot go on (for example no memory or no thread).
-- `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
-  waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.
+- `cases` allows 6 s per process with the argument above, then 1 s before a forced kill.
+  It uses 65 pipe readers, 200 jobs and threads, 5,000 waits in `wave`, a 1.5 s computing task
+  and a 750 ms bound for its probes above one carrier, and a 2 s sleep cancelled.
 - `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
   README's inputs are 10,000 clients, 10 seconds, 3 runs. After each load it
   watches the server for 5 s before stopping it; a later death is not seen.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers.
+- The 6 s comparisons above used port 18990 and an open-file limit of 1,048,576.
+  The local runner deferred a start at 3% busy on either CPU group, checked for a
+  listener up to 500 times at 10 ms intervals and gave the load 30 s after the
+  1 s thread sample to finish. It checked survival 1 s after disconnect. A later
+  crash would escape that check.
 - The local C host is compiled with `-O2 -rdynamic`. Its two waits are 300 and 100 ms.
 - Open files, the listen backlog and the process limit are your machine's. Raise the open-file limit
   as above: at 1024 an earlier run stopped at 988 tasks.

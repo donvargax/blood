@@ -13,6 +13,10 @@ pub const TLS_SM_TASK: u64 = 496u64
 /// A server is running a resumable export on this thread. There is no
 /// carrier task record in this case. The host owns the pending handle.
 pub const TLS_SM_HOST: u64 = 504u64
+/// A carrier's table of free task frames, by size ([[SM_FRAME_LISTS]]). Zero on every other thread.
+pub const TLS_SM_FRAMES: u64 = 368u64
+/// Lists in that table: one per 64 bytes of frame.
+pub const SM_FRAME_LISTS: u64 = 16u64
 
 
 // state page
@@ -24,12 +28,20 @@ priv const SM_QUEUED: u64 = 32u64
 priv const SM_FIRST_LINE: u64 = 40u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
-priv const C_STRIDE: u64 = 128u64;
+priv const C_STRIDE: u64 = 192u64;
 priv const C_WATCH: u64 = 0u64
 priv const C_NFDS: u64 = 88u64
 priv const C_FDS: u64 = 96u64
 priv const C_CAP: u64 = 104u64
 priv const C_COUNT: u64 = 112u64
+priv const C_EPOLL: u64 = 128u64
+priv const C_SLOTS: u64 = 136u64
+priv const C_NSLOTS: u64 = 144u64
+priv const C_EVENTS: u64 = 152u64
+priv const C_NO_PWAIT2: u64 = 160u64
+/// Nonzero only while this carrier resumes expired timers. Readiness
+/// events and address notifications run outside that loop.
+priv const C_EXPIRING: u64 = 168
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
 priv const C_READY: u64 = 72u64;
@@ -71,13 +83,17 @@ priv const T_PENDING_DROP: u64 = 224
 priv const T_UNWIND_BOX: u64 = 232
 priv const T_CLEANUP: u64 = 240
 priv const T_READER_NEXT: u64 = 248
-priv const T_BYTES: u64 = 256
+/// 1 when the wait may end early because its task looks again, 2 once it is in the epoll set.
+priv const T_EPOLL: u64 = 256
+priv const T_BYTES: u64 = 264
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
     fn eventfd(initval: u32, flags: i32) -> i32 = "eventfd";
     fn eventfd_write(fd: i32, value: u64) -> i32 = "eventfd_write"
+    fn epoll_create1(flags: i32) -> i32 = "epoll_create1"
     fn epoll_wait(fd: i32, events: u64, n: i32, ms: i32) -> i32 = "epoll_wait"
+    fn epoll_pwait2(nr: i64, ...fd: u64, events: u64, n: u64, timeout: Option<std.os.Timespec>, mask: u64, bytes: u64) -> i64 = "syscall"
     fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll"
     fn ppoll(fds: u64, n: u64, timeout: Option<std.os.Timespec>, mask: u64) -> i32 = "ppoll"
     fn recv(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "recv"
@@ -166,41 +182,63 @@ priv fn sm_line(name: str, v: u64) {
     sm_put("\n")
 }
 
-// --- timers: a binary heap of task addresses on the carrier ---
+// --- timers: a carrier-local heap of (task, deadline) pairs ---
+
+/// Four siblings occupy 64 bytes. Compare their deadlines without chasing
+/// four task pointers. A parked task keeps the same deadline until removal.
+priv const SM_TIMER_CHILDREN: u64 = 4
+priv const SM_TIMER_BYTES: u64 = 16
 
 priv fn sm_due(task: u64) -> u64 { rt_load_u64(task, T_DUE) }
-priv fn sm_at(c: u64, i: u64) -> u64 { rt_load_u64(rt_load_u64(c, C_TIMERS), i << 3u64) }
+priv fn sm_timer_wake(t: u64) -> bool { rt_load_u64(rt_load_u64(t, T_CARRIER), C_EXPIRING) != 0 }
+
 @overflow(wrap)
-priv fn sm_set(c: u64, i: u64, t: u64) {
-    rt_store_u64(rt_load_u64(c, C_TIMERS), i << 3u64, t)
-    rt_store_u64(t, T_HEAP, i + 1u64)
+priv fn sm_timer_task(heap: u64, i: u64) -> u64 { rt_load_u64(heap, i * SM_TIMER_BYTES) }
+
+@overflow(wrap)
+priv fn sm_timer_due(heap: u64, i: u64) -> u64 { rt_load_u64(heap, i * SM_TIMER_BYTES + 8) }
+
+@overflow(wrap)
+priv fn sm_set_timer(heap: u64, i: u64, t: u64, due: u64) {
+    rt_store_u64(heap, i * SM_TIMER_BYTES, t)
+    rt_store_u64(heap, i * SM_TIMER_BYTES + 8, due)
+    rt_store_u64(t, T_HEAP, i + 1)
 }
 
 @overflow(wrap)
-priv fn sm_up(c: u64, from: u64) {
+priv fn sm_up(heap: u64, from: u64, t: u64, due: u64) {
     let i = from
-    let t = sm_at(c, i)
-    while i != 0u64 && sm_due(sm_at(c, (i - 1u64) / 2u64)) > sm_due(t) {
-        sm_set(c, i, sm_at(c, (i - 1u64) / 2u64))
-        i = (i - 1u64) / 2u64
+    while i != 0 {
+        let parent = (i - 1) / SM_TIMER_CHILDREN
+        let earlier = sm_timer_due(heap, parent)
+        if earlier <= due { break }
+        sm_set_timer(heap, i, sm_timer_task(heap, parent), earlier)
+        i = parent
     }
-    sm_set(c, i, t)
+    sm_set_timer(heap, i, t, due)
 }
 
 @overflow(wrap)
-priv fn sm_down(c: u64, from: u64) {
+priv fn sm_down(heap: u64, n: u64, from: u64, t: u64, due: u64) {
     let i = from
-    let t = sm_at(c, i)
-    let n = rt_load_u64(c, C_NTIMERS)
     loop {
-        let k = 2u64 * i + 1u64
-        if k >= n { break }
-        if k + 1u64 < n && sm_due(sm_at(c, k + 1u64)) < sm_due(sm_at(c, k)) { k = k + 1u64 }
-        if sm_due(sm_at(c, k)) >= sm_due(t) { break }
-        sm_set(c, i, sm_at(c, k))
-        i = k
+        let first = SM_TIMER_CHILDREN * i + 1
+        if first >= n { break }
+        let best = first
+        let earliest = sm_timer_due(heap, first)
+        let end = std.num.min<u64>(first + SM_TIMER_CHILDREN, n)
+        for k in first + 1..end {
+            let at = sm_timer_due(heap, k)
+            if at < earliest {
+                best = k
+                earliest = at
+            }
+        }
+        if earliest >= due { break }
+        sm_set_timer(heap, i, sm_timer_task(heap, best), earliest)
+        i = best
     }
-    sm_set(c, i, t)
+    sm_set_timer(heap, i, t, due)
 }
 
 @overflow(wrap)
@@ -209,16 +247,17 @@ priv fn sm_heap_add(c: u64, t: u64) {
     let cap = rt_load_u64(c, C_CAPTIMERS)
     if n == cap {
         let more = if cap == 0u64 { 256u64 } else { 2u64 * cap }
-        let grown = sm_zeroed(more << 3u64)
+        let grown = sm_zeroed(more * SM_TIMER_BYTES)
         let old = rt_load_u64(c, C_TIMERS)
-        for i: u64 in 0u64..n { rt_store_u64(grown, i << 3u64, rt_load_u64(old, i << 3u64)) }
-        if old != 0u64 { rt_free(old) }
+        if old != 0 {
+            rt_memcpy(grown, 0, old, 0, n * SM_TIMER_BYTES)
+            rt_free(old)
+        }
         rt_store_u64(c, C_TIMERS, grown)
         rt_store_u64(c, C_CAPTIMERS, more)
     }
     rt_store_u64(c, C_NTIMERS, n + 1u64)
-    sm_set(c, n, t)
-    sm_up(c, n)
+    sm_up(rt_load_u64(c, C_TIMERS), n, t, sm_due(t))
 }
 
 @overflow(wrap)
@@ -227,11 +266,14 @@ priv fn sm_heap_remove(c: u64, t: u64) {
     rt_store_u64(t, T_HEAP, 0u64)
     let n = rt_load_u64(c, C_NTIMERS) - 1u64
     rt_store_u64(c, C_NTIMERS, n)
-    let last = sm_at(c, n)
-    if last == t { return }
-    sm_set(c, i, last)
-    sm_up(c, i)
-    sm_down(c, rt_load_u64(last, T_HEAP) - 1u64)
+    if i == n { return }
+    let heap = rt_load_u64(c, C_TIMERS)
+    let last = sm_timer_task(heap, n)
+    let due = sm_timer_due(heap, n)
+    // An earlier replacement can only violate the parent edge. A later
+    // one can only violate a child edge. The slot is still vacant here.
+    if due < sm_due(t) { sm_up(heap, i, last, due) }
+    else { sm_down(heap, n, i, last, due) }
 }
 
 // --- the carriers ---
@@ -362,12 +404,13 @@ priv fn sm_run(c: u64, t: u64) {
         rt_free(t)
         return
     }
-    if rt_load_u64(t, T_NFDS) != 0 { sm_watch(c, t) }
+    if rt_load_u64(t, T_NFDS) != 0 && !sm_arm(c, t) { sm_watch(c, t) }
     if sm_due(t) != 0 { sm_heap_add(c, t) }
 }
 
 priv fn sm_wake(c: u64, t: u64) {
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
+    if rt_load_u64(t, T_EPOLL) != 0 { sm_disarm(c, t) }
     if rt_load_u64(t, T_NFDS) != 0 { sm_unwatch(c, t) }
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
@@ -377,17 +420,22 @@ priv fn sm_wake(c: u64, t: u64) {
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
+    if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
     while c != 0u64 { // a carrier has no end
-        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_due(sm_at(c, 0)) } else { 0u64 }
+        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
         sm_poll_carrier(c, due)
         let now = std.rt.monotonic_ns()
-        while rt_load_u64(c, C_NTIMERS) != 0u64 && sm_due(sm_at(c, 0u64)) <= now {
-            let t = sm_at(c, 0u64)
+        rt_store_u64(c, C_EXPIRING, 1)
+        while rt_load_u64(c, C_NTIMERS) != 0 {
+            let heap = rt_load_u64(c, C_TIMERS)
+            if sm_timer_due(heap, 0) > now { break }
+            let t = sm_timer_task(heap, 0)
             sm_heap_remove(c, t)
             if sm_expire(t) { sm_wake(c, t) }
         }
+        rt_store_u64(c, C_EXPIRING, 0)
         let t = sm_take(c, C_READY)
         while t != 0 {
             let next = rt_load_u64(t, T_NEXT)
@@ -450,6 +498,11 @@ priv fn sm_boot(state: u64) -> u64 {
             let wake = SmSys.eventfd(0u32, 0o2004000i32)
             if wake < 0i32 { sm_fail(7u64) }
             rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
+            let ep = SmSys.epoll_create1(std.os.EPOLL_CLOEXEC)
+            if ep < 0i32 { sm_fail(8u64) }
+            rt_store_u64(c, C_EPOLL, ep.to_u32().to_u64())
+            rt_store_u64(c, C_EVENTS, sm_zeroed(SM_EVENTS * std.mem.size_of<std.os.EpollEntry>()))
+            if !sm_add_eventfd(c, rt_load_u64(c, C_WAKE)) || !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
         }
     }
     let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }

@@ -710,7 +710,7 @@ priv fn cancel_hub_ensure_linked(hub_a: u64) {
             let pca = std.rt.atomic_load_at<u64>(pa.cancel_at_a, std.sync.Ordering.Acquire)
             pca != 0u64 && det_is_cancelled_at(pca)
         } else { false }
-        if cancelled { det_cancel_hub_fire_at(hub_a) }
+        if cancelled { std.rt.fire_det_tree(hub_a) }
     }
 }
 
@@ -854,7 +854,7 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
 /// with [[std.rt.TLS_POLL_CANCEL_WAKE]]), keeping `CCall`s out of the deterministic call cone so
 /// `blood test` still runs `Tasks.Deterministic` suites on VM fibers while waking armed
 /// [[std.sys.Poll.Live]] waits promptly (with zero extra calls when no poll node is present).
-priv fn det_cancel_hub_fire_at(hub_a: u64) {
+pub fn std.rt.fire_det_tree(hub_a: u64) {
     if std.perf.steps() != 0u64 {
         cancel_wait_wake_futex_chain(cancel_hub_detach_tree(hub_a, 0u64, 0u64, true))
         return
@@ -869,7 +869,10 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
         }
         if wn.wake_cell != 0u64 {
             std.rt.task_tls_write(std.rt.TLS_POLL_CANCEL_WAKE, wn.wake_cell)
+            // The hint only delivers the wake just posted. It joins nothing.
+            let left = std.rt.sm_thread_begin()
             std.rt.pool_block_hint()
+            std.rt.sm_thread_end(left)
         }
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
@@ -1651,7 +1654,7 @@ priv fn det_scope_exit(frame: ScopeFrame) {
     if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     if frame.on_exit is .Cancel {
         cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
-        det_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub))
+        std.rt.fire_det_tree(cancel_hub_slot_addr(frame.hub))
     }
     loop {
         let held = cell_load(frame.live, std.sync.Ordering.SeqCst)
@@ -1788,7 +1791,7 @@ priv fn det_cancel(tok: CancelToken) {
     }
     let hub_a = cancel_token_hub(tok)
     if hub_a != 0u64 {
-        det_cancel_hub_fire_at(hub_a)
+        std.rt.fire_det_tree(hub_a)
     }
 }
 

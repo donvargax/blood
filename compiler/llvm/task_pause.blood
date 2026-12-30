@@ -21,6 +21,35 @@ priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Ve
     []
 }
 
+/// Each carrier reuses frames in 64-byte size classes, with no lock because a task cannot migrate.
+/// Fresh blocks in each class are a multiple of their 16-byte alignment. Without a table
+/// ([[std.rt.TLS_SM_FRAMES]]) libc serves all requests.
+priv fn task_frame_fns(mut fe: FnEmitter) {
+    let lookup = "  %slot = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_FRAMES}\n"
+    lookup.push("  %table = load ptr, ptr %slot, align 8\n  %none = icmp eq ptr %table, null\n")
+    lookup.push("  %last = sub i64 %size, 1\n  %class = lshr i64 %last, 6\n")
+    lookup.push("  %big = icmp uge i64 %class, ${std.rt.SM_FRAME_LISTS}\n  %wide = icmp ugt i64 %align, 16\n")
+    lookup.push("  %odd = or i1 %big, %wide\n  %plain = or i1 %none, %odd\n  br i1 %plain, label %libc, label %list\nlist:\n")
+    lookup.push("  %head = getelementptr inbounds ptr, ptr %table, i64 %class\n  %first = load ptr, ptr %head, align 8\n")
+    let take = "define internal ptr $TASK_FRAME_TAKE(ptr %tls, i64 %size, i64 %align) noinline {\n${lookup}"
+    take.push("  %empty = icmp eq ptr %first, null\n  br i1 %empty, label %fresh, label %hit\n")
+    take.push("hit:\n  %next = load ptr, ptr %first, align 8\n  store ptr %next, ptr %head, align 8\n  ret ptr %first\n")
+    take.push("fresh:\n  %whole = shl i64 %class, 6\n  %bytes = add i64 %whole, 64\n")
+    take.push("  %block = call ptr @aligned_alloc(i64 16, i64 %bytes)\n  ret ptr %block\n")
+    take.push("libc:\n  %other = call ptr @aligned_alloc(i64 %align, i64 %size)\n  ret ptr %other\n}\n")
+    // coro.free returns null for an elided allocation. Never link it into a carrier's list.
+    let give = "define internal void $TASK_FRAME_GIVE(ptr %tls, ptr %frame, i64 %size, i64 %align) noinline {\n"
+    give.push("  %elided = icmp eq ptr %frame, null\n  br i1 %elided, label %done, label %release\ndone:\n  ret void\nrelease:\n${lookup}")
+    give.push("  store ptr %first, ptr %frame, align 8\n  store ptr %frame, ptr %head, align 8\n  ret void\n")
+    give.push("libc:\n  call void @free(ptr %frame)\n  ret void\n}\n")
+    cont_push_decl_once(mut fe, c_decl("aligned_alloc", "declare ptr @aligned_alloc(i64, i64)"))
+    cont_push_decl_once(mut fe, text_def_row(TASK_FRAME_TAKE, move take, true))
+    cont_push_decl_once(mut fe, text_def_row(TASK_FRAME_GIVE, move give, true))
+}
+
+priv const TASK_FRAME_TAKE: str = "@__blood_task_frame_take"
+priv const TASK_FRAME_GIVE: str = "@__blood_task_frame_give"
+
 priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     cont_push_decl_once(mut fe, rt_cell_row(c.rt_mode, c.target, .Tls))
     cont_push_decl_once(mut fe, c_decl("llvm.coro.id", "declare token @llvm.coro.id(i32, ptr, ptr, ptr)"))
@@ -31,7 +60,7 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     cont_push_decl_once(mut fe, c_decl("llvm.coro.resume", "declare void @llvm.coro.resume(ptr)"))
     cont_push_decl_once(mut fe, c_decl("llvm.coro.free", "declare ptr @llvm.coro.free(token, ptr)"))
     cont_push_decl_once(mut fe, c_decl("llvm.coro.end", "declare void @llvm.coro.end(ptr, i1, token)"))
-    cont_push_decl_once(mut fe, c_decl("aligned_alloc", "declare ptr @aligned_alloc(i64, i64)"))
+    task_frame_fns(mut fe)
     let promise = if task_host_entry(c) {
         inst_push(mut out, fe, "  %host_context = alloca [${task_host_words()} x i64], align 8")
         "%host_context"
@@ -39,10 +68,10 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     inst_push(mut out, fe, "  %task_id = call token @llvm.coro.id(i32 16, ptr $promise, ptr null, ptr null)")
     inst_push(mut out, fe, "  %task_size = call i64 @llvm.coro.size.i64()")
     inst_push(mut out, fe, "  %task_align = call i64 @llvm.coro.align.i64()")
-    inst_push(mut out, fe, "  %task_mem = call ptr @aligned_alloc(i64 %task_align, i64 %task_size)")
-    inst_push(mut out, fe, "  %task_handle = call ptr @llvm.coro.begin(token %task_id, ptr %task_mem)")
     let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(.Tls).sym)
     inst_push(mut out, fe, "  %task_tls = $tls")
+    inst_push(mut out, fe, "  %task_mem = call ptr $TASK_FRAME_TAKE(ptr %task_tls, i64 %task_size, i64 %task_align)")
+    inst_push(mut out, fe, "  %task_handle = call ptr @llvm.coro.begin(token %task_id, ptr %task_mem)")
     inst_push(mut out, fe, "  %task_state = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_STATE_OFF")
     inst_push(mut out, fe, "  %task_top = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_END_OFF")
     inst_push(mut out, fe, "  %task_result = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
@@ -106,7 +135,9 @@ priv fn task_emit_exit(mut out: str, fe: FnEmitter, ret: RetAbi) {
     push_ir_label(mut out, "task_free")
     if ty != "" { inst_push(mut out, fe, "  %task_value = load $ty, ptr %task_result, align 1") }
     inst_push(mut out, fe, "  %task_storage = call ptr @llvm.coro.free(token %task_id, ptr %task_handle)")
-    inst_push(mut out, fe, "  call void @free(ptr %task_storage)")
+    inst_push(mut out, fe, "  %task_bytes = call i64 @llvm.coro.size.i64()")
+    inst_push(mut out, fe, "  %task_edge = call i64 @llvm.coro.align.i64()")
+    inst_push(mut out, fe, "  call void $TASK_FRAME_GIVE(ptr %task_tls, ptr %task_storage, i64 %task_bytes, i64 %task_edge)")
     push_ir_br(mut out, fe, "task_exit")
     push_ir_label(mut out, "task_parked")
     push_ir_br(mut out, fe, "task_exit")

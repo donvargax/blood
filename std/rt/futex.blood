@@ -360,9 +360,10 @@ pub fn add_sat_u64(a: u64, b: u64) -> u64 {
 }
 
 /// Sleeps for at most `WAIT_FALLBACK_MAX_NS` (`10 ms`) without busy-spinning when a native timed
-/// wait is absent or fails persistently.
+/// wait is absent or fails persistently. Part of a wait that belongs to the thread, so it also stays on
+/// the thread in a task (the compiler's `SM_THREAD_SYMS`).
 @overflow(trap)
-priv fn fallback_sleep_ns(ns: u64) {
+pub fn fallback_sleep_ns(ns: u64) {
     if ns == 0u64 { return }
     let clamped: u64 = if ns > WAIT_FALLBACK_MAX_NS { WAIT_FALLBACK_MAX_NS } else { ns };
     if std.os.target_os() == 2u8 {

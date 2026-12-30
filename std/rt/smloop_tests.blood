@@ -1,5 +1,49 @@
 namespace std.rt
 
+test "carrier timers keep exact deadlines and removal indices through growth and cancellation" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    // Cross the initial capacity of 256 with repeated, unordered deadlines.
+    let n = 301u64
+    let c = sm_zeroed(C_STRIDE)
+    defer rt_free(c)
+    let tasks = sm_zeroed(n * T_BYTES)
+    defer rt_free(tasks)
+    for i in 0..n {
+        let t = tasks + i * T_BYTES
+        rt_store_u64(t, T_DUE, 1 + (i * 73) % 97)
+        sm_heap_add(c, t)
+    }
+    let heap = rt_load_u64(c, C_TIMERS)
+    defer rt_free(heap)
+    // Cancel tasks by identity, including interior nodes and leaves.
+    let remaining = n
+    for i in 0..n {
+        if i % 3 == 0 {
+            let t = tasks + i * T_BYTES
+            assert sm_timer_task(heap, rt_load_u64(t, T_HEAP) - 1) == t
+            sm_heap_remove(c, t)
+            assert rt_load_u64(t, T_HEAP) == 0
+            remaining -= 1
+        }
+    }
+    let previous = 0u64
+    while remaining != 0 {
+        assert rt_load_u64(c, C_NTIMERS) == remaining
+        let t = sm_timer_task(heap, 0)
+        assert rt_load_u64(t, T_HEAP) == 1
+        assert sm_due(t) == sm_timer_due(heap, 0)
+        assert sm_due(t) >= previous
+        previous = sm_due(t)
+        sm_heap_remove(c, t)
+        remaining -= 1
+    }
+    assert rt_load_u64(c, C_NTIMERS) == 0
+    for i in 0..n { assert rt_load_u64(tasks + i * T_BYTES, T_HEAP) == 0 }
+}
+
 /// A result larger than the register ABI, including an owned value.
 priv fn sm_test_reply(input: str) -> (str, u64, u64, u64) needs { std.tasks.Tasks } {
     let id = current_job_id()
@@ -167,6 +211,252 @@ test "a finite Poll wait lets its own child signal it on one carrier" {
         scope {
             let parent = fork { sm_test_poll() ?? false }
             assert parent.join_ok()
+        }
+    }
+}
+
+priv shareable extern service SmTestSys {
+    fn pipe(mut pair: std.sys.PipePair) -> i32 = "pipe"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, mut pair: std.sys.PipePair) -> i32 = "socketpair"
+    fn close(fd: i32) -> i32 = "close"
+    fn write(fd: i32, mut value: u64, n: u64) -> i64 = "write"
+    fn send(fd: i32, mut value: u64, n: u64, flags: i32) -> i64 = "send"
+    fn recv(fd: i32, mut value: u64, n: u64, flags: i32) -> i64 = "recv"
+    fn poll(mut fds: std.os.PollBatch, n: u64, ms: i32) -> i32 = "poll"
+}
+
+priv fn sm_test_readable(fd: i32, ms: i32) -> bool needs { SmTestSys } {
+    let fds = std.os.poll_batch(fd, std.os.POLLIN)
+    SmTestSys.poll(mut fds, 1, ms) == 1 && fds.items[0].revents == std.os.POLLIN
+}
+
+test "zero timeout and nonblocking socket calls bypass the task I/O job" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys, std.os.EpollSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
+        let (read, write) = (pair.read, pair.write)
+        let ep = std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC) ?? -1
+        assert ep >= 0
+        let entry = std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, 42)
+        assert std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, read, entry) == 0
+        let direct = scope {
+            let child = fork {
+                let saved = tls_get(TLS_SM_OP)
+                tls_set(TLS_SM_OP, 0)
+                let events = std.os.EpollEvents { words: [0; 256] }
+                let before = std.os.EpollSys.epoll_wait(ep, mut events, 1, 0) ?? -1
+                let value = 42u64
+                let data = 0u64
+                let empty = SmTestSys.recv(read, mut data, 1, SM_MSG_DONTWAIT)
+                let blocked = empty == -1 && rt_posix_errno(0) == std.os.EAGAIN
+                let first = sm_test_readable(read, 0)
+                let sent = SmTestSys.send(write, mut value, 1, SM_MSG_DONTWAIT)
+                let ready = sm_test_readable(read, 0)
+                let after = std.os.EpollSys.epoll_wait(ep, mut events, 1, 0) ?? -1
+                let got = SmTestSys.recv(read, mut data, 1, SM_MSG_DONTWAIT)
+                let untouched = tls_get(TLS_SM_OP) == 0
+                tls_set(TLS_SM_OP, saved)
+                assert before == 0 && after == 1
+                assert std.os.ep_event_data(events, std.os.epoll_layout(std.os.host_cpu()), 0) == 42
+                (blocked, first, sent, ready, got, data, untouched)
+            }
+            child.join_ok()
+        }
+        assert SmTestSys.close(ep) == 0
+        assert SmTestSys.close(read) == 0
+        assert SmTestSys.close(write) == 0
+        assert direct.0
+        assert !direct.1
+        assert direct.2 == 1
+        assert direct.3
+        assert direct.4 == 1
+        assert direct.5 == 42
+        assert direct.6
+    }
+}
+
+test "a socket timer wake does not carry into the next readiness wake" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
+        let read = pair.read
+        let write = pair.write
+        let (timed, ready) = scope {
+            let child = fork {
+                let byte = 1u64
+                let timeout = sm_wait_socket_retry(read, std.os.POLLIN, 1)
+                assert SmTestSys.send(write, mut byte, 1, SM_MSG_DONTWAIT) == 1
+                let data = sm_wait_socket_retry(read, std.os.POLLIN, 250)
+                (timeout, data)
+            }
+            child.join_ok()
+        }
+        assert SmTestSys.close(read) == 0
+        assert SmTestSys.close(write) == 0
+        assert timed is .Some(true)
+        assert ready is .Some(false)
+    }
+}
+
+test "a socket retry after EAGAIN parks without an intermediate poll job" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut pair) == 0
+        let read = std.os.from_raw(pair.read)
+        defer std.sys.Net.close_quiet(move read)
+        let write = pair.write
+        let entered = std.sync.Latch.new(1)
+        let (count, direct) = scope {
+            let receiver = fork {
+                let buf = std.bytes.Bytes.with_capacity(1)
+                let saved = tls_get(TLS_SM_OP)
+                tls_set(TLS_SM_OP, 0)
+                entered.count_down()
+                let n = std.sys.Net.recv_upto(read, mut buf, 1) ?? 0
+                let untouched = tls_get(TLS_SM_OP) == 0
+                tls_set(TLS_SM_OP, saved)
+                (n, untouched)
+            }
+            // On one carrier the receiver must yield before the sender can run.
+            let sender = fork {
+                entered.wait()
+                let byte = 1u64
+                SmTestSys.send(write, mut byte, 1, SM_MSG_DONTWAIT)
+            }
+            assert sender.join_ok() == 1
+            receiver.join_ok()
+        }
+        assert SmTestSys.close(write) == 0
+        assert count == 1
+        assert direct
+    }
+}
+
+test "a descriptor recheck preserves a finite poll deadline with the ppoll fallback" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.pipe(mut pair) == 0
+        let read = pair.read
+        let (n, elapsed) = scope {
+            let child = fork {
+                // Select the path for kernels without epoll_pwait2 on this carrier only.
+                let c = rt_load_u64(tls_get(TLS_SM_TASK), T_CARRIER)
+                let old = rt_load_u64(c, C_NO_PWAIT2)
+                rt_store_u64(c, C_NO_PWAIT2, 1)
+                let fds = std.os.poll_batch(read, std.os.POLLIN)
+                let before = monotonic_ns()
+                let result = SmTestSys.poll(mut fds, 1, 275)
+                let took = monotonic_ns() - before
+                rt_store_u64(c, C_NO_PWAIT2, old)
+                (result, took)
+            }
+            child.join_ok()
+        }
+        assert SmTestSys.close(read) == 0
+        assert SmTestSys.close(pair.write) == 0
+        assert n == 0
+        assert elapsed >= 275_000_000
+    }
+}
+
+test "an untimed poll notices another task closing the watched descriptor" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert SmTestSys.pipe(mut pair) == 0
+        let read = pair.read
+        let started = std.sync.Latch.new(1)
+        let result = scope {
+            let waiter = fork {
+                let fds = std.os.poll_batch(read, std.os.POLLIN)
+                started.count_down()
+                let n = SmTestSys.poll(mut fds, 1, -1)
+                (n, fds.items[0].revents)
+            }
+            // With one carrier the second task can only run once poll has parked.
+            // Keep the writer open so no hangup can substitute for POLLNVAL.
+            let closer = fork {
+                started.wait()
+                SmTestSys.close(read)
+            }
+            assert closer.join_ok() == 0
+            waiter.join_ok()
+        }
+        assert SmTestSys.close(pair.write) == 0
+        assert result.0 == 1
+        assert result.1 == TH_POLLNVAL
+    }
+}
+
+test "tasks waiting on one descriptor all wake, and a reused descriptor number starts clean" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks, SmTestSys } {
+        // The kernel gives the next pipe the numbers the last one closed.
+        for _ in 0..8 {
+            let pair = std.sys.PipePair { read: -1, write: -1 }
+            assert SmTestSys.pipe(mut pair) == 0
+            let (read, write) = (pair.read, pair.write)
+            let waiting = std.sync.Latch.new(2)
+            let (empty, a, b) = scope {
+                let early = fork { sm_test_readable(read, 5) }
+                let empty = early.join_ok()
+                let first = fork { waiting.count_down(); sm_test_readable(read, 5000) }
+                let second = fork { waiting.count_down(); sm_test_readable(read, 5000) }
+                let writer = fork {
+                    waiting.wait()
+                    let byte = 1u64
+                    SmTestSys.write(write, mut byte, 1) == 1
+                }
+                assert writer.join_ok()
+                (empty, first.join_ok(), second.join_ok())
+            }
+            assert !empty && a && b
+            assert SmTestSys.close(read) == 0 && SmTestSys.close(write) == 0
+        }
+    }
+}
+
+test "a runtime wait marked as the thread's own hides the task and puts it back" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let child = fork {
+                let task = tls_get(TLS_SM_TASK)
+                let host = tls_get(TLS_SM_HOST)
+                let left = sm_thread_begin()
+                let hidden = tls_get(TLS_SM_TASK) == 0 && tls_get(TLS_SM_HOST) == 0
+                sm_thread_end(left)
+                (task != 0, hidden, tls_get(TLS_SM_TASK) == task && tls_get(TLS_SM_HOST) == host)
+            }
+            let (active, hidden, restored) = child.join_ok()
+            assert active
+            assert hidden
+            assert restored
         }
     }
 }

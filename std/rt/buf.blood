@@ -1245,11 +1245,18 @@ pub fn pool_env_run_linux(slot_a: u64, hook: (u64, u64, u64), flags: i32) -> i32
     let prev_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     let prev_pb: u64 = rt_load_u64(tls, TLS_PENDING_BOX);
     let prev_pd: u64 = rt_load_u64(tls, TLS_PENDING_DROP);
+    // Like sm_thread_begin, but only direct intrinsics may run while the descriptor is open.
+    let task = rt_load_u64(tls, TLS_SM_TASK)
+    let host = rt_load_u64(tls, TLS_SM_HOST)
+    rt_store_u64(tls, TLS_SM_TASK, 0)
+    rt_store_u64(tls, TLS_SM_HOST, 0)
     if prev_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };
     rt_store_u64(tls, TLS_PENDING_BOX, 0u64);
     rt_store_u64(tls, TLS_PENDING_DROP, 0u64);
     let at: u64 = if hook.2 == 0u64 { 0u64 } else { hook.1 };
     provide { JobSys } { JobSys.run(hook.0, at) };
+    rt_store_u64(tls, TLS_SM_TASK, task)
+    rt_store_u64(tls, TLS_SM_HOST, host)
     let _ = std.u64.black_box(hook.1);
     let raw_trap: u64 = rt_load_u64(tls, TLS_JOB_TRAP_CODE);
     if raw_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0u64) };

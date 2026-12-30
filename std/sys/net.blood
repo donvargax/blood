@@ -573,7 +573,8 @@ priv fn net_posix_is_eagain(code: i32) -> bool { code == std.os.EAGAIN }
 /// Runs `attempt` on POSIX socket `fd` for a call that may have to wait for `events`. The first try passes
 /// the flags of a call that does not wait, so one that finds the socket ready costs nothing extra. One that finds a
 /// blocking socket not ready gives its pool slot to another task. If the wait [[std.net_wait_is_sliced]],
-/// it happens in `poll` and keeps to the socket's own timeout (`EAGAIN`). Another such try follows each
+/// a carrier can park directly, otherwise it happens in `poll`. Both keep to the socket's
+/// own timeout (`EAGAIN`). Another such try follows each
 /// slice, the last one too, as the kernel looks once more when its timeout has run out. These tries take
 /// whatever is there, also less than the low-water mark (`SO_RCVLOWAT`) that `poll` waits for. Otherwise,
 /// when the blocking mode is unknown, or if Darwin refuses [[std.NET_DARWIN_MSG_NBIO]], `attempt(0)`
@@ -603,7 +604,15 @@ priv fn net_try_then_wait<T: std.Copy>(fd: std.os.Fd, events: i16, began_ns: u64
     let since_ns = if began_ns == 0 { std.rt.monotonic_ns() } else { began_ns }
     let end_ns = net_sock_timeout_end_ns(raw, if events == std.os.POLLOUT { NET_SO_SNDTIMEO } else { NET_SO_RCVTIMEO })?
     loop {
-        if net_poll_slice(raw, events, end_ns, .Some(since_ns))? is .Some(false) { fail std.os.Errno { code: std.os.EAGAIN } }
+        let (step, hint) = net_poll_limits(end_ns, .Some(since_ns))?
+        if step == 0 { fail std.os.Errno { code: std.os.EAGAIN } }
+        // EAGAIN already probed the socket. The next attempt checks readiness
+        // again, even when another task drained the socket before we resumed.
+        if std.rt.sm_wait_socket_retry(raw, events, step) is .Some(expired) {
+            if hint && expired { std.rt.pool_block_hint() }
+        } else {
+            let _ = net_poll_slice(raw, events, step, hint)?
+        }
         match attempt(now) {
             .Ok(done) => break done,
             .Err(e) if net_posix_is_eagain(e.code) => (),

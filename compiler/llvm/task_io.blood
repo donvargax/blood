@@ -67,6 +67,23 @@ priv fn task_block_job(mut fe: FnEmitter, sym: str, ty: str, site: CSite) -> str
     name
 }
 
+/// Whether this call was told not to wait: `MSG_DONTWAIT` for a socket, a zero timeout for a poll. The
+/// kernel answers it at once, so it needs neither the I/O job nor a frame.
+priv fn task_io_now(mut out: str, fe: FnEmitter, site: CSite, n: u64) -> str {
+    if site.task_args.is_empty() { return "false" }
+    let (ty, v) = site.task_args[site.task_args.len() - 1]
+    if ty != "i32" { return "false" }
+    match site.task_op {
+        std.rt.SM_IO_RECV | std.rt.SM_IO_SEND => {
+            inst_push(mut out, fe, "  %io_flag_$n = and i32 $v, ${std.rt.SM_MSG_DONTWAIT}")
+            inst_push(mut out, fe, "  %io_now_$n = icmp ne i32 %io_flag_$n, 0")
+        }
+        std.rt.SM_IO_POLL | std.rt.SM_IO_EPOLL => inst_push(mut out, fe, "  %io_now_$n = icmp eq i32 $v, 0")
+        _ => return "false"
+    }
+    "%io_now_$n"
+}
+
 priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: CCalleeSpec, site: CSite, sym: str) -> bool {
     if site.task_op == 0 || site.task_args.len() != site.operands.len() { return false }
     let n_args = site.task_args.len()
@@ -92,7 +109,9 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
     if host { task_host_poll(mut out, mut fe, site, n) }
     inst_push(mut out, fe, "  %io_slot_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_IO}")
     inst_push(mut out, fe, "  %io_entry_$n = load ptr, ptr %io_slot_$n, align 8")
-    inst_push(mut out, fe, "  %io_direct_$n = icmp eq ptr %io_entry_$n, null")
+    inst_push(mut out, fe, "  %io_outside_$n = icmp eq ptr %io_entry_$n, null")
+    let now = task_io_now(mut out, fe, site, n)
+    inst_push(mut out, fe, "  %io_direct_$n = or i1 %io_outside_$n, $now")
     inst_push(mut out, fe, "  br i1 %io_direct_$n, label %native_io_$n, label %task_io_$n")
     push_ir_label_id(mut out, "task_io_", n)
     task_io_store(mut out, fe, "%io_op_$n", std.rt.TLS_SM_OP, ir_id("", site.task_op))
