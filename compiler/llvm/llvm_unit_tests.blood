@@ -491,6 +491,20 @@ test "typed runtime declarations preserve named types and aligns and cover every
     assert table.len() == def_count + glob_count + ty_count
 }
 
+test "a unit holds a loop check only under loop_checks, which its emitter id carries" {
+    let w = three_fn_wire(1, false)
+    w.module.functions[1].function.blocks[0].term = BirTerminator.Jump { target: 0 }
+    let plain = fixture_unit_input(w, 1, StepCount.Off, false)?
+    assert !emit_fn_unit(plain)?.contains("@__blood_cpu_flag")
+    let checked = fixture_unit_input(w, 1, StepCount.Off, false)?
+    checked.loop_checks = true
+    assert emit_fn_unit(checked)?.contains("load atomic volatile i64, ptr %cpu_a_")
+
+    let id = test_emitter_id(1, "-O0")?
+    assert !unit_emitter_loop_checks(unit_emitter_id_loop_checks(id.clone(), false))
+    assert unit_emitter_loop_checks(unit_emitter_id_loop_checks(id, true))
+}
+
 test "UnitInput key tracks step mode and located flag, filters per-unit rt_decls, and ignores display renames, unread names and unused rt helpers" {
     let w1 = three_fn_wire(1, false)
     let in_off = fixture_unit_input(w1, 2, StepCount.Off, false)?

@@ -1,0 +1,6 @@
+namespace loopless
+
+/// No loop here: the one that runs is in `std.text.count`.
+pub fn main() -> u8 {
+    if std.text.count("abcabcabcabc", "abc") == 4 { 0 } else { 1 }
+}

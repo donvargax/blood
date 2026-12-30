@@ -566,7 +566,7 @@ pub fn emit_with_sources_for_build_archived(
     let t_probe = std.rt.monotonic_ns()
     let const_trap_none = prog.const_trap is blood.query.ConstTrap.None
     let cc = cc_identity_for_compile(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-    let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+    let eff_emitter = compiler.unit_emitter_id_loop_checks(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), knobs.loop_checks)
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
     let t_scan = std.rt.monotonic_ns()

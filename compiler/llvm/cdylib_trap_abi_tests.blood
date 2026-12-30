@@ -1223,18 +1223,18 @@ test "cdylib trap-free pure-leaf @export elides setjmp only when wrapper and tra
     let begin_inst = ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 3 })
     begin_inst.ownership = Option.Some(OwnershipOp.BeginEdit { dst: 0, access: BirMem.Root { at: edit_place.clone() }, pair: 0 })
     let f_begin = tf_u64_fn(0, [begin_inst], "tf_begin")
-    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_begin, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_begin, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let (w_begin, _) = tf_emit_lib(m, f_begin, [], LlvmTarget.X86_64Linux, "tf_begin", StepCount.Off, false)?
     assert w_begin.contains("setjmp")
     let commit_inst = ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 4 })
     commit_inst.ownership = Option.Some(OwnershipOp.CommitEdit { pair: 0, access: BirMem.Root { at: edit_place }, src: BirValueUse.Consume { reg: 0 } })
     let f_commit = tf_u64_fn(0, [commit_inst], "tf_commit")
-    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_commit, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_commit, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let (w_commit, _) = tf_emit_lib(m, f_commit, [], LlvmTarget.X86_64Linux, "tf_commit", StepCount.Off, false)?
     assert w_commit.contains("setjmp")
     let f_intr = tf_u64_fn(0, [], "tf_intr")
     f_intr.blocks[0].term = BirTerminator.Interrupt { origin: Option.None }
-    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_intr, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_intr, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let (w_intr, _) = tf_emit_lib(m, f_intr, [], LlvmTarget.X86_64Linux, "tf_intr", StepCount.Off, false)?
     assert w_intr.contains("setjmp")
 
@@ -1258,7 +1258,7 @@ test "cdylib trap-free pure-leaf @export elides setjmp only when wrapper and tra
         1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1 })], 0,
     )
     f_unres.export_name = Option.Some("tf_unres")
-    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_unres, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_unres, LlvmTarget.X86_64Linux, StepCount.Off, false)
 
     // Self-recursion and mutual recursion must retain `setjmp`.
     let f_self = tf_u64_fn(0, [ir_probe_inst(BirOp.Call { dst: 0, callee: 0, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] })], "tf_self")
@@ -1275,7 +1275,7 @@ test "cdylib trap-free pure-leaf @export elides setjmp only when wrapper and tra
     assert w_req.contains("setjmp")
     let f_fails = tf_u64_fn(0, [], "tf_fails")
     f_fails.fails = Option.Some(m.enums[0].clone())
-    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_fails, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m, mut memo_p.abi, [], f_fails, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let f_mask = tf_u64_fn(0, [], "tf_mask")
     f_mask.target_mask = 2u8
     let (w_mask, _) = tf_emit_lib(m, f_mask, [], LlvmTarget.X86_64Linux, "tf_mask", StepCount.Off, false)?
@@ -1467,18 +1467,18 @@ test "export trap-free leaf call cutoffs match pure-leaf edge depth and node bud
     let m16 = tf_depth_module(16u64)
     let f16 = m16.functions[0].function.clone()
     let memo16 = emit_memo(m16)
-    assert export_is_trap_free_leaf(m16, mut memo16.abi, [], f16, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert export_is_trap_free_leaf(m16, mut memo16.abi, [], f16, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let m17 = tf_depth_module(17u64)
     let f17 = m17.functions[0].function.clone()
     let memo17 = emit_memo(m17)
-    assert !export_is_trap_free_leaf(m17, mut memo17.abi, [], f17, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(m17, mut memo17.abi, [], f17, LlvmTarget.X86_64Linux, StepCount.Off, false)
 
     let fan63 = tf_fanout_module(63u64)
     let ff63 = fan63.functions[0].function.clone()
     let memo63 = emit_memo(fan63)
-    assert export_is_trap_free_leaf(fan63, mut memo63.abi, [], ff63, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert export_is_trap_free_leaf(fan63, mut memo63.abi, [], ff63, LlvmTarget.X86_64Linux, StepCount.Off, false)
     let fan64 = tf_fanout_module(64u64)
     let ff64 = fan64.functions[0].function.clone()
     let memo64 = emit_memo(fan64)
-    assert !export_is_trap_free_leaf(fan64, mut memo64.abi, [], ff64, LlvmTarget.X86_64Linux, StepCount.Off)
+    assert !export_is_trap_free_leaf(fan64, mut memo64.abi, [], ff64, LlvmTarget.X86_64Linux, StepCount.Off, false)
 }

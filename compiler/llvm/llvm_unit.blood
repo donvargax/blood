@@ -296,6 +296,7 @@ priv fn emit_unit_body_in(
     traps_init.strip_blame = mode is LocateMode.Strip
     e.out = ""; e.traps = move traps_init; e.glue = Vec.new(); e.glue_ops = Vec.new(); e.flags = flags
     e.bounds = if input.unchecked_bounds { BoundsPolicy.Unchecked } else { BoundsPolicy.Checked }
+    e.loop_checks = input.loop_checks
     let need_ns_f = fn_may_read_never_static(f)
     let need_ns_leaves = false
     if emit_leaves {
@@ -348,7 +349,7 @@ priv fn emit_unit_body_in(
         key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,
         linkage: if spec { .Internal } else { run_linkage },
         call_sites: if spec { 0 } else { input.internal_call_sites },
-        loop_checks: cpu_check_wanted(input.self_sym.unit_name, input.source),
+        loop_checks: input.loop_checks && cpu_check_wanted(input.self_sym.unit_name, input.source),
         source: input.source.clone(), decl_attrs: if spec { "" } else { run_decl_attrs },
         precomputed_cycles: cdec.cycles,
         clmul_override: if spec { .Direct } else { .Auto },

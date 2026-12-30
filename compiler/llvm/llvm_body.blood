@@ -681,6 +681,8 @@ pub struct Emit {
     priv glue_ops: Vec<std.Flags8<TypeGlueOp>> = Vec.new()
     flags: HeadFlags
     bounds: BoundsPolicy
+    /// The unit's `loop_checks`, for export wrappers, which see no `UnitInput`.
+    loop_checks: bool = false
 }
 
 /// Take the unit's glue ids for one function's walk and leave an empty list: the walk then

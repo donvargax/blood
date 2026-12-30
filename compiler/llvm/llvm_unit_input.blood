@@ -85,6 +85,17 @@ pub fn unit_emitter_id_sanitizer(base: UnitEmitterId, sanitizer: Sanitizer) -> U
     UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
 }
 
+/// Isolate shard/unit keys of `--loop-checks` builds. The emit workers read the setting back from
+/// here ([[unit_emitter_loop_checks]]), so checked code and its cache keys cannot disagree.
+pub fn unit_emitter_id_loop_checks(base: UnitEmitterId, loop_checks: bool) -> UnitEmitterId {
+    if !loop_checks || unit_emitter_loop_checks(base) { return base.clone() }
+    let flags: str = if base.tool_flags.len() == 0 { "loop-checks" } else { "${base.tool_flags};loop-checks" }
+    UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
+}
+
+/// Whether `id` belongs to a `--loop-checks` build.
+pub fn unit_emitter_loop_checks(id: UnitEmitterId) -> bool { id.tool_flags.split(";").contains("loop-checks") }
+
 pub fn unit_blob_key(domain: str, emitter: UnitEmitterId, text: str) -> DefHash { derive_key(domain, emitter, text) }
 
 /// `ignore_site`: `@__blood_rt_trap` reports every trap at `@.rt_site` and never reads its `site`

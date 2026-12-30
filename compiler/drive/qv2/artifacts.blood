@@ -844,11 +844,11 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, loop_checks, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
     let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
-    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt }
+    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt, loop_checks }
     let purpose: blood.drive_core.EmitPurpose = if dev { .Dev } else { .Release }
     // Preflight both cold builds and warm link-only rebuilds before IR emission, object receipts,
     // or `wasm-ld` so a Clang lacking the `wasm32` backend is blamed up front.
@@ -1684,7 +1684,7 @@ fn qv2_artifacts(
         let backing_objs: Option<str> = if cold_oracle { .None } else { qv2_std_backing_objs_dir(env.lib.dir) }
         let std_archive: Option<blood.emit.StdArchiveRef> = if !blood.emit.emit_receipt_oracle(cold_oracle)
             && env.lib.k2
-            && env.cmd is .Build { kind: .Executable, symbols: false, strip_blame: false, sanitizer, rt_prefix, .. }
+            && env.cmd is .Build { kind: .Executable, symbols: false, strip_blame: false, loop_checks: false, sanitizer, rt_prefix, .. }
             && env.source_request is .Traps
             && !sanitizer.is_enabled()
             && rt_prefix == ""

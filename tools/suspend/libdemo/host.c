@@ -77,9 +77,15 @@ static int run_export(void *lib, const char *name, uint64_t expected, int pauses
   return !ok;
 }
 
-// Sets this thread's loop-check flag, so the first check refuses the call. The
-// check clears the flag, and the next call has to answer.
-static int run_over_budget(void *lib, const char *name) {
+// What the library was built by: stock Blood, or the fork without or with
+// --loop-checks.
+typedef enum { STOCK, UNCHECKED, CHECKED } Build;
+
+// Sets this thread's loop-check flag. With checks, the first one refuses the call,
+// clears the flag, and the next call has to answer. Without, nothing reads the
+// flag: the call answers and leaves it set.
+static int run_over_budget(void *lib, const char *name, uint64_t expected,
+                           Build build) {
   uint64_t (*run)(uint64_t) = (uint64_t (*)(uint64_t))dlsym(lib, name);
   int32_t (*trapped)(void) = (int32_t (*)(void))dlsym(lib, "blood_cdylib_last_trap");
   uint64_t *(*flag)(void) = (uint64_t *(*)(void))dlsym(lib, "blood_cpu_flag_addr");
@@ -90,13 +96,19 @@ static int run_over_budget(void *lib, const char *name) {
   uint64_t refused = run(10);
   int first = trapped() != 0;
   uint64_t value = run(10);
-  int ok = first && refused == 0 && !trapped() && value == 45 && !call.machine;
-  printf("%s trapped=%d then value=%" PRIu64 " %s\n", name, first, value,
-         ok ? "ok" : "failed");
+  int ok = !trapped() && value == expected && !call.machine;
+  if (build == CHECKED)
+    ok = ok && first && refused == 0 && *flag() == 0;
+  else
+    ok = ok && !first && refused == expected && *flag() == 1;
+  *flag() = 0;
+  printf("%s checks=%d trapped=%d then value=%" PRIu64 " %s\n", name,
+         build == CHECKED, first, value, ok ? "ok" : "failed");
   return !ok;
 }
 
-static int exercise(void *lib, int plain) {
+static int exercise(void *lib, Build build) {
+  int plain = build == STOCK;
   int failed = run_export(lib, "app_repeat", 42, 2, plain);
   failed |= run_export(lib, "app_sleep", 10, 1, plain);
   failed |= run_export(lib, "app_flag", 10, 1, plain);
@@ -104,16 +116,17 @@ static int exercise(void *lib, int plain) {
   failed |= run_export(lib, "app_notify", 10, 1, plain);
   failed |= run_export(lib, "app_fail", 0, 1, plain);
   failed |= run_export(lib, "app_wait", 20, 1, plain);
-  if (!plain) { // stock Blood has no loop checks
-    failed |= run_over_budget(lib, "app_count");
-    failed |= run_over_budget(lib, "app_count_nested");
+  if (!plain) { // stock Blood has no blood_cpu_flag_addr
+    failed |= run_over_budget(lib, "app_count", 45, build);
+    failed |= run_over_budget(lib, "app_count_nested", 45, build);
+    failed |= run_over_budget(lib, "app_count_std", 14, build);
   }
   return failed;
 }
 
 int main(int argc, char **argv) {
   if (argc != 2 && argc != 3) {
-    fprintf(stderr, "usage: host LIBRARY [CASE|--plain]\n");
+    fprintf(stderr, "usage: host LIBRARY [CASE|--plain|--checked]\n");
     return 2;
   }
   void *library = dlopen(argv[1], RTLD_NOW);
@@ -121,7 +134,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s\n", dlerror());
     return 1;
   }
-  if (argc == 3 && strcmp(argv[2], "--plain")) {
+  Build build = UNCHECKED;
+  if (argc == 3 && !strcmp(argv[2], "--plain"))
+    build = STOCK;
+  if (argc == 3 && !strcmp(argv[2], "--checked"))
+    build = CHECKED;
+  if (argc == 3 && build == UNCHECKED) {
     uint8_t (*run)(const char *, uint64_t) = dlsym(library, "wait_case");
     int32_t (*trapped)(void) = dlsym(library, "blood_cdylib_last_trap");
     const char *(*message)(void) = dlsym(library, "blood_last_trap_msg");
@@ -138,14 +156,14 @@ int main(int argc, char **argv) {
   }
   uint64_t (*wait)(uint64_t) = (uint64_t (*)(uint64_t))dlsym(library, "app_wait");
   int32_t (*paused)(void) = (int32_t (*)(void))dlsym(library, "blood_sm_path");
-  if (argc == 3 && wait) {
+  if (build == STOCK && wait) {
     Call plain = {0};
     current = &plain;
     uint64_t start = now_ms();
     if (wait(300) != 600 || plain.machine || wait(100) != 200 || plain.machine)
       return 1;
     printf("two synchronous calls finished after %" PRIu64 " ms\n", now_ms() - start);
-    return exercise(library, 1);
+    return exercise(library, STOCK);
   }
   if (!wait || !paused || paused() != 1) {
     fprintf(stderr, "the library was not built as a state machine\n");
@@ -178,5 +196,5 @@ int main(int argc, char **argv) {
     if (first < 0)
       first = i;
   }
-  return first != 1 || exercise(library, 0);
+  return first != 1 || exercise(library, build);
 }

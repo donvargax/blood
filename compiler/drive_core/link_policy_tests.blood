@@ -1561,6 +1561,7 @@ test "lto_mode_for_override and pgo_mode_or_env beat env vars and cdylib default
         assert build_knobs_any(BuildKnobs { opt: .Some(OptLevel.O2) })
         assert build_knobs_any(BuildKnobs { opt: .Some(OptLevel.Os) })
         assert build_knobs_any(BuildKnobs { opt: .Some(OptLevel.Oz) })
+        assert build_knobs_any(BuildKnobs { loop_checks: true })
     }
 }
 

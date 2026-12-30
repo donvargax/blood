@@ -5,7 +5,8 @@
 ///     suspend cases SECONDS                test programs and libraries with a timeout per case
 ///     suspend demo                         fetch Myaku's demo and build it, stock and with the fork
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
-///     suspend libdemo                      build a library whose wait pauses, and run its host
+///     suspend libdemo                      build a library whose wait pauses, with and without
+///                                          --loop-checks, and run its host
 /// ci.blood adds `suite` and `live`, release.blood adds `release`.
 namespace suspend
 
@@ -131,7 +132,18 @@ priv fn build(dir: str, entry: str, out: str) needs { std.sys.Process, std.sys.S
 
 // ---------------------------------------------------------------- libdemo
 
-/// Feed both versions of libdemo/app to the same single-threaded host.
+/// One `libdemo` build: the compiler, the library's name, what the host is told it got, and the
+/// compiler's extra flag.
+priv struct Arm {
+    priv compiler: str
+    priv name: str
+    priv host: str = ""
+    priv flag: str = ""
+}
+
+/// Feed libdemo/app, built by stock and by the fork, to the same single-threaded host. The fork's
+/// three builds share one cache and database, so that a build with `--loop-checks` and the one
+/// after it would show code reused across the two settings.
 priv fn libdemo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
     let b = "$here/build"
@@ -139,20 +151,52 @@ priv fn libdemo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { s
     let tmp = scratch()?
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
     must(["clang", "-O2", "-rdynamic", "-o", "$b/libdemo/host", "$here/tools/suspend/libdemo/host.c", "-ldl"], here)?
-    for arm in ["stock", "fork"] {
-        let so = "$b/libdemo/app-$arm.so"
-        must([
-            "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$b/$arm/blood", "--db", "$tmp/db-$arm",
+    let arms: Vec<Arm> = [
+        Arm { compiler: "stock", name: "stock", host: "--plain" },
+        Arm { compiler: "fork", name: "fork" },
+        Arm { compiler: "fork", name: "fork-checks", host: "--checked", flag: "--loop-checks" },
+        Arm { compiler: "fork", name: "fork-after-checks" },
+    ]
+    for arm in arms {
+        let so = "$b/libdemo/app-${arm.name}.so"
+        let build: Vec<str> = [
+            "env", "BLOOD_CACHE_DIR=$tmp/cache-${arm.compiler}", "$b/${arm.compiler}/blood", "--db", "$tmp/db-${arm.compiler}",
             "build", "--release", "--emit", "cdylib", "libdemo", "-o", so.clone(),
-        ], "$here/tools/suspend/libdemo/app")?
+        ]
+        if arm.flag != "" { build.push(arm.flag.clone()) }
+        must(build, "$here/tools/suspend/libdemo/app")?
         for width in ["1", "default"] {
             let args: Vec<str> = ["env", "-u", "BLOOD_THREADS"]
             if width != "default" { args.push("BLOOD_THREADS=$width") }
             args.push("$b/libdemo/host")
             args.push(so.clone())
-            if arm == "stock" { args.push("--plain") }
-            say("libdemo $arm width=$width")?
+            if arm.host != "" { args.push(arm.host.clone()) }
+            say("libdemo ${arm.name} width=$width")?
             must(args, here)?
+        }
+    }
+    prebuilt_std(tmp.clone())?
+}
+
+/// An executable links the standard library the std store built without loop checks. `loopless` has
+/// no loop of its own, so with `--loop-checks` a check in it can only come from a standard library
+/// compiled for that build, and without the flag there is none.
+priv fn prebuilt_std(tmp: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let flags = ["", "--loop-checks", ""]
+    for i in 0..flags.len() {
+        let out = "$tmp/loopless-$i"
+        let build: Vec<str> = [
+            "env", "BLOOD_CACHE_DIR=$tmp/cache-fork", "BLOOD_KEEP_SYMS=1", "$here/build/fork/blood", "--db", "$tmp/db-loopless",
+            "build", "--release", "loopless.main", "-o", out.clone(),
+        ]
+        if flags[i] != "" { build.push(flags[i].clone()) }
+        must(build, "$here/tools/suspend/libdemo/loopless")?
+        must([out.clone()], here)?
+        let checked = output(["nm", out.clone()])?.contains("__blood_cpu_flag")
+        say("loopless flags=[${flags[i]}] loop checks in the executable: $checked")?
+        if checked != (flags[i] != "") {
+            fail Failed { what: "loopless built with [${flags[i]}]: loop checks present is $checked" }
         }
     }
 }

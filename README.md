@@ -51,7 +51,7 @@ Why the fork is built this way, what was not chosen and what that costs:
 
 - [Waiting tasks are state machines made by Blood's compiler](docs/suspend-decisions/waiting-tasks.md)
 - [The host resumes a library's paused calls](docs/suspend-decisions/libraries.md)
-- [Loop checks are compiled in, and a set flag refuses the call](docs/suspend-decisions/loop-checks.md)
+- [Loop checks are off unless a build asks for them](docs/suspend-decisions/loop-checks.md)
 
 Narrower choices are explained where the code makes them, such as
 [why a runtime wait stays on its thread](std/rt/smwait.blood) and
@@ -85,7 +85,7 @@ ulimit -n "$(ulimit -Hn)"
 # build and exercise the executable and library wait cases on both compilers
 taskset -c 0-5,12-15 ./build/suspend cases 6
 
-# just the two overlapping calls in the local library host
+# the local library host alone, with and without --loop-checks
 ./build/suspend libdemo
 
 # a program of your own
@@ -203,10 +203,24 @@ that uses it and are not in this repository.
 
 ### Loop checks
 
-The compiler emits a check on loop back edges outside `std.rt`, `std.sync`,
-`std.tasks` and `std.sys`. An embedding host can set the thread's word through
-`blood_cpu_flag_addr`. Ordinary programs pay for the reads too. The compiler
-drops memory attributes for affected functions. The cost has not been measured.
+A build has no loop checks unless it asks for them:
+
+```sh
+# without checks, the default
+blood build --release --emit cdylib libdemo -o libdemo.so
+# with checks
+blood build --release --emit cdylib libdemo -o libdemo.so --loop-checks
+```
+
+`./build/suspend build` passes no flag; call `build/fork/blood build --loop-checks` for a program with
+checks. With the flag the compiler emits a check on loop back edges outside `std.rt`, `std.sync`,
+`std.tasks` and `std.sys`, in the standard library's code too, and drops memory attributes for affected
+functions. An embedding host sets the thread's word through `blood_cpu_flag_addr`; the next check refuses
+the call. A library built without the flag exports the same function, and setting the word does nothing.
+The flag works on `build` only, not on `run` or `test`, and not with `--emit ir`.
+
+The cost has not been measured. Fork builds from `7ce93f84` up to the commit that added the flag had
+checks in every build, so measurements of those compilers include them.
 
 ## What was run, and what does not work
 

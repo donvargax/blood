@@ -403,6 +403,7 @@ priv struct ExportTrapCtx {
     priv m: view BirModule
     priv leaves: view Vec<UnitLeaf>
     priv target: LlvmTarget
+    priv loop_checks: bool
 }
 
 priv struct ExportTrapState {
@@ -418,7 +419,7 @@ priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirF
     }
     if ((f.target_mask.to_u64() >> target_os_tag(cx.target).to_u64()) & 1u64) == 0u64 { return false }
     // A loop check traps, and no terminator or op below shows it.
-    if cpu_checked_body(f) { return false }
+    if cx.loop_checks && cpu_checked_body(f) { return false }
     if export_ty_needs_trap_guard(m, mut memo, f.return_type) { return false }
     for p in f.params { if export_ty_needs_trap_guard(m, mut memo, p.ty) { return false } }
     for s in f.slots { if export_ty_needs_trap_guard(m, mut memo, s.ty) { return false } }
@@ -459,18 +460,18 @@ priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirF
 /// ([[cpu_checked_body]]), reach no owning/unresolved types, and execute
 /// only non-trapping ops and terminators (with every bounds/place access proved under
 /// `BoundsPolicy.Checked`).
-priv fn export_is_trap_free_leaf(m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction, target: LlvmTarget, steps: StepCount) -> bool {
+priv fn export_is_trap_free_leaf(m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction, target: LlvmTarget, steps: StepCount, loop_checks: bool) -> bool {
     if !(steps is StepCount.Off) { return false }
     let st = ExportTrapState { active: [f.def] }
-    export_fn_is_trap_free_rec(ExportTrapCtx { m, leaves, target }, mut memo, f, mut st)
+    export_fn_is_trap_free_rec(ExportTrapCtx { m, leaves, target, loop_checks }, mut memo, f, mut st)
 }
 
-priv fn export_is_trap_free_leaf_opt(m: BirModule, mut memo: AbiMemo, leaves: Option<view Vec<UnitLeaf>>, f: BirFunction, target: LlvmTarget, steps: StepCount) -> bool {
+priv fn export_is_trap_free_leaf_opt(m: BirModule, mut memo: AbiMemo, leaves: Option<view Vec<UnitLeaf>>, f: BirFunction, target: LlvmTarget, steps: StepCount, loop_checks: bool) -> bool {
     match leaves {
-        Option.Some(ls) => export_is_trap_free_leaf(m, mut memo, ls, f, target, steps)
+        Option.Some(ls) => export_is_trap_free_leaf(m, mut memo, ls, f, target, steps, loop_checks)
         Option.None => {
             let no_leaves: Vec<UnitLeaf> = Vec.new()
-            export_is_trap_free_leaf(m, mut memo, no_leaves, f, target, steps)
+            export_is_trap_free_leaf(m, mut memo, no_leaves, f, target, steps, loop_checks)
         }
     }
 }
@@ -1283,7 +1284,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
                 && e.traps.trap_interns == trap_interns_before
                 && st.regions.len() <= 1u64
                 && export_plan_is_trap_free(m, mut e.memo.abi, target, plan)
-                && export_is_trap_free_leaf_opt(m, mut e.memo.abi, ctx.leaves, f, target, ctx.steps)
+                && export_is_trap_free_leaf_opt(m, mut e.memo.abi, ctx.leaves, f, target, ctx.steps, e.loop_checks)
             if trap_free {
                 push_trap_guard_reset_decl(mut e.traps, ctx.rt_mode)
                 export_trap_free_leaf(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })

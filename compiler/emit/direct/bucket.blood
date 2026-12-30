@@ -504,6 +504,7 @@ priv fn emit_direct_run_bucket_core(
                 if sanitizer.is_enabled() {
                     uin.sanitizer = sanitizer
                 }
+                uin.loop_checks = compiler.unit_emitter_loop_checks(ctx.emitter)
                 if !optimized {
                     uin.optimized = false
                 }

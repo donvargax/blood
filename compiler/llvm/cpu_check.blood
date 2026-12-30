@@ -1,4 +1,5 @@
-/// Loop checks: a compiled-in CPU budget for tenant code.
+/// Loop checks: a compiled-in CPU budget for tenant code, in programs built with
+/// `blood build --loop-checks` and in no others.
 ///
 /// At every loop back-edge the emitted code reads a per-thread word the embedding host sets when the
 /// running call is over its CPU budget, and raises the ordinary recoverable step-budget trap, which

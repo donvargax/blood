@@ -2594,6 +2594,15 @@ test "cli_parse: blood build --strip-blame parses on release builds and refuses 
     }
 }
 
+test "cli_parse: blood build --loop-checks is off unless given and refuses --emit-ir" {
+    assert pa(["build", "app.main"])?.cmd is Command.Build { loop_checks: false, .. }
+    assert pa(["build", "--loop-checks", "app.main"])?.cmd is Command.Build { loop_checks: true, .. }
+    assert try { let _ = pa(["build", "--emit-ir", "--loop-checks", "app.main", "-o", "/tmp/ir"])?; false } catch {
+        CliError.BadOperand { verb: "build", arg: "--loop-checks", refusal: true, .. } => true
+        _ => ?
+    }
+}
+
 test "cli_parse: blood build --no-fallback parses on dev builds and refuses default, --release, and --emit-ir" {
     assert !has_flag_token(verb_help("build"), "--no-fallback")
     assert !has_flag_token(cli_help_all(), "--no-fallback")

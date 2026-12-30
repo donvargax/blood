@@ -111,3 +111,7 @@ priv fn count(n: u64) -> u64 {
 /// The same, with the check one call below the export.
 @export("app_count_nested")
 pub fn app_count_nested(n: u64) -> u64 { count(n) }
+
+/// The loop is the standard library's: a needle of three bytes takes `std.text.count`'s own.
+@export("app_count_std")
+pub fn app_count_std(n: u64) -> u64 { std.text.count("abcabcabcabc", "abc") + n }
