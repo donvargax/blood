@@ -1,4 +1,4 @@
-# Loop checks are compiled in and end the call
+# Loop checks are compiled in, and a set flag raises a trap
 
 ## Problem
 
@@ -7,10 +7,11 @@ Nothing in the task loop preempts it.
 
 ## Decision
 
-The compiler puts a check on loop back edges in every build, outside the runtime's own code. The check
-does nothing until the host sets the thread's flag. A set flag ends the running call with the
-step-budget trap. [The README](../../README.md#loop-checks) says where checks go and how a host sets
-the flag.
+The compiler puts checks on loop back edges into the program, with no build switch.
+[The emitter](../../compiler/llvm/cpu_check.blood) holds the rule for which code gets none. A check does
+nothing until the host sets the thread's flag. A set flag raises the step-budget trap, which can refuse
+the running call or, as observed below, end the host process.
+[The README](../../README.md#loop-checks) says how a host sets the flag.
 
 ## Not chosen
 
@@ -25,10 +26,12 @@ the flag.
 - Programs that have no host pay for the check as well, and there is no build switch. The cost has not
   been settled by measurement.
 - C code between checks is not interrupted.
-- A trap skips the callers' `defer` and drops, so memory they own stays allocated. In a local trial on
-  the unmodified fork, four trapped calls that each held 16 MiB below the trap left about 64 MiB in use.
-- A trapped call is not always only a refused call. In a local trial on the unmodified fork, a loop
-  check that tripped in a simple one-loop export ended the host process with exit 101.
+- A trap is not always only a refused call. In a local trial on the unmodified fork, a loop check that
+  tripped in a simple one-loop export ended the host process with exit 101.
+- A trapped call may leave memory allocated. A separate trial on the unmodified fork used a failed
+  assertion, not a loop check, in calls that each held 16 MiB. After four calls with the assertion in the
+  function that owned the buffers, glibc held 12,640 bytes. With the assertion one call deeper, it held
+  67,123,136 bytes.
 
 ## Held by
 
