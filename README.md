@@ -259,13 +259,8 @@ and at 1 carrier.
 
 ### A real consumer: Vexxel
 
-[Vexxel](https://github.com/donvargax/vexxel) at `05cce6d6`, unchanged, against a development build of
-this compiler from just before `3c936610`. **It does not run.** Of 16 tagged scenarios, 15 tried to
-serve natively and all stopped at Vexxel's startup requirement for the plugin file
-`blood_suspend.so`; no native app served a request. Only the control with native serving disabled
-passed. Its shim also exports `blood_sm_vx_*` names that its own C++ pass used to connect to the
-`blood_vx_*` calls, and this compiler does not do that rewrite, nor implement its request and
-cancellation protocol.
+[Vexxel](https://github.com/donvargax/vexxel) 0.5.0 uses this fork at `467d0cdb` for native apps,
+with LLVM 23. Stock Blood builds its server.
 
 ## Speed
 
