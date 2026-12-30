@@ -698,7 +698,11 @@ test "the carrier frame table survives a park and honors the no-cache setting" {
         scope {
             let child = fork {
                 let table = tls_get(TLS_SM_FRAMES)
-                let _ = try std.tasks.sleep(std.time.millis(1))
+                let task = tls_get(TLS_SM_TASK)
+                assert task != 0
+                // An already due timer forces a round trip through the carrier.
+                sm_wait_fds(0, 0, monotonic_ns())
+                assert sm_timer_wake(task)
                 (table, tls_get(TLS_SM_FRAMES), rt_nocache_enabled())
             }
             child.join_ok()
