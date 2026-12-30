@@ -62,6 +62,18 @@ priv fn sm_wait_fds(fds: u64, n: u64, due: u64) {
     sm_suspend()
 }
 
+/// Linux can silently remove a closed descriptor from epoll. Even ppoll on another thread
+/// need not wake on close. Bound the gap between probes for callers that always retry the
+/// original operation. Keep their absolute timeout across probes. An idle wait then costs
+/// four extra probes a second and a busy carrier can postpone the next one.
+priv const SM_RECHECK_NS: u64 = 250_000_000
+
+priv fn sm_wait_ready(at: u64, n: u64, due: u64) {
+    if n == 1 { rt_store_u64(tls_get(TLS_SM_TASK), T_EPOLL, SM_MAY_ARM) }
+    let probe = monotonic_ns().saturating_add(SM_RECHECK_NS)
+    sm_wait_fds(at, n, if due == 0 || probe < due { probe } else { due })
+}
+
 /// A zero-time poll both preserves native errors and fills the caller's
 /// revents. A second waiter may drain a descriptor before this task resumes.
 @overflow(wrap)
@@ -70,7 +82,7 @@ priv fn sm_poll(fds: u64, n: u64, ms: i32) -> i32 {
     loop {
         let found = provide { SmSys } { SmSys.poll(fds, n, 0) }
         if found != 0 || ms == 0 || (due != 0 && monotonic_ns() >= due) { return found }
-        sm_wait_fds(fds, n, due)
+        if n == 0 { sm_wait_fds(fds, n, due) } else { sm_wait_ready(fds, n, due) }
     }
 }
 
@@ -92,7 +104,7 @@ priv fn sm_socket(op: u64, fd: i32, bytes: u64, len: u64, flags: i32) -> i64 {
         let status = provide { SmSys } { SmSys.get_flags(fd, SM_GETFL) }
         if status < 0 || (status & SM_NONBLOCK) != 0 { return result }
         rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (events << 32))
-        sm_wait_fds(t + T_SOCKET, 1, 0)
+        sm_wait_ready(t + T_SOCKET, 1, 0)
     }
 }
 
@@ -115,6 +127,107 @@ pub fn sm_wait_readable(fd: i32, due: u64) {
     let t = tls_get(TLS_SM_TASK)
     rt_store_u64(t, T_SOCKET, fd.to_u32().to_u64() | (SM_READ << 32))
     sm_wait_fds(t + T_SOCKET, 1, due)
+}
+
+priv const SM_MAY_ARM: u64 = 1
+priv const SM_ARMED: u64 = 2
+/// Events taken from the epoll set in one turn. What is left keeps the set readable for the next.
+priv const SM_EVENTS: u64 = 256
+
+/// The word that names the task waiting for `fd` in this carrier's epoll set, 0 for none. Doubles
+/// the table as far as the descriptors go.
+@overflow(wrap)
+priv fn sm_slot(c: u64, fd: u64) -> u64 {
+    let n = rt_load_u64(c, C_NSLOTS)
+    let old = rt_load_u64(c, C_SLOTS)
+    if fd < n { return old + fd * 8 }
+    let more = if fd >= 2 * n { fd + 1 } else { 2 * n }
+    let slots = sm_zeroed(more * 8)
+    if old != 0 {
+        rt_memcpy(slots, 0, old, 0, n * 8)
+        rt_free(old)
+    }
+    rt_store_u64(c, C_SLOTS, slots)
+    rt_store_u64(c, C_NSLOTS, more)
+    slots + fd * 8
+}
+
+/// Puts a wait on one descriptor in the epoll set. An event names the descriptor because
+/// a registration can outlive its wait when the descriptor was duplicated and closed.
+/// The poll vector keeps every other wait: several
+/// descriptors, a second task on the same one, and files that epoll refuses.
+@overflow(wrap)
+priv fn sm_arm(c: u64, t: u64) -> bool {
+    if rt_load_u64(t, T_EPOLL) != SM_MAY_ARM { return false }
+    rt_store_u64(t, T_EPOLL, 0)
+    let word = rt_load_u64(rt_load_u64(t, T_FDS), 0)
+    let fd = word.to_u32()
+    // poll skips a negative descriptor.
+    if fd >= 0x8000_0000u32 { return false }
+    let slot = sm_slot(c, fd.to_u64())
+    if rt_load_u64(slot, 0) != 0 { return false }
+    // The poll bits and the epoll bits are the same.
+    let events = (word >> 32).to_u16().to_u32() | std.os.EPOLLONESHOT
+    let entry = std.os.ep_entry_for(std.os.host_cpu(), events, fd.to_u64())
+    let ep = rt_load_u64(c, C_EPOLL).to_u32().to_i32()
+    provide { std.os.EpollSys } {
+        // A descriptor stays in the set after its first wait.
+        if std.os.ep_ctl(ep, std.os.EPOLL_CTL_MOD, fd.to_i32(), entry) != 0
+            && std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd.to_i32(), entry) != 0 { return false }
+    }
+    rt_store_u64(slot, 0, t)
+    rt_store_u64(t, T_SOCKET, fd.to_u64())
+    rt_store_u64(t, T_NFDS, 0)
+    rt_store_u64(t, T_EPOLL, SM_ARMED)
+    true
+}
+
+priv fn sm_disarm(c: u64, t: u64) {
+    rt_store_u64(sm_slot(c, rt_load_u64(t, T_SOCKET)), 0, 0)
+    rt_store_u64(t, T_EPOLL, 0)
+}
+
+/// Adds an eventfd of the scheduler to a carrier's set. No task waits for it, so its slot stays empty.
+priv fn sm_add_eventfd(c: u64, fd: u64) -> bool {
+    let ep = rt_load_u64(c, C_EPOLL).to_u32().to_i32()
+    let entry = std.os.ep_entry_for(std.os.host_cpu(), std.os.EPOLLIN, fd)
+    provide { std.os.EpollSys } { std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd.to_i32(), entry) == 0 }
+}
+
+/// With nothing in the poll vector one call waits and collects. False on a kernel before 5.11, or a
+/// sandbox, without `epoll_pwait2`: the poll vector then holds the epoll set alone.
+@overflow(wrap)
+priv fn sm_wait_events(c: u64, left: Option<u64>) -> bool {
+    if rt_load_u64(c, C_NO_PWAIT2) != 0 { return false }
+    let got = provide { SmSys } {
+        SmSys.epoll_pwait2(std.os.SYS_EPOLL_PWAIT2, rt_load_u64(c, C_EPOLL), rt_load_u64(c, C_EVENTS), SM_EVENTS,
+            std.sys.poll_timespec(left), 0, std.os.LINUX_SIGSET_BYTES.to_u64())
+    }
+    if got < 0 && std.sys.is_pwait2_unsupported(rt_posix_errno(0)) {
+        rt_store_u64(c, C_NO_PWAIT2, 1)
+        return false
+    }
+    sm_deliver(c, got)
+    true
+}
+
+/// Resumes the tasks named by the first `got` events of the carrier's buffer.
+@overflow(wrap)
+priv fn sm_deliver(c: u64, got: i64) {
+    if got <= 0 { return }
+    let events = rt_load_u64(c, C_EVENTS)
+    let wake = rt_load_u64(c, C_WAKE)
+    let shape = std.os.epoll_layout(std.os.host_cpu())
+    for i in 0..got.to_u64() {
+        // `data` holds a descriptor, all of it in the low word.
+        let fd = atomic_load_at<u32>(events + (i * shape.stride + shape.data_at) * 4, .Relaxed).to_u64()
+        if fd == wake {
+            let _ = provide { SmSys } { SmSys.read(wake.to_i32(), c + C_COUNT, 8) }
+            continue
+        }
+        let t = rt_load_u64(sm_slot(c, fd), 0)
+        if t != 0 { sm_wake(c, t) }
+    }
 }
 
 /// Each input array lives in its sleeping caller's stable frame. The carrier
@@ -162,32 +275,32 @@ priv fn sm_any_event(fds: u64, at: u64, n: u64) -> bool {
     false
 }
 
+priv fn sm_time_left(due: u64) -> Option<u64> {
+    if due == 0 { .None } else { .Some(due.saturating_sub(monotonic_ns())) }
+}
+
 @overflow(wrap)
 priv fn sm_poll_carrier(c: u64, due: u64) {
-    let wake = rt_load_u64(c, C_WAKE)
-    let n = rt_load_u64(c, C_NFDS) + 2
-    let fds = sm_poll_buffer(c, n)
-    rt_store_u64(fds, 0, wake | (SM_READ << 32))
-    rt_store_u64(fds, 8, rt_load_u64(sm_state(), SM_JOBS) | (SM_READ << 32))
     let head = rt_load_u64(c, C_WATCH)
+    if head == 0 && sm_wait_events(c, sm_time_left(due)) { return }
+    let n = rt_load_u64(c, C_NFDS) + 1
+    let fds = sm_poll_buffer(c, n)
+    rt_store_u64(fds, 0, rt_load_u64(c, C_EPOLL) | (SM_READ << 32))
     let t = head
-    let at = 16u64
+    let at = 8u64
     while t != 0 {
         let bytes = rt_load_u64(t, T_NFDS) * 8
         rt_memcpy(fds, at, rt_load_u64(t, T_FDS), 0, bytes)
         at += bytes
         t = rt_load_u64(t, T_NEXT)
     }
-    // Building the descriptor vector takes part of the remaining time.
-    let timeout: Option<u64> = if due == 0 { .None } else { .Some(due.saturating_sub(monotonic_ns())) }
-    let ready = provide { SmSys } { SmSys.ppoll(fds, n, std.sys.poll_timespec(timeout), 0) }
+    // Building the vector and trying epoll_pwait2 both spend part of the remaining time.
+    let ready = provide { SmSys } { SmSys.ppoll(fds, n, std.sys.poll_timespec(sm_time_left(due)), 0) }
     if ready == 0 { return }
     // The combined vector can exceed the kernel's per-call descriptor
     // limit even when each individual poll is valid. Probe each separately.
-    if ready < 0 || rt_load_u64(fds, 0) >> 48 != 0 {
-        let _ = provide { SmSys } { SmSys.read(wake.to_u32().to_i32(), c + C_COUNT, 8) }
-    }
-    at = 16
+    let armed = ready < 0 || rt_load_u64(fds, 0) >> 48 != 0
+    at = 8
     t = head
     while t != 0 {
         let next = rt_load_u64(t, T_NEXT)
@@ -198,5 +311,10 @@ priv fn sm_poll_carrier(c: u64, due: u64) {
         if fired { sm_wake(c, t) }
         at += count * 8
         t = next
+    }
+    if armed {
+        let ep = rt_load_u64(c, C_EPOLL).to_u32().to_i32()
+        let got = provide { SmSys } { SmSys.epoll_wait(ep, rt_load_u64(c, C_EVENTS), SM_EVENTS.to_i32(), 0) }
+        sm_deliver(c, got.to_i64())
     }
 }

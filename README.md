@@ -21,6 +21,19 @@ write and the fallback sleep for a native wait stay on the calling thread. They 
 their callers resumable. A contended runtime lock or a blocked diagnostic descriptor can delay
 every task on that carrier. A program's `std.sync.Mutex` still parks a waiting task.
 
+One descriptor per wait can use the carrier's epoll set. Multi-descriptor polls, a second
+waiter on the same descriptor and files that epoll refuses share a `ppoll` vector. With no
+vector entries the loop uses `epoll_pwait2`, falling back to `ppoll` on the set itself if
+unavailable. A wake makes the task retry its own operation, so an old event cannot by
+itself report a new descriptor ready.
+
+Linux can silently drop a closed descriptor from epoll. A parked `poll` with descriptors
+and a parked `recv` or `send` recheck at most 250 ms of idle time apart, even for an
+infinite wait. A still-closed descriptor yields `POLLNVAL` on the next poll probe. The
+original finite deadline stays in force. An occupied carrier can delay a probe, and a
+number already reused by the time of the probe refers to the new file. Synchronize close
+and reuse when that distinction matters.
+
 ## Run it
 
 Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`),
@@ -226,6 +239,12 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   yields and tries again.
 - A blocking call handled for a task takes at most 6 arguments; one with more runs on the carrier.
 - Wait addresses are hashed into 256 lists. Each carrier's timer list starts at 256 and doubles.
+- One extra epoll descriptor per carrier. Failure to create it or register the wake descriptors
+  exits 70. A turn collects up to 256 events. More stay ready for later turns. The descriptor
+  table grows to the larger of twice its prior capacity and the descriptor number plus one.
+  It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
+  takes 192 bytes and each task record 264 bytes. Long idle descriptor waits can cost four
+  extra probes a second.
 - The loop exits with status 70 when it cannot go on (for example no memory or no thread).
 - `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
   waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.

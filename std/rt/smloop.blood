@@ -24,12 +24,17 @@ priv const SM_QUEUED: u64 = 32u64
 priv const SM_FIRST_LINE: u64 = 40u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
-priv const C_STRIDE: u64 = 128u64;
+priv const C_STRIDE: u64 = 192u64;
 priv const C_WATCH: u64 = 0u64
 priv const C_NFDS: u64 = 88u64
 priv const C_FDS: u64 = 96u64
 priv const C_CAP: u64 = 104u64
 priv const C_COUNT: u64 = 112u64
+priv const C_EPOLL: u64 = 128u64
+priv const C_SLOTS: u64 = 136u64
+priv const C_NSLOTS: u64 = 144u64
+priv const C_EVENTS: u64 = 152u64
+priv const C_NO_PWAIT2: u64 = 160u64
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
 priv const C_READY: u64 = 72u64;
@@ -71,13 +76,17 @@ priv const T_PENDING_DROP: u64 = 224
 priv const T_UNWIND_BOX: u64 = 232
 priv const T_CLEANUP: u64 = 240
 priv const T_READER_NEXT: u64 = 248
-priv const T_BYTES: u64 = 256
+/// 1 when the wait may end early because its task looks again, 2 once it is in the epoll set.
+priv const T_EPOLL: u64 = 256
+priv const T_BYTES: u64 = 264
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
     fn eventfd(initval: u32, flags: i32) -> i32 = "eventfd";
     fn eventfd_write(fd: i32, value: u64) -> i32 = "eventfd_write"
+    fn epoll_create1(flags: i32) -> i32 = "epoll_create1"
     fn epoll_wait(fd: i32, events: u64, n: i32, ms: i32) -> i32 = "epoll_wait"
+    fn epoll_pwait2(nr: i64, ...fd: u64, events: u64, n: u64, timeout: Option<std.os.Timespec>, mask: u64, bytes: u64) -> i64 = "syscall"
     fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll"
     fn ppoll(fds: u64, n: u64, timeout: Option<std.os.Timespec>, mask: u64) -> i32 = "ppoll"
     fn recv(fd: i32, bytes: u64, len: u64, flags: i32) -> i64 = "recv"
@@ -362,12 +371,13 @@ priv fn sm_run(c: u64, t: u64) {
         rt_free(t)
         return
     }
-    if rt_load_u64(t, T_NFDS) != 0 { sm_watch(c, t) }
+    if rt_load_u64(t, T_NFDS) != 0 && !sm_arm(c, t) { sm_watch(c, t) }
     if sm_due(t) != 0 { sm_heap_add(c, t) }
 }
 
 priv fn sm_wake(c: u64, t: u64) {
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
+    if rt_load_u64(t, T_EPOLL) != 0 { sm_disarm(c, t) }
     if rt_load_u64(t, T_NFDS) != 0 { sm_unwatch(c, t) }
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
@@ -450,6 +460,11 @@ priv fn sm_boot(state: u64) -> u64 {
             let wake = SmSys.eventfd(0u32, 0o2004000i32)
             if wake < 0i32 { sm_fail(7u64) }
             rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
+            let ep = SmSys.epoll_create1(std.os.EPOLL_CLOEXEC)
+            if ep < 0i32 { sm_fail(8u64) }
+            rt_store_u64(c, C_EPOLL, ep.to_u32().to_u64())
+            rt_store_u64(c, C_EVENTS, sm_zeroed(SM_EVENTS * std.mem.size_of<std.os.EpollEntry>()))
+            if !sm_add_eventfd(c, rt_load_u64(c, C_WAKE)) || !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
         }
     }
     let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
