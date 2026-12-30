@@ -6,6 +6,7 @@
 ///     suspend demo                         fetch Myaku's demo and build it, stock and with the fork
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
 ///     suspend libdemo                      build a library whose wait pauses, and run its host
+/// ci.blood adds `suite` and `live`.
 namespace suspend
 
 priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
@@ -178,6 +179,11 @@ priv fn demo() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.
     must(["cp", "-r", "$b/myaku/demo", "$tmp/demo-suspend"], here.clone())?
     must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/stock/blood", "build", "--release", "webserver.main", "-o", "$b/bin/webserver-stock"], "$tmp/demo-stock")?
     build("$tmp/demo-suspend", "webserver.main", "$b/bin/webserver-suspend")?
+    // An earlier image of the fork, unpacked into build/previous, is a third arm.
+    if std.sys.Fs.exists("$b/previous/blood")? {
+        must(["cp", "-r", "$b/myaku/demo", "$tmp/demo-previous"], here.clone())?
+        must(["env", "BLOOD_CACHE_DIR=$tmp/cache-previous", "$b/previous/blood", "--db", "$tmp/db-previous", "build", "--release", "webserver.main", "-o", "$b/bin/webserver-previous"], "$tmp/demo-previous")?
+    }
     must(["rm", "-rf", tmp.clone()], here.clone())?
     must(["sha256sum", "$b/fork/blood", "$b/bin/load", "$b/bin/webserver-stock", "$b/bin/webserver-suspend"], here)?
 }
@@ -283,7 +289,11 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
         }
     }
     for run in 1..=runs {
-        for arm in words("stock suspend") {
+        // Even runs go the other way round, so that no arm is always first.
+        let order = if std.sys.Fs.exists("build/bin/webserver-previous")? { "stock previous suspend" } else { "stock suspend" }
+        let arms = words(order)
+        for i in 0..arms.len() {
+            let arm = if run % 2 == 1 { arms[i].clone() } else { arms[arms.len() - 1 - i].clone() }
             let line = measure(arm.clone(), clients.clone(), seconds.clone(), run)?
             say(line.clone())?
             all.push("$line\n")
@@ -295,12 +305,12 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
 // ----------------------------------------------------------------
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS")
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live")
     2
 }
 
 priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow, Failed } {
+    fails { std.sys.IoError, std.os.Errno, std.json.Bad, std.Malformed, std.Overflow, Failed } {
     let args = std.os.args()
     let verb = if args.is_empty() { "" } else { args[0].clone() }
     if verb == "setup" && args.len() == 1 {
@@ -315,6 +325,10 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         demo()?
     } else if verb == "compare" && args.len() == 4 {
         compare(args[1].clone(), args[2].clone(), std.num.parse_u64(args[3])?)?
+    } else if verb == "suite" && args.len() == 2 {
+        suite(args[1].clone())?
+    } else if verb == "live" && args.len() == 1 {
+        live()?
     } else {
         return usage()
     }
@@ -331,6 +345,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         },
         std.os.Errno { .. } => {
             std.sys.Stdio.eprintln("suspend: a system call failed")
+            1
+        },
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("suspend: the test report is not the JSON expected")
             1
         },
         std.Malformed { .. } => usage(),

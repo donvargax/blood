@@ -1,29 +1,251 @@
 name: suspend image
 
-# Publishes the image tools/suspend/Dockerfile describes, tagged with the full id of the commit.
+# Builds the image tools/suspend/Dockerfile describes, checks it, and publishes it tagged with the
+# full id of the commit.
+#
+# Each job name says what its failure does:
+#   [blocks]  `publish` needs it, so a failure means no image for this commit.
+#   [reports] a failure shows on the job and nowhere else: `continue-on-error`, nothing needs it.
+# To change one, move it into or out of `publish.needs` and change `continue-on-error` and the name.
+#
+# A manual run (workflow_dispatch) never pushes an image. Its `fail` input makes one check fail on
+# purpose, to show that a blocking check skips `publish` and a reporting one does not.
 
 on:
   push:
     branches: [suspend]
+  workflow_dispatch:
+    inputs:
+      fail:
+        description: Check to fail on purpose
+        type: choice
+        default: none
+        options: [none, check, runtime, cases, live, offline, library-suite, compiler-suite, speed]
 
 permissions:
   contents: read
-  packages: write
+
+env:
+  IMAGE: ghcr.io/donvargax/blood-suspend:${{ github.sha }}
+  BLOOD_CACHE_DIR: /home/runner/work/_temp/blood-cache
 
 jobs:
-  publish:
+  build:
+    name: build [blocks]
     runs-on: ubuntu-latest
-    env:
-      IMAGE: ghcr.io/donvargax/blood-suspend:${{ github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build
         run: docker build -f tools/suspend/Dockerfile --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Save
+        shell: bash
+        run: docker save "$IMAGE" | zstd -o "$RUNNER_TEMP/image.tar.zst"
+      # The checks and `publish` use this image, so what is pushed is what was checked.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar.zst
+
+  check:
+    name: check std and compiler [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: blood check std/ compiler/
+        run: build/fork/blood --db "$RUNNER_TEMP/db" check std/ compiler/
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  runtime:
+    name: runtime tests [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_THREADS: 1
+      BLOOD_STD_STORE: 0
+      BLOOD_NO_VERDICT_CACHE: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Carrier and slab tests
+        run: build/fork/blood --db "$RUNNER_TEMP/db" test --timeout 10 std/rt/smloop_tests.blood std/rt/slab_tests.blood
+      - name: The same, scrubbed and uncached
+        env:
+          BLOOD_RT_NOCACHE: 1
+          BLOOD_RT_SCRUB: 1
+        run: build/fork/blood --db "$RUNNER_TEMP/db" test --timeout 10 std/rt/smloop_tests.blood std/rt/slab_tests.blood
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  cases:
+    name: wait cases [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Wait cases, programs and libraries
+        run: ./build/suspend cases 6
+      - name: The same, scrubbed and uncached
+        env:
+          BLOOD_RT_NOCACHE: 1
+          BLOOD_RT_SCRUB: 1
+        run: ./build/suspend cases 6
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  live:
+    name: live edit, native and Wasm [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Edit a program in the server and run it
+        run: ./build/suspend live
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  offline:
+    name: offline crypto and TLS app [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+      - name: Load the image
+        shell: bash
+        run: zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
+      - name: Build and run the app with no network
+        run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/suspend/offline
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  library-suite:
+    name: library tests against known failures [reports]
+    needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Library tests
+        run: ./build/suspend suite library
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  compiler-suite:
+    name: compiler tests against known failures [reports]
+    needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Compiler tests
+        run: ./build/suspend suite compiler
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  speed:
+    name: matched speed runs [reports]
+    needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: The previous tip's compiler, if it has an image
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          previous="ghcr.io/donvargax/blood-suspend:$BEFORE"
+          if docker pull "$previous"; then
+            mkdir -p build/previous
+            image=$(docker create "$previous")
+            for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/previous/$part"; done
+          else
+            echo "No image for the previous tip: comparing with stock only."
+          fi
+      - name: Load the demo server, the arms taking turns
+        shell: bash
+        run: |
+          go=("$RUNNER_TOOL_CACHE"/go/1.27.*/x64/bin)
+          export PATH="${go[0]}:$PATH"
+          ulimit -n "$(ulimit -Hn)"
+          ./build/suspend demo
+          ./build/suspend compare 10000 10 3
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  publish:
+    name: publish
+    needs: [build, check, runtime, cases, live, offline]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+      - name: Load the checked image
+        shell: bash
+        run: zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
       - name: Push
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
+      - name: Manual run, nothing pushed
+        if: github.event_name != 'push'
+        run: echo "Every blocking check passed. A push would publish $IMAGE."
+
+  anonymous-pull:
+    name: anonymous pull builds and runs an app [reports]
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Pull with no login
+        run: docker pull "$IMAGE"
+      - name: Build and run the app in it
+        run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/suspend/offline

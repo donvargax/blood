@@ -1,0 +1,207 @@
+/// The checks the image workflow runs that are more than one compiler command. Both use
+/// build/fork/blood from the repository root.
+///     suspend suite library|compiler   run a test list and compare failures with known-failures.txt
+///     suspend live                     edit a program in `--truth-serve` and run it, native and Wasm
+namespace suspend
+
+@derive(std.Json)
+priv struct Observed {
+    priv stop: str
+}
+
+@derive(std.Json)
+priv struct Choice {
+    priv name: str
+    priv path: str
+    priv observation: Option<Observed>
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv choices: Vec<Choice>
+    priv picked: u64
+    priv passed: u64
+    priv failed: u64
+    priv skipped: u64
+    priv refused: u64
+}
+
+/// Run with the compiler suite, but added after the baseline was measured.
+priv const EXTRA_TESTS: str = "compiler/drive/default_call_reach_tests.blood"
+
+/// The counts on the public 0.0.27 fork, where known-failures.txt comes from.
+priv fn baseline(suite: str) -> str {
+    if suite == "library" {
+        "1389 of 1398 passed, 9 failed, 4 skipped"
+    } else {
+        "415 of 420 passed, 5 failed, 0 skipped"
+    }
+}
+
+priv fn suite_files(name: str) -> Vec<str> {
+    if name == "library" {
+        words("std/rt/ std/sync/ std/tasks_combinators_tests.blood std/tasks_det_tests.blood std/tasks_fork_cleanup_tests.blood std/tasks_linear_join_tests.blood std/tasks_nested_tests.blood std/tasks_tests.blood std/tasks_timeout_tests.blood std/sys/poll_tests.blood std/sys/net_tests.blood std/sys/net_vectored_sendfile_tests.blood std/sys/unix_tests.blood")
+    } else if name == "compiler" {
+        words("compiler/llvm/task_pause_tests.blood compiler/link/direct_module_tests.blood compiler/llvm/llvm_ccall_tests.blood compiler/llvm/llvm_fn_emit_tests.blood compiler/llvm/llvm_ir_verifier_tests.blood compiler/llvm/llvm_unit_tests.blood compiler/drive_core/toolchain/cdylib_lto_exports_tests.blood compiler/drive/test_run/verdict_env_drift_tests.blood compiler/query/close/test_schema_tests.blood compiler/emit/shard_plan_tests.blood compiler/emit/alloc_cone_tests.blood compiler/drive/skill_drift_tests.blood compiler/drive/truth/serve.blood compiler/drive/default_call_reach_tests.blood")
+    } else {
+        Vec.new<str>()
+    }
+}
+
+/// The names listed for `suite` in known-failures.txt.
+priv fn known_failures(suite: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = Vec.new<str>()
+    for line in std.sys.Fs.read_text("tools/suspend/known-failures.txt")?.lines() {
+        if line.starts_with("$suite ") {
+            out.push(line.replace("$suite ", ""))
+        }
+    }
+    out
+}
+
+/// Run a test list and fail on a failure that known-failures.txt does not name.
+priv fn suite(name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, Failed } {
+    let files = suite_files(name)
+    if files.is_empty() {
+        fail Failed { what: "no suite named $name" }
+    }
+    let known = known_failures(name)?
+    let here = root()?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let argv: Vec<str> = [
+        "env", "BLOOD_STD_STORE=0", "BLOOD_NO_VERDICT_CACHE=1", "BLOOD_CACHE_DIR=$tmp/cache",
+        "$here/build/fork/blood", "--db", "$tmp/db", "--format=json", "test", "--timeout", "90",
+    ]
+    for file in files { argv.push(file.clone()) }
+    let cmd = command_of(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    // The exit status is not the verdict here: known failures make it 1.
+    let out = std.sys.Process.run_status(cmd)?
+    let report = std.json.decode<Report>(out.stdout.trim())?
+    say("$name: ${report.passed} of ${report.picked} passed, ${report.failed} failed, ${report.skipped} skipped, ${report.refused} refused")?
+    say("$name baseline (0.0.27): ${baseline(name)}")?
+    if name == "compiler" {
+        let extra = 0u64
+        for choice in report.choices {
+            if choice.path == EXTRA_TESTS { extra += 1 }
+        }
+        say("$name: $extra of the tests picked are from $EXTRA_TESTS, extra to the baseline")?
+    }
+    let failing = Vec.new<str>()
+    for choice in report.choices {
+        if choice.observation is .Some(seen) && seen.stop != "Complete" && seen.stop != "Skipped" {
+            failing.push(choice.name.clone())
+        }
+    }
+    let unknown = 0u64
+    for name_of in failing {
+        if known.contains(name_of) {
+            say("known failure: $name_of")?
+        } else {
+            say("NEW FAILURE: $name_of")?
+            unknown += 1
+        }
+    }
+    for listed in known {
+        if !failing.contains(listed) {
+            say("listed but did not fail: $listed")?
+        }
+    }
+    if report.picked == 0 || report.refused != 0 {
+        fail Failed { what: "$name did not run: ${report.picked} picked, ${report.refused} refused" }
+    }
+    if unknown != 0 || report.failed != failing.len() {
+        fail Failed { what: "$name: $unknown failures not in known-failures.txt (${report.failed} failed, ${failing.len()} named)" }
+    }
+}
+
+// ---------------------------------------------------------------- live
+
+priv const LIVE_BEFORE: str = "pub fn greeting() -> str { \"hello\\n\" }\n"
+priv const LIVE_AFTER: str = "pub fn greeting() -> str { \"hello again\\n\" }\n"
+/// Node's own WASI host; it runs the module named by the first argument.
+priv const WASI_RUN: str = "const {WASI}=require('node:wasi');const w=new WASI({version:'preview1',returnOnExit:true});WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]),w.getImportObject()).then(r=>{process.exitCode=w.start(r.instance)})"
+
+/// What `argv` printed, which has to be `expected`.
+priv fn prints(argv: Vec<str>, expected: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let what = std.text.join(argv.clone(), " ")
+    let got = output(argv)?
+    say("${argv[argv.len() - 1]} printed: $got")?
+    if got != expected {
+        fail Failed { what: "expected $expected, got $got" }
+    }
+}
+
+/// Send one request to the truth server and return the body of its `OK` reply. A reply is
+/// `OK` or `ERR`, a tab, the body's length in bytes, a newline and the body.
+priv fn ask(mut server: std.sys.PipeChild, request: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    server.write_all(std.bytes.of_str(request).view_of())?
+    let held: Vec<u8> = []
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        for i in 0..held.len() {
+            if held[i] != '\n' { continue }
+            let head = std.bytes.to_str(held.view_of()[0u64..i])?.clone().split("\t")
+            if head.len() != 2 { fail Failed { what: "not a server reply" } }
+            let end = i + 1 + std.num.parse_u64(head[1])?
+            if held.len() < end { break }
+            let body = std.bytes.to_str(held.view_of()[i + 1..end])?.clone()
+            say("${head[0]} $body")?
+            if head[0] != "OK" { fail Failed { what: "the server refused: ${request.trim()}" } }
+            return body
+        }
+        chunk.clear()
+        if server.read_some(mut chunk)? == 0u64 { fail Failed { what: "the server ended without a reply" } }
+        for b in chunk.view_of() { held.push(b) }
+    }
+}
+
+/// Build the program, change one definition in the running server, and build it again.
+priv fn session(mut server: std.sys.PipeChild, tmp: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    // The server says it is ready before the first request.
+    let _ = ask(mut server, "")?
+    let _ = ask(mut server, "import\t$tmp/src\n")?
+    let _ = ask(mut server, "check\n")?
+    let _ = ask(mut server, "build\ta.main\t--release\t-o\t$tmp/before\n")?
+    let _ = ask(mut server, "build\ta.main\t--release\t--target\twasm32-wasip1\t-o\t$tmp/before.wasm\n")?
+    let head = ask(mut server, "head\n")?
+    let _ = ask(mut server, "edit\t$head\t1\nupdate\ta/src/lib.blood\tpub fn greeting\t\t${LIVE_AFTER.len()}\n$LIVE_AFTER")?
+    let _ = ask(mut server, "build\ta.main\t--release\t-o\t$tmp/after\n")?
+    let _ = ask(mut server, "build\ta.main\t--release\t--target\twasm32-wasip1\t-o\t$tmp/after.wasm\n")?
+}
+
+/// One server session, then run what each of its builds made.
+priv fn live() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    let here = root()?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    std.sys.Fs.make_dir_all("$tmp/src/a/src")?
+    std.sys.write_text("$tmp/src/workspace.blood", "Workspace { members: [\"a\"] }\n")?
+    std.sys.write_text("$tmp/src/a/package.blood", "Package {\n    name: \"a\"\n}\n")?
+    std.sys.write_text("$tmp/src/a/src/lib.blood", "namespace a\n\n$LIVE_BEFORE\npub fn main() needs { std.sys.Stdio } {\n    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(greeting()).view_of())\n}\n")?
+    let cmd = command_of([
+        "env", "BLOOD_CACHE_DIR=$tmp/cache", "$here/build/fork/blood", "--truth-serve", "$tmp/store", "$tmp/root", "$tmp/db",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    let server = std.sys.spawn_stdin(cmd)?
+    try {
+        session(mut server, tmp)?
+    } catch {
+        err => {
+            server.abort()
+            fail err
+        }
+    }
+    // Closing its input ends the server.
+    let status = server.close_exit()?
+    if !(status is .Code { code: 0 }) {
+        fail Failed { what: "the server ended badly: $status" }
+    }
+    prints(["$tmp/before"], "hello")?
+    prints(["node", "--no-warnings", "-e", WASI_RUN.clone(), "$tmp/before.wasm"], "hello")?
+    prints(["$tmp/after"], "hello again")?
+    prints(["node", "--no-warnings", "-e", WASI_RUN.clone(), "$tmp/after.wasm"], "hello again")?
+}

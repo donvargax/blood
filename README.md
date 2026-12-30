@@ -109,7 +109,10 @@ library run on the library's own carriers. This is a test host, not an applicati
 
 [A workflow](.github/workflows/suspend-image.yml) builds the image for each push to `suspend` and
 publishes it as `ghcr.io/donvargax/blood-suspend:COMMIT`, where `COMMIT` is the full 40-character id of
-the pushed commit. A commit has an image only if its run succeeded. To build it yourself:
+the pushed commit. The same run checks that image: `check`, the runtime tests, the wait cases, a live edit
+and an offline app block publishing; the library and compiler tests, speed runs and an anonymous pull only
+report. The workflow file says which is which. A commit has an image only if its blocking checks passed.
+To build it yourself:
 
 ```sh
 docker build -f tools/suspend/Dockerfile -t blood-suspend .
