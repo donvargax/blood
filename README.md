@@ -144,6 +144,25 @@ on `llvm.coro.end` ("Intrinsic has incorrect return type"). Use the image's comp
 such a library. The workflow's checks do that, so they do not show that the image's own LLVM can build
 one.
 
+### Images and builds with the `std.sync` refusal
+
+These five published versions can refuse a downloaded package that uses `std.sync`, such as one
+calling `Mutex.with`, although stock Blood accepts it. The error begins:
+
+```
+[access] rejected service_wiring: `std.sync.Mutex.with` uses the machine itself
+```
+
+Each has an image tagged with its full id:
+
+- `ghcr.io/donvargax/blood-suspend:187e239cc9a92124db4b95df0b37487341ad3094`
+- `ghcr.io/donvargax/blood-suspend:467d0cdbca0228ca41e3e22d305bea4a467859d2`
+- `ghcr.io/donvargax/blood-suspend:212d56b04508102f13c3a7e5cdb4b2c17475a89a`
+- `ghcr.io/donvargax/blood-suspend:ea9622c6017233df2887502e897873c8ad982922`
+- `ghcr.io/donvargax/blood-suspend:3488a2a47362493bebf9c69994f15e1b2bf1cdd8`
+
+It is fixed from commit `5cc0b3d5eceb5b07e9ae296fa934bc57838061f0`.
+
 ## A server that keeps the source
 
 `blood --truth-serve STORE ROOT DB` keeps a program in a store, one record per top-level item, and holds
