@@ -12,16 +12,25 @@ written in Blood resumes the frames on a few threads. The program's source does 
 
 ## Not chosen
 
-- **A thread for each waiting task**, as stock does. This is the problem itself: see the sleeping jobs
-  in the [case results](../../README.md#case-results).
+- **A thread for each waiting task**, as stock does. This is the problem itself. Measured here: 200
+  sleeping `fork` jobs took 202 threads on stock 0.0.25 and 9 on this fork at 8 carriers
+  ([case results](../../README.md#case-results)).
 - **C++ passes at link time**, which built the state machines from the linked LLVM module. They needed
   a C++ compiler, LLVM's development files and a separate plugin for libraries, and they had to work
   out again, after Blood's compiler had finished, which code could wait and which belonged to the
   runtime.
 - **A stack for each task**, as [Myaku](https://github.com/NathanFlurry/myaku/blob/d9e981ac0ed3e37a5aecf1918f5200409b09f2b2/DETAILS.md)
   has. Each stack is a fixed reservation that does not grow. A frame holds what lives across the wait.
-  This fork has not built stacks of its own, so it has no speed or memory comparison to offer.
-- **Marking in the source what may wait.** Existing programs would need changes.
+  An earlier prototype of this fork, Blood 0.0.25 with a C++ link pass and a run loop in Blood, ran
+  Myaku's web demo, unchanged (`d9e981a`, 10,000 clients, 50 ms waits, six runs each). Both served all
+  clients on 17 OS threads. The medians were 183,587 requests a second for the prototype and 182,447
+  for Myaku, with overlapping ranges, which ranks neither. The median resident memory of the whole
+  server after the load was 29.2 MB against 58.8 MB. That is one workload. The state machines the
+  compiler makes today have not been measured against Myaku's stacks.
+- **Marking in the source what may wait.** Existing programs would need changes. Rust's
+  [`async fn`](https://doc.rust-lang.org/reference/items/functions.html#async-functions) and C#'s
+  [`async` methods with `await`](https://learn.microsoft.com/en-us/dotnet/csharp/asynchronous-programming/async-scenarios)
+  are explicit forms, from which the compiler builds state machines. Not measured against either.
 
 ## Tradeoff
 

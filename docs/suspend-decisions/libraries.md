@@ -15,7 +15,9 @@ code needs no callback or protocol, and the export keeps its C signature.
 ## Not chosen
 
 - **Leaving library calls synchronous**, as stock does. Overlapping calls on one host thread then run
-  one after the other.
+  one after the other. Measured here at `7e6945a60`: a 300 ms call and then a 100 ms call took 401 ms
+  on stock 0.0.25. On this fork both returned pending at once, the second answered at 100 ms and the
+  first at 300 ms ([table](../../README.md#libraries)).
 - **A C++ plugin for libraries.** It was a second pass to build and ship next to the one for programs.
   See [waiting tasks](waiting-tasks.md).
 - **A protocol written into each app.** An ordinary export would have to be rewritten for the host that

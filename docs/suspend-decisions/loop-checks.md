@@ -32,6 +32,13 @@ the direct one has no checks.
 
 ## Not chosen
 
+- **No checks for a host at all**, as stock Blood. A host then has no flag to stop a looping call with.
+  CI runs a library with the checks and without them and tests what each does. No speed comparison
+  between the two has been settled.
+- **Running apps as WebAssembly under Wasmtime**, where a host opts in to
+  [epoch interruption](https://docs.wasmtime.dev/api/wasmtime/struct.Config.html#method.epoch_interruption):
+  compiled code checks a counter the host advances, and by default traps past its deadline. This fork
+  has not been measured against Wasmtime.
 - **Checks in every build.** The fork did that first. A program with no budget paid for them.
 - **A second std store built with checks.** It would add to the image and to its build so that builds
   with the flag compile less. No cost of compiling the standard library has called for it.
