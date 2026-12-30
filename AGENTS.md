@@ -21,22 +21,24 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 
 ## Workflow
 
-Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Finish gate (once at end):
+Every bug fix except a CI config fix needs a regression test.
+
+Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; compact when piped).
 
 ```sh
-blood load --stage-only .  # once; store in user cache (--db / $BLOOD_DB)
-blood test -k 'name' path/to/file_tests.blood  # inner loop; --help / --help-all for all verbs
-blood check compiler/own/ && blood lint compiler/own/  # finish gate (covers untested code)
+blood load --stage-only .  # once; user-cache store (--db / $BLOOD_DB)
+blood test -k 'name' path/to/file_tests.blood  # inner loop; all verbs: --help / --help-all
+blood check compiler/own/ && blood lint compiler/own/  # finish gate, once at end (covers untested code)
 blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for release
 ```
 
-Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-defaults.md](docs/blood-defaults.md)).
+`BLOOD_STD_STORE=0` (or empty) disables the sealed `std-store` ([blood-defaults.md](docs/blood-defaults.md)).
 
 **Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub`/behavioral breaks with a column-0 `Breaking:` line in commit and PR body, and add a `.Note`/`.Rename` rule (naming each changed/removed `std`/`pkg` symbol) or `// -` header bullet in unreleased `releases/migrations/to-<next>.blood`. Merge only after review and green CI.
 
 ## Docs in the code
 
-`blood map compiler/own --docs` lists what a directory holds, and `blood show --docs std.Vec.get` prints one definition's docs. Change `///` comments, `Note` text and CLI behavior in the same commit as the code, plus any version or table a drift test compares.
+`blood map compiler/own --docs` lists a directory, `blood show --docs std.Vec.get` a definition's docs. Change `///` comments, `Note` text and CLI behavior in the same commit as the code, plus versions/tables drift tests compare.
 
 ## Invariants
 
