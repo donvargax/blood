@@ -105,6 +105,16 @@ on the thread that started it. Only an export whose arguments and result are pla
 pause this way; other exports, and a host without the hooks, run synchronously. `fork` jobs inside a
 library run on the library's own carriers. This is a test host, not an application server.
 
+## Blood releases
+
+[A workflow](.github/workflows/suspend-release.yml) looks every six hours for a Blood release this branch
+does not have. It opens a pull request that merges it, assigned to the repository's owner, runs the same
+checks on it and comments with the result and a link to the run. A merge with conflicts opens a draft with
+the markers committed and runs no check; that run fails, as does one with a failed blocking check. The
+pull request keeps `.github/workflows` as `suspend` has it, because the run's token may not change those
+files, and lists upstream's changes to them. Upgrade notes and migration rules are not checked. Nothing is
+merged by the workflow.
+
 ## Image
 
 [A workflow](.github/workflows/suspend-image.yml) builds the image for each push to `suspend` and
@@ -113,7 +123,9 @@ the pushed commit. The same image is also tagged `VERSION.RUN`, such as `0.0.28.
 it is on, then the workflow's run number. Compared part by part as numbers, a higher tag is a newer run.
 The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, an offline app
 and a release `libdemo` library built with the image's own Clang block publishing; the library and
-compiler tests, speed runs and an anonymous pull only report. The workflow file says which is which. A
+compiler tests, speed runs and an anonymous pull only report.
+[suspend-checks.yml](.github/workflows/suspend-checks.yml) holds the checks that block and
+[suspend-reports.yml](.github/workflows/suspend-reports.yml) the library, compiler and speed runs. A
 commit has an image only if its blocking checks passed.
 To build it yourself:
 

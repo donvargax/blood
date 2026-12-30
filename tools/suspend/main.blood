@@ -6,7 +6,7 @@
 ///     suspend demo                         fetch Myaku's demo and build it, stock and with the fork
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
 ///     suspend libdemo                      build a library whose wait pauses, and run its host
-/// ci.blood adds `suite` and `live`.
+/// ci.blood adds `suite` and `live`, release.blood adds `release`.
 namespace suspend
 
 priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
@@ -305,7 +305,7 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
 // ----------------------------------------------------------------
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live")
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live | release BASE [TAG]")
     2
 }
 
@@ -329,6 +329,8 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         suite(args[1].clone())?
     } else if verb == "live" && args.len() == 1 {
         live()?
+    } else if verb == "release" && (args.len() == 2 || args.len() == 3) {
+        release(args[1].clone(), if args.len() == 3 { args[2].clone() } else { "" })?
     } else {
         return usage()
     }

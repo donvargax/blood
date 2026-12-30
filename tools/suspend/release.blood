@@ -1,0 +1,222 @@
+/// The writer half of the release workflow. It runs git and `gh` only, never anything from the tree
+/// it merges. From the repository root:
+///     suspend release BASE [TAG]    open a pull request merging a Blood release into BASE
+/// TAG defaults to upstream's latest release. `gh` needs GH_TOKEN and GH_REPO; with GITHUB_OUTPUT set,
+/// `state` (current, exists, clean or conflict), `sha`, `pr` and `base_sha` are written there.
+namespace suspend
+
+priv const UPSTREAM: str = "https://github.com/anomalyco/blood"
+priv const BOT_NAME: str = "user.name=github-actions[bot]"
+priv const BOT_EMAIL: str = "user.email=41898282+github-actions[bot]@users.noreply.github.com"
+/// The run token may not push workflow changes, so these stay as BASE has them.
+priv const WORKFLOWS: str = ".github/workflows"
+/// The files that name the stock release which builds this tree.
+priv const VERSION_FILES: str = "tools/suspend/Dockerfile .github/actions/suspend-compiler/action.yml tools/suspend/main.blood README.md"
+
+priv fn succeeds(argv: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    code_of(std.sys.Process.run_status(command_of(argv))?) == 0
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn bullets(paths: Vec<str>) -> str {
+    let out = ""
+    for path in paths {
+        out.push("- `$path`\n")
+    }
+    out
+}
+
+priv fn result(key: str, value: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    say("$key=$value")?
+    if std.sys.Env.var("GITHUB_OUTPUT") is .Some(path) {
+        let held = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "$held$key=$value\n")?
+    }
+}
+
+/// The release this tree is built with, as the Dockerfile's download URL names it.
+priv fn stock_version() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failed } {
+    for line in std.sys.Fs.read_text("tools/suspend/Dockerfile")?.lines() {
+        let parts = line.split("/releases/download/v")
+        if parts.len() == 2 {
+            return parts[1].split("/")[0].clone()
+        }
+    }
+    fail Failed { what: "tools/suspend/Dockerfile names no release download" }
+}
+
+/// Point every VERSION_FILES mention of the stock release `old` at `new`; returns the files that
+/// had none.
+priv fn bump(old: str, new: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let missed = Vec.new<str>()
+    for path in words(VERSION_FILES) {
+        if !std.sys.Fs.exists(path)? {
+            missed.push(path.clone())
+            continue
+        }
+        let before = std.sys.Fs.read_text(path)?
+        let after = before
+            .replace("/releases/download/v$old", "/releases/download/v$new")
+            .replace("blood-$old-", "blood-$new-")
+            .replace("Blood v$old", "Blood v$new")
+            .replace("stock $old release", "stock $new release")
+        if after == before {
+            missed.push(path.clone())
+        } else {
+            std.sys.write_text(path, after)?
+            must(["git", "add", path.clone()], ".")?
+        }
+    }
+    missed
+}
+
+/// What the merge left for a person or agent to look at.
+struct Merged {
+    conflicts: Vec<str>,
+    workflows: Vec<str>,
+    unbumped: Vec<str>,
+}
+
+/// Commit the merge of `release` into `base` on a detached HEAD, conflict markers and all. The merge
+/// base is the tag of the release BASE builds with, not git's own: upstream has brought a release back
+/// as one squashed commit, and git's base then reports conflicts in code the fork never touched.
+priv fn merge(base: str, release: str, tag: str) -> Merged
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failed } {
+    if !output(words("git status --porcelain --untracked-files=no"))?.is_empty() {
+        fail Failed { what: "the checkout has changes: release needs a clean one" }
+    }
+    must(["git", "checkout", "-q", "--detach", base.clone()], ".")?
+    let old = stock_version()?
+    must(["git", "fetch", "-q", UPSTREAM, "refs/tags/v$old"], ".")?
+    let previous = output(words("git rev-parse FETCH_HEAD^{commit}"))?
+    let workflows = lines_of(output(["git", "diff", "--name-only", previous.clone(), release.clone(), "--", WORKFLOWS])?)
+    // Prints the merged tree, then each conflicted path; exits 1 when there is one.
+    let cmd = command_of([
+        "git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+        "--merge-base=$previous", base.clone(), release.clone(),
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let printed = lines_of(out.stdout.trim())
+    if code_of(out) > 1 || printed.is_empty() {
+        fail Failed { what: "git merge-tree failed" }
+    }
+    must(["git", "read-tree", "-u", "--reset", printed[0].clone()], ".")?
+    must(["git", "rm", "-rqf", "--ignore-unmatch", WORKFLOWS], ".")?
+    must(["git", "checkout", base.clone(), "--", WORKFLOWS], ".")?
+    let conflicts = Vec.new<str>()
+    for i in 1..printed.len() {
+        if !printed[i].starts_with("$WORKFLOWS/") {
+            conflicts.push(printed[i].clone())
+        }
+    }
+    let unbumped = bump(old, tag.replace("v", ""))?
+    let tree = output(words("git write-tree"))?
+    let marked = if conflicts.is_empty() { "" } else { " (conflicts left in)" }
+    let commit = output([
+        "git", "-c", BOT_NAME, "-c", BOT_EMAIL, "commit-tree", tree,
+        "-p", base.clone(), "-p", release.clone(), "-m", "Merge Blood $tag into the suspend fork$marked",
+    ])?
+    must(["git", "reset", "-q", "--hard", commit], ".")?
+    Merged { conflicts, workflows, unbumped }
+}
+
+priv fn pull_body(base: str, tag: str, sha: str, merged: Merged) -> str needs { std.sys.Env } {
+    let body = "Merges Blood [$tag]($UPSTREAM/releases/tag/$tag) into `$base` at `$sha`.\n\n"
+    if merged.conflicts.is_empty() {
+        body.push("**The merge is clean.** A comment below reports the checks and links to their run.\n\n")
+    } else {
+        body.push("**The merge has conflicts.** They are committed with their markers, and no check ran. Resolve on this branch.\n\n${bullets(merged.conflicts)}\n")
+    }
+    if !merged.workflows.is_empty() {
+        body.push("**Upstream workflow changes not taken.** `$WORKFLOWS` is as `$base` has it. Review these by hand:\n\n${bullets(merged.workflows)}\n")
+    }
+    if !merged.unbumped.is_empty() {
+        body.push("**No stock version line to update** was found in:\n\n${bullets(merged.unbumped)}\n")
+    }
+    body.push("Upgrade notes and migration rules for $tag are not checked.\n\n")
+    body.push("Do not use the merge button. After the scan, fast-forward `$base` to the checked commit.\n")
+    if std.sys.Env.var("RUN_URL") is .Some(run) {
+        body.push("\nRun: $run\n")
+    }
+    body
+}
+
+/// What to do by hand when GitHub will not take the branch.
+priv fn refused(base: str, tag: str) -> str {
+    "GitHub refused the push; its reason is above. No pull request was opened. By hand: merge $tag into $base, keeping $base's $WORKFLOWS, set the stock version in $VERSION_FILES, and push the branch with an account that may. A reason naming `workflows` means the run token cannot carry this release."
+}
+
+/// Add text to the run's summary page, when there is one.
+priv fn summary(text: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Env.var("GITHUB_STEP_SUMMARY") is .Some(path) {
+        let held = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "$held$text\n")?
+    }
+}
+
+priv fn release(base: str, asked: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    let tag = if asked.is_empty() {
+        output(words("gh api repos/anomalyco/blood/releases/latest --jq .tag_name"))?
+    } else {
+        asked.clone()
+    }
+    must(["git", "fetch", "-q", "origin", base.clone()], ".")?
+    let base_sha = output(words("git rev-parse FETCH_HEAD"))?
+    must(["git", "fetch", "-q", UPSTREAM, "refs/tags/$tag"], ".")?
+    let upstream_sha = output(words("git rev-parse FETCH_HEAD^{commit}"))?
+    result("tag", tag)?
+    result("base_sha", base_sha)?
+    if succeeds(["git", "merge-base", "--is-ancestor", upstream_sha.clone(), base_sha.clone()])? {
+        result("state", "current")?
+        say("$base already has Blood $tag: nothing to do.")?
+        return
+    }
+    let branch = "release-$tag"
+    let existing = output(["gh", "pr", "list", "--head", branch.clone(), "--state", "all", "--json", "url", "--jq", ".[0].url // \"\""])?
+    if !existing.is_empty() {
+        result("state", "exists")?
+        say("Blood $tag already has a pull request: $existing")?
+        return
+    }
+    // A branch without a pull request is what a run that stopped half way leaves: it is not redone.
+    if !output(["git", "ls-remote", "--heads", "origin", branch.clone()])?.is_empty() {
+        fail Failed { what: "branch $branch exists without a pull request: open one from it, or delete it and run again" }
+    }
+    let merged = merge(base_sha, upstream_sha, tag)?
+    let sha = output(words("git rev-parse HEAD"))?
+    if !succeeds(["git", "push", "origin", "HEAD:refs/heads/$branch"])? {
+        let what = refused(base, tag)
+        summary("$what\n\nUpstream workflow files it changes:\n\n${bullets(merged.workflows)}")?
+        fail Failed { what }
+    }
+    let conflicted = !merged.conflicts.is_empty()
+    let title = if conflicted { "Blood $tag: merge conflicts" } else { "Blood $tag" }
+    let argv: Vec<str> = [
+        "gh", "pr", "create", "--base", base.clone(), "--head", branch.clone(),
+        "--title", title, "--body", pull_body(base, tag, sha, merged),
+    ]
+    if std.sys.Env.var("ASSIGNEE") is .Some(who) {
+        argv.push("--assignee")
+        argv.push(who)
+    }
+    if conflicted {
+        argv.push("--draft")
+    }
+    let url = output(argv)?
+    result("pr", url)?
+    result("sha", sha)?
+    result("state", if conflicted { "conflict" } else { "clean" })?
+}

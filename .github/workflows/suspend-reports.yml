@@ -1,0 +1,96 @@
+name: suspend reports
+
+# The checks that only report: a failure shows on the job and nowhere else (`continue-on-error`), and
+# nothing waits for them. They use the artifact `image` that suspend-checks.yml left in the same run.
+# Like there, no job here may get write access, because it runs the candidate's code.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Full commit id that was built
+        type: string
+        required: true
+      previous:
+        description: Commit whose published image the speed runs also measure
+        type: string
+        default: ''
+      fail:
+        description: Check to fail on purpose
+        type: string
+        default: none
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: ${{ inputs.ref }}
+  IMAGE: ghcr.io/donvargax/blood-suspend:${{ inputs.ref }}
+  BLOOD_CACHE_DIR: /home/runner/work/_temp/blood-cache
+
+jobs:
+  library-suite:
+    name: library tests against known failures [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Library tests
+        run: ./build/suspend suite library
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  compiler-suite:
+    name: compiler tests against known failures [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Compiler tests
+        run: ./build/suspend suite compiler
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  speed:
+    name: matched speed runs [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: The previous tip's compiler, if it has an image
+        env:
+          BEFORE: ${{ inputs.previous }}
+        run: |
+          previous="ghcr.io/donvargax/blood-suspend:$BEFORE"
+          if docker pull "$previous"; then
+            mkdir -p build/previous
+            image=$(docker create "$previous")
+            for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/previous/$part"; done
+          else
+            echo "No image for the previous tip: comparing with stock only."
+          fi
+      - name: Load the demo server, the arms taking turns
+        shell: bash
+        run: |
+          go=("$RUNNER_TOOL_CACHE"/go/1.27.*/x64/bin)
+          export PATH="${go[0]}:$PATH"
+          ulimit -n "$(ulimit -Hn)"
+          ./build/suspend demo
+          ./build/suspend compare 10000 10 3
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
