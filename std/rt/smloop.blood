@@ -14,7 +14,7 @@ pub const TLS_SM_TASK: u64 = 496u64
 /// carrier task record in this case. The host owns the pending handle.
 pub const TLS_SM_HOST: u64 = 504u64
 /// A carrier's table of free task frames, by size ([[SM_FRAME_LISTS]]). Zero on every other thread.
-pub const TLS_SM_FRAMES: u64 = 376u64
+pub const TLS_SM_FRAMES: u64 = 456u64
 /// Lists in that table: one per 64 bytes of frame.
 pub const SM_FRAME_LISTS: u64 = 16u64
 

@@ -1,6 +1,6 @@
 # Experiment with forked tasks as state machines
 
-This fork of Blood v0.0.26 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
+This fork of Blood v0.0.27 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
 determines which calls can park a pool task and emits LLVM switched-resume coroutine states for
 them, and the run loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames. An
 earlier version did this with C++ LLVM passes; both are removed. The source of the program stays the
@@ -54,12 +54,12 @@ and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repositor
 git clone "$REPO" blood-experiment
 cd blood-experiment
 
-# the stock 0.0.26 release, which builds this tree's compiler and is the comparison
+# the stock 0.0.27 release, which builds this tree's compiler and is the comparison
 mkdir -p build/stock
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz
+curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.27/SHA256SUMS.txt
 (cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
-tar -xzf build/blood-0.0.26-linux-x86_64.tar.gz -C build/stock
+tar -xzf build/blood-0.0.27-linux-x86_64.tar.gz -C build/stock
 
 # the tool, then the compiler and its std store
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
@@ -227,7 +227,7 @@ cancellation protocol.
 ## Speed
 
 The measurements in this section, and the library table above, were taken on the fork as it was
-on Blood 0.0.25. They have not been rewritten for the move to 0.0.26.
+on Blood 0.0.25. They have not been rewritten for the move to later releases.
 
 ### Compiler and link pass on the same CPUs
 
@@ -506,7 +506,7 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`. See [`docs/targets.md`](docs/targets.md) for all `--target` values.
 
-On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
+On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. To migrate a project across releases on macOS or Linux, run `blood rewrite --to X.Y.Z` (preview; add `--apply` to write); see `blood guide upgrading`. Blood sends no usage data and never checks for updates by itself.
 
 Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
 
@@ -613,7 +613,7 @@ On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs 
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",
