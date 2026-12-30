@@ -197,7 +197,10 @@ Stock Blood 0.0.25 built the development compilers at `5eef74439` (B) and `73b85
 Each compiled its own standard library and built the server with `build --release`,
 LLVM 23.1.4. L is the earlier full-LTO C++ link pass server supplied for `3ccac2020`
 (same code as `ff1dbef38`). It was reused as built. This comparison includes the link
-mode and runtime differences.
+mode and runtime differences. In particular, for calls it converts, L tests socket
+readiness before `recv` and `send` without checking `MSG_DONTWAIT`. It also treats a
+timed park as a sleep that scope cancellation cannot end early. The current implementation
+honors the flag and lets cancellation wake a parked sleeper.
 
 Each width ran six rounds in order BIL, ILB, LBI, BLI, LIB, IBL. Each start used a
 fresh server and `load http 127.0.0.1:18990 10000 6` with server counters from
