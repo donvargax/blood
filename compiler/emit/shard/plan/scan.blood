@@ -245,6 +245,7 @@ priv fn emit_target_reach_scan(
     target: Option<compiler.LlvmTarget>,
 ) -> TargetReachScan {
     let export_name = f.export_name.clone()
+    let loops = compiler.cpu_checked_body(f)
     let c_syms: Vec<str> = []
     let seen_c = Set.new<str>()
     let target_bit = emit_target_os_bit_opt(target)
@@ -263,7 +264,7 @@ priv fn emit_target_reach_scan(
                     }
                 }
             }
-            TargetReachScan { pruned_callees: Option.None, c_syms, export_name, binds_objc }
+            TargetReachScan { pruned_callees: Option.None, c_syms, export_name, binds_objc, loops }
         }
         Option.Some(live) => {
             let live_callees: Vec<blood.link.UnitId> = []
@@ -302,6 +303,7 @@ priv fn emit_target_reach_scan(
                 c_syms,
                 export_name,
                 binds_objc,
+                loops,
             }
         }
     }
@@ -668,6 +670,7 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
         let seed = blood.link.UnitConeSeeds {
             arena: row.local_arena, frame: row.local_frame, alloc: row.local_may_alloc,
             task_io: emit_task_io(reaches[i]),
+            loops: emit_yield_loops(reaches[i], prog.units[i].unit.symbol),
         }
         emit_record_cone_seed(mut cone_seeds, slot, seed)
         i += 1u64

@@ -30,6 +30,30 @@ pub fn cpu_check(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
     out.push("cpu_ok_$n:\n")
 }
 
+/// Spike: in a resumable body, park at a back edge when the carrier's ticker asked for it.
+/// Offset 480 is `std.rt.TLS_SM_YIELD`. The block left open is `yield_ok_N`.
+pub fn yield_check(mut out: str, mut fe: FnEmitter, c: FnCtx) {
+    if fe.signal_safe || c.pause_defs.len() == 0 { return () }
+    let n = fresh_tmp(mut fe)
+    let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(.Tls).sym)
+    cont_push_decl_once(mut fe, c_decl("blood_rt_sm_yield", "declare i64 @blood_rt_sm_yield()"))
+    out.push("  %yield_t_$n = $tls\n")
+    out.push("  %yield_a_$n = getelementptr inbounds i8, ptr %yield_t_$n, i64 480\n")
+    out.push("  %yield_f_$n = load atomic volatile i64, ptr %yield_a_$n monotonic, align 8\n")
+    out.push("  %yield_h_$n = icmp ne i64 %yield_f_$n, 0\n")
+    out.push("  br i1 %yield_h_$n, label %yield_now_$n, label %yield_ok_$n\n")
+    out.push("yield_now_$n:\n")
+    out.push("  %yield_r_$n = call i64 @blood_rt_sm_yield()\n")
+    out.push("  %yield_p_$n = icmp ne i64 %yield_r_$n, 0\n")
+    out.push("  br i1 %yield_p_$n, label %yield_set_$n, label %yield_ok_$n\n")
+    out.push("yield_set_$n:\n")
+    out.push("  store ptr null, ptr %task_top, align 8\n")
+    out.push("  store i64 $CONT_STATE_PARKING_IR, ptr %task_state, align 8\n")
+    task_emit_site(mut out, mut fe, n, "", "", "")
+    out.push("  br label %yield_ok_$n\n")
+    out.push("yield_ok_$n:\n")
+}
+
 /// Whether the body holds a loop the check must cover: a back-edge, or a direct self-call (which the
 /// emitter or LLVM may turn into a loop).
 pub fn cpu_checked_body(f: BirFunction) -> bool {

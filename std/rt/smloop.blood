@@ -42,6 +42,12 @@ priv const C_NO_PWAIT2: u64 = 160u64
 /// Nonzero only while this carrier resumes expired timers. Readiness
 /// events and address notifications run outside that loop.
 priv const C_EXPIRING: u64 = 168
+/// Spike: the carrier's TLS block, for the ticker.
+priv const C_TLS: u64 = 176
+/// Spike: the word a resumable loop back edge reads. `compiler/llvm/cpu_check.blood` has the offset too.
+pub const TLS_SM_YIELD: u64 = 480
+/// Spike: how often the ticker asks running tasks to yield.
+priv const SM_TICK_US: u32 = 10000
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
 priv const C_READY: u64 = 72u64;
@@ -103,9 +109,12 @@ priv shareable extern service SmSys {
     fn read(fd: i32, buf: u64, n: u64) -> i64 = "read";
     fn write(fd: i32, buf: u64, n: u64) -> i64 = "write";
     fn exit_now(code: i32) = "_exit";
+    fn usleep(us: u32) -> i32 = "usleep"
 }
 
-priv shareable extern service SmEntry { @c_symbol("blood_rt_sm_carrier") fn entry() -> std.ffi.CFn<u64>; }
+priv shareable extern service SmEntry { @c_symbol("blood_rt_sm_carrier") fn entry() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_sm_ticker") fn ticker() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_sm_yield") fn yield_now() -> std.ffi.CFn<u64> }
 
 /// Only a backend that lowers task calls selects this scheduler.
 @inline(never)
@@ -377,6 +386,7 @@ priv fn sm_switch(t: u64) {
 
 @overflow(wrap)
 priv fn sm_run(c: u64, t: u64) {
+    tls_set(TLS_SM_YIELD, 0)
     let handle = rt_load_u64(t, T_HANDLE)
     rt_store_u64(t, T_CARRIER, c)
     sm_switch(t)
@@ -417,12 +427,39 @@ priv fn sm_wake(c: u64, t: u64) {
     sm_run(c, t)
 }
 
+/// Spike: park the running task with a timer that is already due, so this carrier serves its timers,
+/// descriptors, ready frames and new jobs before the task goes on. Not a call to [[sm_suspend]]:
+/// the compiler must not make this body resumable. Returns 1 when the caller has to park. The
+/// C wrapper saves and restores the thread's park state, so the caller's own code sets it.
+@c_fn("blood_rt_sm_yield")
+pub fn sm_yield() -> u64 {
+    tls_set(TLS_SM_YIELD, 0)
+    let t = tls_get(TLS_SM_TASK)
+    if t == 0 { return 0 }
+    rt_store_u64(t, T_DUE, monotonic_ns())
+    1
+}
+
+@c_fn("blood_rt_sm_ticker") @overflow(wrap)
+pub fn sm_ticker(state: u64) -> u64 {
+    provide { ThreadSys } { ThreadSys.thread_init() }
+    while state != 0 {
+        provide { SmSys } { let _ = SmSys.usleep(SM_TICK_US) }
+        for i in 0..rt_load_u64(state, SM_CARRIERS) {
+            let tls = atomic_load_at<u64>(state + SM_FIRST_CARRIER + i * C_STRIDE + C_TLS, .Acquire)
+            if tls != 0 { atomic_store_at<u64>(tls + TLS_SM_YIELD, 1, .Release) }
+        }
+    }
+    0
+}
+
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
     if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
+    atomic_store_at<u64>(c + C_TLS, tls_addr(), .Release)
     while c != 0u64 { // a carrier has no end
         let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
         sm_poll_carrier(c, due)
@@ -506,8 +543,12 @@ priv fn sm_boot(state: u64) -> u64 {
         }
     }
     let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
+    let ticker: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.ticker()) }
+    let _: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.yield_now()) }
     rt_latch_slow_free()
     provide { SmSys } {
+        let tick: u64 = 0u64
+        if SmSys.create(mut tick, 0u64, ticker, state) != 0i32 { sm_fail(10u64) }
         for i: u64 in 0u64..n {
             let tid: u64 = 0u64
             if SmSys.create(mut tid, 0u64, entry, state + SM_FIRST_CARRIER + i * C_STRIDE) != 0i32 { sm_fail(10u64) }

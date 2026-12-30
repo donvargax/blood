@@ -811,6 +811,7 @@ pub fn direct_unit_input_with_leaf_pool(
     let callees = db_finish_callees(b, env, id, mut lk)?
     let (runtime, consts) = db_finish_tables(b, env, mut lk)?
     db_fill_fails_types(b, f.fails, types, refs, mut unit_ty_map, mut lk)
+    let loops = compiler.cpu_checked_body(f) // spike
     let uf = db_remap_unit_fn_gap(move unit_ty_map, db_def_map(b, refs), move f)?
     let leaves: Vec<compiler.UnitLeaf> = Vec.with_capacity(selected_idxs.len())
     let leaf_ids: Vec<UnitId> = Vec.with_capacity(selected_idxs.len())
@@ -861,6 +862,7 @@ pub fn direct_unit_input_with_leaf_pool(
     } else { [] }
     let pause_defs: Vec<u32> = []
     if env.pause_ids.contains(id) {
+        if loops { pause_defs.push(std.u32.MAX) } // spike: see task_pause_defs
         for i in 0u64..b.def_list.len() {
             if b.def_list[i] is DefRef.Unit { id: callee } && env.pause_ids.contains(callee) {
                 pause_defs.push(i.to_u32())

@@ -364,7 +364,7 @@ priv fn emit_record_cone_seed(
     } else {
         let alloc = cone_seeds[slot].alloc || seed.alloc
         cone_seeds[slot] = blood.link.UnitConeSeeds {
-            arena: seed.arena, frame: seed.frame, alloc, task_io: seed.task_io,
+            arena: seed.arena, frame: seed.frame, alloc, task_io: seed.task_io, loops: seed.loops,
         }
     }
 }
@@ -448,7 +448,7 @@ priv fn emit_scan_merge(
         }
         emit_stamp_uncounted_body(mut re, cu, uncounted_bases)
         let slot = edges.put(cu.id, re)
-        let seed = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma, task_io: emit_task_io(tr) }
+        let seed = blood.link.UnitConeSeeds { arena: la, frame: lf, alloc: lma, task_io: emit_task_io(tr), loops: emit_yield_loops(tr, cu.unit.symbol) }
         emit_record_cone_seed(mut cone_seeds, slot, seed)
         i += 1u64
     }

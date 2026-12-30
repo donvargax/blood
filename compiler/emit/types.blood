@@ -125,6 +125,19 @@ priv struct TargetReachScan {
     priv export_name: Option<str> = Option.None
     /// Whether any target-live `BirOp.CCall` (allowed by `sig.target_mask`) binds Objective-C.
     priv binds_objc: bool = false
+    priv loops: bool = false
+}
+
+/// Spike: the runtime's own loops never yield, so they must not make their callers resumable.
+priv fn emit_yield_loops(reach: TargetReachScan, sym: Option<compiler.SymbolName>) -> bool {
+    if !reach.loops { return false }
+    let .Some(s) = sym else { return true }
+    match s {
+        .Public { qualified, .. } => !qualified.contains("std.rt.") && !qualified.contains("std.sync.") && !qualified.contains("std.tasks.") && !qualified.contains("std.sys.")
+        .Private { file, .. } => !file.contains("std/rt/") && !file.contains("std/sync") && !file.contains("std/tasks") && !file.contains("std/sys/")
+        .Lifted => true
+        .Entry => true
+    }
 }
 
 /// Reuse the target-pruned C symbol scan in both cold and cached unit planning.

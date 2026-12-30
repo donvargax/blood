@@ -589,7 +589,10 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
             }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
-                if run.loop_checks { cpu_check(mut e.out, mut run.state, origin) }
+                if run.loop_checks {
+                    cpu_check(mut e.out, mut run.state, origin)
+                    yield_check(mut e.out, mut run.state, run.ctx)
+                }
                 emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
                 break true
@@ -741,7 +744,10 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if batch_steps {
             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
-        if run.loop_checks && term_branches_back(run.ctx.f.blocks[b].term, id) { cpu_check(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
+        if run.loop_checks && term_branches_back(run.ctx.f.blocks[b].term, id) {
+            cpu_check(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term))
+            yield_check(mut e.out, mut run.state, run.ctx)
+        }
         let targets = if has_loop_pre {
             TermTarget.LoopGuards {
                 from_bb: id, idioms: run.flow.loop_idioms, cow_hoists: run.flow.cow_hoists,

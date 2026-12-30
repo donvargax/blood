@@ -23,6 +23,7 @@ pub struct UnitAllocFacts {
 @derive(Eq, Copy)
 pub struct UnitConeSeeds {
     pub task_io: bool = false
+    pub loops: bool = false // spike: a loop that can park at its back edge
     pub arena: bool
     pub frame: bool
     pub alloc: bool
@@ -753,7 +754,7 @@ pub fn cone_ids_from_seeds(
             DIRTY_CONE_SEEDS
         }
         let missing = g.missing_callee[i]
-        if has_tasks && !in_suspend[i] && (seed.task_io || e.id == suspend_id || e.indirect_calls is .CallsClosures) {
+        if has_tasks && !in_suspend[i] && (seed.task_io || seed.loops || e.id == suspend_id || e.indirect_calls is .CallsClosures) {
             in_suspend[i] = true
             q_suspend.push(ui)
         }

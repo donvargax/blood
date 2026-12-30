@@ -28,6 +28,8 @@ pub fn task_target(target: LlvmTarget, mode: RtMode) -> bool {
 /// pause site need a frame after target pruning.
 priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Vec<u32> {
     if input.pause_defs.len() == 0 || f.signal_safe { return [] }
+    // Spike: a unit with loops can park at a back edge even when it calls nothing that pauses.
+    if input.pause_defs.contains(std.u32.MAX) { return input.pause_defs.clone() }
     for op in ops {
         if op is .CCall { sig, .. } && task_io_site(sig) != 0 { return input.pause_defs.clone() }
         if op is .CallFn || (op is .Call { callee, .. } && input.pause_defs.contains(callee)) {

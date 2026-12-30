@@ -481,6 +481,9 @@ pub const JOB_ID_STRIDE: u64 = 1024u64;
 
 priv fn rt_tls_addr<T>() -> u64 = @intrinsic("rt_tls_addr");
 
+/// Spike: this thread's TLS block.
+pub fn tls_addr() -> u64 { rt_tls_addr<RtTls>() }
+
 /// This thread's runtime word at byte offset `off` ([[RtTls]]).
 @inline(always)
 @overflow(wrap)
