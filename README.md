@@ -21,7 +21,7 @@ write and the fallback sleep for a native wait stay on the calling thread. They 
 their callers resumable. A contended runtime lock or a blocked diagnostic descriptor can delay
 every task on that carrier. A program's `std.sync.Mutex` still parks a waiting task.
 
-One descriptor per wait can use the carrier's epoll set. Multi-descriptor polls, a second
+A wait on a single descriptor can use the carrier's epoll set. Multi-descriptor polls, a second
 waiter on the same descriptor and files that epoll refuses share a `ppoll` vector. With no
 vector entries the loop uses `epoll_pwait2`, falling back to `ppoll` on the set itself if
 unavailable. A wake makes the task retry its own operation, so an old event cannot by
@@ -128,6 +128,12 @@ The cases are in [`tools/suspend/cases`](tools/suspend/cases); each runs in a fr
 6 s timeout, at 1 carrier (`BLOOD_THREADS=1`) and at the default, plus `steal` at 2. A "carrier" is
 one of the loop's threads.
 
+**At `73b857cb`** the command `taskset -c 6-11 build/suspend cases 6` gave **284 of 284**
+expected outcomes, exit 0, with a default width of 6. The four timeouts were stock Blood's
+65-reader case in both build modes at both widths. The library demo returned pending at
+0 ms and answered at 100 and 300 ms at both widths. A single carrier still took about
+1.5 s to run the probes queued behind a computing task in one library run.
+
 **At `7e6945a60`** (`build/suspend cases 6`, unpinned, Intel i7-4790K, 8 logical CPUs, x86-64 Linux,
 LLVM 23.1.4, other work on the machine): **284 of 284** expected outcomes, exit 0: 71 each for stock
 executables, stock libraries, this branch's executables and its libraries (35 cases at both widths,
@@ -179,7 +185,46 @@ cancellation protocol.
 
 ## Speed
 
-All figures: Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
+### Compiler and link pass on the same CPUs
+
+The server and load tool are unchanged from Myaku `d9e981ac0`. Each client sends another
+request as soon as it receives a reply. The server waits 50 ms per request. Both processes
+shared CPUs `0-5,12-15` on a Ryzen 9 7940HS (8 cores, 16 logical CPUs, 23.5 GiB of RAM
+visible to Linux under WSL2). Builds and tests used CPUs 6–11 and stopped for timings.
+Each run started with less than 3% CPU use on each group over the previous second.
+
+Stock Blood 0.0.25 built the development compilers at `5eef74439` (B) and `73b857cb` (I).
+Each compiled its own standard library and built the server with `build --release`,
+LLVM 23.1.4. L is the earlier full-LTO C++ link pass server supplied for `3ccac2020`
+(same code as `ff1dbef38`). It was reused as built. This comparison includes the link
+mode and runtime differences.
+
+Each width ran six rounds in order BIL, ILB, LBI, BLI, LIB, IBL. Each start used a
+fresh server and `load http 127.0.0.1:18990 10000 6` with server counters from
+`perf stat`. Rates are requests per second rounded after calculation. MAD is the
+median absolute deviation.
+
+| build | carriers | six rates in round order | median | MAD |
+|---|---:|---|---:|---:|
+| B | 10 | 115827, 129406, 129234, 126252, 122708, 120941 | 124,480 | 4,146 |
+| I | 10 | 130695, 137916, 140162, 137987, 140094, 137076 | 137,951 | 1,509 |
+| L | 10 | 157687, 139637, 161380, 161417, 161560, 164125 | 161,398 | 1,444 |
+| B | 1 | 36336, 36418, 36716, 36144, 36431, 30228 | 36,377 | 143 |
+| I | 1 | 37540, 37233, 37402, 37066, 37921, 34596 | 37,317 | 237 |
+| L | 1 | 52031, 51603, 51987, 50391, 50399, 50531 | 51,067 | 672 |
+
+At 10 carriers the integrated median was **10.8% above B and 14.5% below L**.
+At one carrier it was 2.6% above B and 26.9% below L. All 36 runs connected and served
+10,000 of 10,000 with zero reported errors. All servers survived the first second after
+the load exited. B and I then ended on SIGTERM and L's handler exited 143. The server's
+`Threads` count from `/proc/<server-pid>/status`, sampled once 1 s after starting
+`perf stat`, was 11 at default width and 2 at one carrier. These short runs share
+the machine with the load generator. The slowest one-carrier B run was 17% below its
+median.
+
+### Earlier 10-second runs
+
+These used Myaku's demo at `d9e981a`, unchanged (50 ms a request), `load http 127.0.0.1:8080 10000
 10` (10,000 clients, 10 s), server and load tool both pinned with `taskset -c 0-5,12-15`, Ryzen 9
 7940HS (8 cores, 16 logical CPUs), Linux under WSL2, LLVM 23.1.4. **These are quick runs.** No speed
 was measured at `7e6945a60`.
@@ -200,9 +245,8 @@ into the 10 s run; it is not a peak or an average. Where a row has several runs,
 
 The diagnostic program was a release build made by a development compiler. The C++ pass rows were
 measured separately (1-minute load 1.3 to 4.5 before each run), with median latency 54 ms and 99th
-percentile 81 to 94 ms, 11 threads, 28 MB. **The new mechanism measured lower than the earlier link
-pass, and why has not been investigated.** The diagnostic default-width rate was also lower than the
-`1a163f23` runs; that is not explained either.
+percentile 81 to 94 ms, 11 threads, 28 MB. The diagnostic default-width rate was lower than the
+`1a163f23` runs. Those runs alone do not establish a cause.
 
 The load tool stops counting before all server-side disconnect handling has finished. A zero
 error count alone cannot show that the server survived. At `5eef74439`, keeping
@@ -227,12 +271,13 @@ stayed up in 20 of 20 runs with the fix, compared with 4 of 20 without it.
 | `333320520` to `31149fa4` | `--truth-serve`, the server that keeps a program in a store, and `try` |
 | `7ce93f84` | CPU-budget check in app loops and `blood_cpu_flag_addr` |
 | `e0cefee4` | image recipe |
+| `60c3f433`, `9d03fda0`, `73b857cb` | thread-owned waits, direct nonblocking calls, epoll with close rechecks and reusable task frames |
 
 The three test and documentation fixes have not been run against this head's compiler.
 
 ## Numbers and settings
 
-None of these was asked for by a user of Blood; agents chose or copied them. Change what you like.
+The implementation and the checks use these settings.
 
 - Carriers: the pool's width (`BLOOD_THREADS` or one per CPU; Blood's own maximum of 4096).
 - Blocking pool: Blood's default of 64 threads and a queue of 1024; when the queue is full the task
@@ -250,8 +295,9 @@ None of these was asked for by a user of Blood; agents chose or copied them. Cha
   frames needing alignment above 16 bytes, threads without a table and builds run with
   `BLOOD_RT_NOCACHE=1` use libc directly.
 - The loop exits with status 70 when it cannot go on (for example no memory or no thread).
-- `cases`: 6 s per process (the argument you give), 65 pipe readers, 200 jobs and threads, 5,000
-  waits in `wave`, a 1.5 s computing task and a 750 ms bound for its probes, a 2 s sleep cancelled.
+- `cases` allows 6 s per process with the argument above, then 1 s before a forced kill.
+  It uses 65 pipe readers, 200 jobs and threads, 5,000 waits in `wave`, a 1.5 s computing task
+  and a 750 ms bound for its probes above one carrier, and a 2 s sleep cancelled.
 - `compare`: port 8080; checks every 10 ms whether the server listens yet, with no time limit; the
   README's inputs are 10,000 clients, 10 seconds, 3 runs.
 - Myaku's load tool gives up connecting after 4 s and dials with 256 workers.
