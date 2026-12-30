@@ -45,6 +45,18 @@ original finite deadline stays in force. An occupied carrier can delay a probe, 
 number already reused by the time of the probe refers to the new file. Synchronize close
 and reuse when that distinction matters.
 
+## Design decisions
+
+Why the fork is built this way, what was not chosen and what that costs:
+
+- [Waiting tasks are state machines made by Blood's compiler](docs/suspend-decisions/waiting-tasks.md)
+- [The host resumes a library's paused calls](docs/suspend-decisions/libraries.md)
+- [Loop checks are compiled in and end the call](docs/suspend-decisions/loop-checks.md)
+
+Narrower choices are explained where the code makes them, such as
+[why a runtime wait stays on its thread](std/rt/smwait.blood) and
+[why a closed descriptor is checked again](std/rt/smio.blood).
+
 ## Run it
 
 Tested on x86-64 Linux only. Needs `git`, `curl`, LLVM 23 (`clang`, `ld.lld`),
