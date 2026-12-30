@@ -109,10 +109,12 @@ library run on the library's own carriers. This is a test host, not an applicati
 
 [A workflow](.github/workflows/suspend-image.yml) builds the image for each push to `suspend` and
 publishes it as `ghcr.io/donvargax/blood-suspend:COMMIT`, where `COMMIT` is the full 40-character id of
-the pushed commit. The same run checks that image: `check`, the runtime tests, the wait cases, a live edit,
-an offline app and a release `libdemo` library built with the image's own Clang block publishing; the
-library and compiler tests, speed runs and an anonymous pull only report. The workflow file says which
-is which. A commit has an image only if its blocking checks passed.
+the pushed commit. The same image is also tagged `VERSION.RUN`, such as `0.0.28.123`: the Blood release
+it is on, then the workflow's run number. Compared part by part as numbers, a higher tag is a newer run.
+The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, an offline app
+and a release `libdemo` library built with the image's own Clang block publishing; the library and
+compiler tests, speed runs and an anonymous pull only report. The workflow file says which is which. A
+commit has an image only if its blocking checks passed.
 To build it yourself:
 
 ```sh
@@ -144,7 +146,7 @@ The tests and measurements above used LLVM 23, outside this image.
 The nine images published for commits up to `70df852a1` have LLVM 20, which has a limit: it cannot
 build `libdemo` with `--release --emit cdylib`. Clang stops on `llvm.coro.end` ("Intrinsic has
 incorrect return type"). With one of them, use its compiler with LLVM 23 for such a library. The first
-commit whose image has LLVM 23 is titled "fix(suspend): build the image with LLVM 23".
+commit whose image has LLVM 23 is `17d787f32`.
 
 ### Images and builds with the `std.sync` refusal
 
