@@ -118,6 +118,22 @@ docker build -f tools/suspend/Dockerfile -t blood-suspend .
 `/opt/blood-suspend` in it holds `blood`, `share`, `std-store`, the
 licences and `src` (`std`, `pkg`, `package.blood`). Another image copies that folder instead of compiling
 the compiler. The recipe targets x86-64 Linux with Ubuntu 24.04 and LLVM 20.
+
+It also holds `v1/pkgs/native`, the pinned static AWS-LC and Argon2 archive for x86-64 Linux that
+`crypto.awslc` and `tls.awslc` link. The image build downloads it with `blood pkg fetch`. A build that
+uses either package and has no network needs it in its own writable cache first:
+
+```sh
+export BLOOD_CACHE_DIR=/tmp/blood-cache
+mkdir -p "$BLOOD_CACHE_DIR/v1/pkgs"
+cp -R /opt/blood-suspend/v1/pkgs/native "$BLOOD_CACHE_DIR/v1/pkgs/"
+```
+
+The image leaves `BLOOD_CACHE_DIR` unset; `/tmp/blood-cache` is an example, and any writable folder
+outside the source tree will do. Run the build with the same value. If `BLOOD_PKG_CACHE` is set, copy `native`
+into that folder instead. This covers these archives only: not other targets, and not any other
+package or dependency a build may need to fetch. An image that copies `/opt/blood-suspend` gets the
+archive with it and still needs this copy step.
 The tests and measurements above used LLVM 23, not this image.
 
 ## A server that keeps the source

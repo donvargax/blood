@@ -4,7 +4,9 @@
 #   docker build -f tools/suspend/Dockerfile -t blood-suspend .
 #
 # /opt/blood-suspend holds `blood`, `share`,
-# `std-store` and `src` (std, pkg and package.blood, for a consumer that patches or vendors them).
+# `std-store`, `src` (std, pkg and package.blood, for a consumer that patches or vendors them) and
+# `v1/pkgs/native` (the pinned AWS-LC archive of crypto.awslc and tls.awslc: a consumer copies it to
+# $BLOOD_CACHE_DIR/v1/pkgs/native to build them with no network).
 # x86-64 Linux, Clang and LLD 20.
 # About 9 GiB of memory at the peak and ten minutes.
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS llvm
@@ -26,6 +28,10 @@ RUN out=/opt/blood-suspend && mkdir -p $out/src && \
     cp -R /opt/stock/share $out/share && \
     BLOOD_CACHE_DIR=/tmp/cache-std $out/blood build --std-store $out/std-store && \
     cp -R std pkg package.blood $out/src/ && \
+    BLOOD_CACHE_DIR=/tmp/cache-native $out/blood pkg lock && \
+    BLOOD_CACHE_DIR=/tmp/cache-native $out/blood pkg fetch && \
+    mkdir -p $out/v1/pkgs && cp -R /tmp/cache-native/v1/pkgs/native $out/v1/pkgs/ && \
+    chmod -R a+rX $out/v1 && \
     cp LICENSE LICENSE-suspend THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt $out/
 
 FROM llvm
