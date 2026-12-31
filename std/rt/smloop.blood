@@ -1,6 +1,8 @@
 /// Linux task carriers for compiler-generated state machines. A task that has
 /// started stays on its carrier because its frames can hold thread-local addresses.
 /// New jobs and ready frames have separate queues. Only a carrier touches its timers.
+/// A queue can change threads during a turn: see [[sm_monitor]] for when, and
+/// [[sm_settle]] for what the old thread may not do then.
 namespace std.rt;
 
 /// Root slot holding the scheduler's state. A width query claims the loop
