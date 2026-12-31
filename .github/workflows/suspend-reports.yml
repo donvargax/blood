@@ -94,3 +94,39 @@ jobs:
       - name: Deliberate failure
         if: inputs.fail == github.job
         run: exit 1
+
+  # Programs from this repository that use tasks, one job each, so that each has its own result.
+  apps:
+    name: ${{ matrix.app }} tests and stock comparison [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [webhook-hub, bgrep]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Its own tests, built with the fork
+        run: ./build/suspend apps test ${{ matrix.app }}
+      # The comparison and the profiles also run when the tests fail.
+      - name: The same work, built by stock and by the fork
+        if: ${{ !cancelled() }}
+        run: ./build/suspend apps compare ${{ matrix.app }} 6
+      - name: Profile both builds
+        if: ${{ !cancelled() }}
+        run: ./build/suspend apps profile ${{ matrix.app }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: app-${{ matrix.app }}
+          path: |
+            build/apps/${{ matrix.app }}/results.jsonl
+            build/apps/${{ matrix.app }}/profile-*.txt
+            build/apps/${{ matrix.app }}/bin-*
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1

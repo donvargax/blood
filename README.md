@@ -85,6 +85,14 @@ ulimit -n "$(ulimit -Hn)"
 # build and exercise the executable and library wait cases on both compilers
 taskset -c 0-5,12-15 ./build/suspend cases 6
 
+# two programs from this repository that use tasks, a server (webhook-hub) and a parallel CLI
+# (bgrep): each one's tests with the fork, then stock against the fork on the same work, then profiles
+for app in webhook-hub bgrep; do
+  ./build/suspend apps test "$app"
+  ./build/suspend apps compare "$app" 6
+  ./build/suspend apps profile "$app"
+done
+
 # the local library host alone, with and without --loop-checks
 ./build/suspend libdemo
 
@@ -95,7 +103,9 @@ taskset -c 0-5,12-15 ./build/suspend cases 6
 
 For your own program, run `./build/suspend build PACKAGE_DIR module.main OUTPUT`
 from this directory. This invokes the normal release build of `build/fork/blood`.
-Port 8080 must be free for `compare`. Adjust the CPU list for your system.
+Port 8080 must be free for `compare` and port 3001 for `apps`. Adjust the CPU list for your system.
+`apps` needs `/dev/shm`, where webhook-hub's database goes, and leaves its timings and profiles in
+`build/apps/NAME`.
 `compare` watches each server for 5 s after its load, then stops it with SIGTERM. A server that ends
 any other way fails the run, with its exit status in the message.
 The `cases` argument supplies the timeout in seconds for each process.
@@ -135,9 +145,10 @@ the pushed commit. The same image is also tagged `VERSION.RUN`, such as `0.0.28.
 it is on, then the workflow's run number. Compared part by part as numbers, a higher tag is a newer run.
 The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, an offline app
 and a release `libdemo` library built with the image's own Clang block publishing; the library and
-compiler tests, speed runs and an anonymous pull only report.
+compiler tests, speed runs, the two programs' jobs and an anonymous pull only report.
 [suspend-checks.yml](.github/workflows/suspend-checks.yml) holds the checks that block and
-[suspend-reports.yml](.github/workflows/suspend-reports.yml) the library, compiler and speed runs. A
+[suspend-reports.yml](.github/workflows/suspend-reports.yml) the library, compiler, speed and program
+runs. A program's job keeps its timings, profiles and both builds as the artifact `app-NAME`. A
 commit has an image only if its blocking checks passed.
 To build it yourself:
 

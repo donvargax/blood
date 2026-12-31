@@ -34,6 +34,7 @@ LD_PRELOAD=target/prof/libprof.so <cmd...>
 | `PROF_OBJ` | `libprof.so` | main executable | Substring match against `dlpi_name` for primary symbol lookup. |
 | `PROF_BIN` | `libprof.so` | resolved `/proc/self/exe` | Explicit binary passed to `nm -n` (or matched `PROF_OBJ` path when `PROF_OBJ` is set). |
 | `PROF_OUT` | `libprof.so` | `stderr` | Output file path. |
+| `PROF_EXIT_ON_TERM` | `libprof.so` | unset | `1` exits with status 143 on SIGTERM, so a program that only ends by being killed still writes its samples. No effect if SIGTERM already has a handler or is ignored. |
 | `CC` | `blood-dev build-prof` | `clang-23` / `clang` / `cc` | C compiler. |
 
 ## Notes

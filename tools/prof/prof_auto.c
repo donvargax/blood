@@ -14,6 +14,9 @@
  *   PROF_BIN  Explicit binary path passed to nm (default: resolved /proc/self/exe,
  *             or the matched PROF_OBJ path when PROF_OBJ is set).
  *   PROF_OUT  Output file path (default: stderr).
+ *   PROF_EXIT_ON_TERM
+ *             1: exit on SIGTERM, so that a program which only ends by being
+ *             killed still writes its samples (exit status 143).
  */
 #if !defined(__linux__)
 #error "prof_auto.c requires Linux"
@@ -28,6 +31,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -101,7 +105,53 @@ static void prof_on_sig(int sig, siginfo_t *info, void *uctx) {
     atomic_fetch_sub_explicit(&g_in_handler, 1, memory_order_release);
 }
 
+static int g_term_pipe[2] = {-1, -1};
+
+static void prof_on_term(int sig) {
+    (void)sig;
+    const char byte = 0;
+    ssize_t wrote = write(g_term_pipe[1], &byte, 1);
+    (void)wrote;
+}
+
+/* exit() is not async-signal-safe, so the handler only wakes this thread. */
+static void *prof_exit_on_term(void *arg) {
+    (void)arg;
+    char byte = 0;
+    while (read(g_term_pipe[0], &byte, 1) != 1) {
+        if (errno != EINTR) {
+            return NULL;
+        }
+    }
+    exit(128 + SIGTERM);
+}
+
+/* A program that handles or ignores SIGTERM itself is left alone. */
+static void prof_watch_term(void) {
+    const char *on = getenv("PROF_EXIT_ON_TERM");
+    struct sigaction old;
+    pthread_t thread;
+    if (on == NULL || strcmp(on, "1") != 0) {
+        return;
+    }
+    if (sigaction(SIGTERM, NULL, &old) != 0 || old.sa_handler != SIG_DFL) {
+        return;
+    }
+    if (pipe2(g_term_pipe, O_CLOEXEC) != 0 ||
+        pthread_create(&thread, NULL, prof_exit_on_term, NULL) != 0) {
+        return;
+    }
+    (void)pthread_detach(thread);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = prof_on_term;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
 __attribute__((constructor)) static void prof_init(void) {
+    prof_watch_term();
     g_interval_us = parse_env_long("PROF_US", PROF_US_DEFAULT, PROF_US_MIN, PROF_US_MAX);
 
     struct sigaction sa;

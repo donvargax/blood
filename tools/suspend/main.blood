@@ -7,7 +7,7 @@
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
 ///     suspend libdemo                      build a library whose wait pauses, with and without
 ///                                          --loop-checks, and run its host
-/// ci.blood adds `suite` and `live`, release.blood adds `release`.
+/// ci.blood adds `suite` and `live`, apps.blood adds `apps`, release.blood adds `release`.
 namespace suspend
 
 priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
@@ -248,12 +248,13 @@ priv fn load1() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malform
     words(std.sys.Fs.read_text("/proc/loadavg")?)[0].clone()
 }
 
-/// Whether some socket listens on PORT (8080 is 1F90 in /proc/net/tcp; 0A is LISTEN).
-priv fn listening() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// Whether some socket listens on the port written `hex` in /proc/net/tcp (PORT is 1F90; 0A is
+/// LISTEN).
+priv fn listening(hex: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         for line in std.sys.Fs.read_text(table)?.lines() {
             let f = words(line.clone())
-            if f.len() > 3 && f[1].ends_with(":1F90") && f[3] == "0A" {
+            if f.len() > 3 && f[1].ends_with(":$hex") && f[3] == "0A" {
                 return true
             }
         }
@@ -267,7 +268,7 @@ priv fn listening() -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Ma
 priv fn loaded(pid: u32, clients: str, seconds: str) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     try {
         // Until it listens or has exited; nothing is timed out.
-        while !listening()? && status_field(pid, "State:")? != "Z" {
+        while !listening("1F90")? && status_field(pid, "State:")? != "Z" {
             std.sys.Clock.sleep(std.time.millis(10))
         }
         if status_field(pid, "State:")? == "Z" {
@@ -349,11 +350,11 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
 // ----------------------------------------------------------------
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live | release BASE [TAG]")
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live | apps test|profile NAME | apps compare NAME RUNS | release BASE [TAG]")
     2
 }
 
-priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, std.json.Bad, std.Malformed, std.Overflow, Failed } {
     let args = std.os.args()
     let verb = if args.is_empty() { "" } else { args[0].clone() }
@@ -373,6 +374,12 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         suite(args[1].clone())?
     } else if verb == "live" && args.len() == 1 {
         live()?
+    } else if verb == "apps" && args.len() == 3 && args[1] == "test" {
+        app_test(app_of(args[2])?)?
+    } else if verb == "apps" && args.len() == 3 && args[1] == "profile" {
+        app_profile(app_of(args[2])?)?
+    } else if verb == "apps" && args.len() == 4 && args[1] == "compare" {
+        app_compare(app_of(args[2])?, std.num.parse_u64(args[3])?)?
     } else if verb == "release" && (args.len() == 2 || args.len() == 3) {
         release(args[1].clone(), if args.len() == 3 { args[2].clone() } else { "" })?
     } else {
@@ -381,9 +388,9 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     try {
-        dispatch()?
+        provide { std.tasks.PoolTasks } { dispatch()? }
     } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("suspend: ${kind.message()}: $path")
