@@ -3656,7 +3656,7 @@ test "query v2 profile: added decl records PendingDecl fallback and Telemetry si
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()].calls == 0
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureReadHash.wire_ordinal()].calls == 0
         // Adding a non-plain declaration in the edited file leaves it pending -> PendingDecl.
-        let two_src = "namespace app\npub fn one() -> u64 { 1 }\npub struct Two { x: u64 }\n"
+        let two_src = "namespace app\npub fn one() -> u64 { 1 }\n@derive(Copy)\npub struct Two { x: u64 }\n"
         std.sys.Fs.write("$root/lib.blood", std.bytes.of_str(two_src))?
         let p2 = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut p2)?.code == 0u8
@@ -3952,7 +3952,7 @@ test "an added file that could reach a sealed lookup takes the full stage and re
             // A sealed name as a namespace makes it a dot owner.
             "namespace app.helper;\npub fn tail() -> u64 { 3 }\n",
             // A nominal, an exported function, a derive and a parse error.
-            "namespace app_shape;\npub struct Pair { a: u64 }\n",
+            "namespace app_shape;\n@derive(Copy)\npub struct Pair { a: u64 }\n",
             "namespace app_export;\n@export(\"app_export_go\") pub fn go() -> i64 { 4 }\n",
             "namespace app_broken;\npub fn broken( -> u64 { 5 }\n",
             // Two declarations claiming one label.

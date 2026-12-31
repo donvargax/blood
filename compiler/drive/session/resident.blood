@@ -31,7 +31,7 @@ priv fn resident_open(
 ) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if r.keep && !policy.is_frozen() {
         let state = resident_take(mut r, store_dir)
-        let kept = blood.query.ResidentState.take_session(mut state, store_dir, backing.clone())
+        let kept = blood.query.ResidentState.take_session(mut state, store_dir, backing)
         resident_put(mut r, store_dir, move state)
         if move kept is .Some(owner) {
             if owner.owner().scope == blood.store_v2.branch_scope(writer, branch) {

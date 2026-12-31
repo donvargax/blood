@@ -1118,7 +1118,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
 
         // 5. Adding a struct falls back past checkout_edit; the backed overlay keeps std rows
         // unloaded across the addition, a type-error edit, a fix, and deleting a user decl.
-        let with_struct = "namespace app\n\npub struct Extra { a: u64 }\n\n"
+        let with_struct = "namespace app\n\n@derive(Copy)\npub struct Extra { a: u64 }\n\n"
         with_struct.push("pub fn main() -> u64 {\n    let e = Extra { a: 2 }\n")
         with_struct.push("    helper(e.a) + std.dbl(1)\n}\n")
         let resolved_sysroot = std.sys.Fs.resolve(sysroot) ?? sysroot.clone()
@@ -1143,7 +1143,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
                 .DocumentSymbols { result, .. } => assert result.len() == 2
                 _ => assert false
             }
-            let bad_struct = "namespace app\n\npub struct Extra { a: u64 }\n\n"
+            let bad_struct = "namespace app\n\n@derive(Copy)\npub struct Extra { a: u64 }\n\n"
             bad_struct.push("pub fn main() -> u64 {\n    let e = Extra { a: \"no\" }\n    e.a\n}\n")
             let d6 = lt_doc(err_uri.clone(), 7, bad_struct)
             let r6 = provide { LtProofCountFs } {
@@ -1170,7 +1170,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
         }
         let h_off = lt_find_byte(with_struct, "std.dbl") + 4
         assert lt_hover_has(mut be, err_uri, with_struct, h_off, "dbl", "Doubles a number")
-        let only_struct = "namespace app\n\npub struct Extra { a: u64 }\n"
+        let only_struct = "namespace app\n\n@derive(Copy)\npub struct Extra { a: u64 }\n"
         let d8 = lt_doc(err_uri.clone(), 9, only_struct.clone())
         let r8 = lsp_backend_handle(mut be, .DidChange { doc: d8 })
         let .Some((_, diags8)) = lt_diags_for(r8, err_uri) else { assert false; return }
@@ -1369,7 +1369,7 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
         // BLOOD_STD_SNAPSHOT exercises the full-stage importer fallback and also attaches proofs.
         let main_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
         let edited_src = "namespace app;\n\npub fn main() -> u64 {\n    std.dbl(3)\n}\n\n"
-        edited_src.push("pub struct Added { x: u64 }\n")
+        edited_src.push("@derive(Copy)\npub struct Added { x: u64 }\n")
         let be_ov = lsp_backend_new(LspBackendConfig {
             root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()),
             identity: id.clone(),
@@ -1790,7 +1790,7 @@ pub fn broken(b: MyBox) -> u64 {
         // Upgraded sysroot does not match the pinned v1 backing, so adding a struct fails closed
         // to the full-stage importer instead of reusing the backed overlay.
         assert be_u.std_lib.files is .None
-        let up_src = "${clean_src}\npub struct Added { x: u64 }\n"
+        let up_src = "${clean_src}\n@derive(Copy)\npub struct Added { x: u64 }\n"
         let ru2 = lsp_backend_handle(mut be_u, .DidChange { doc: lt_doc(uri.clone(), 2, up_src) })
         let .Some((_, up_diags)) = lt_diags_for(ru2, uri) else { assert false; return }
         assert up_diags.len() == 0

@@ -1,0 +1,45 @@
+/// The source-tree server over a tiny tree (`serve.blood`).
+namespace blood.drive;
+
+test "truth: a tiny tree is recorded, loaded and read back" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("bsat")?
+        defer { let _ = try dir.close() }
+        let top = dir.path.clone()
+        std.sys.Fs.make_dir_all("$top/src/a/src")?
+        std.sys.Fs.write("$top/src/workspace.blood", std.bytes.of_str("Workspace { members: [\"a\"] }\n"))?
+        std.sys.Fs.write("$top/src/a/package.blood", std.bytes.of_str("Package {\n    name: \"a\"\n}\n"))?
+        std.sys.Fs.write("$top/src/a/src/lib.blood", std.bytes.of_str("namespace a\n\n// ordinary comment\npub fn one() -> i64 { 1 }\n\npub fn two() -> i64 { one() + one() }\n\ntest \"tiny: one\" {\n    let _ = one()\n}\n"))?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize_atomic("$top/truth", 1u64, "main", mut cuts)?
+        let session = blood.store_v2.recover_tip("$top/truth")?
+        let srv = TruthServer { store_dir: "$top/truth", root: "$top/root", db: "$top/db", session, compiler: truth_compiler(store_only_identity()?) }
+        defer resident_close(mut srv.compiler.resident)
+        dbg(truth_record_tree(mut srv, "$top/src")?)
+        truth_load(mut srv)?
+        truth_write_assets(mut srv, "$top/root")?
+        assert srv.files.len() == 3u64
+        assert srv.tree.len() == 1u64
+        assert std.sys.Fs.exists("$top/root/a/package.blood")?
+        let base = blood.store_v2.snapshot_text(srv.session.current())
+        let found = srv.session.find_revision(base)?
+        assert found is .Some(_)
+        assert truth_order_of(srv, "a/src/lib.blood", "pub fn one") != 0u64
+        let body = "// ordinary comment\npub fn one() -> i64 { 2 }\n\n"
+        let up_ops: Vec<TruthOp> = [TruthOp { kind: "update", file: "a/src/lib.blood", label: "pub fn one", after: "", text: body, order: 0u64 }]
+        let good = truth_edit(mut srv, base, mut up_ops)?
+        dbg(good.body)
+        assert good.ok
+        let added = "pub fn three() -> i64 { missing() }\n"
+        let add_ops: Vec<TruthOp> = [TruthOp { kind: "create", file: "a/src/lib.blood", label: "", after: "pub fn two", text: added, order: 0u64 }]
+        let bad = truth_edit(mut srv, blood.store_v2.snapshot_text(srv.session.current()), mut add_ops)?
+        dbg(bad.body)
+        assert !bad.ok
+        assert !std.sys.Fs.exists("$top/root/a/src/lib.blood")?
+        let input = TruthInput {}
+        let words: Vec<str> = ["test", "a/src/lib.blood", "-k", "tiny"]
+        let ran = truth_handle(mut srv, words.view_of(), mut input)?
+        dbg(ran.body)
+        assert ran.ok
+    }
+}

@@ -1113,7 +1113,7 @@ test "checkout_index: differential parity on admit_added, pending, removed decl,
 
     // Removed decl in edited file.
     let rem_delta = sv3_upsert_delta([sv3_unit("src/base.blood", "namespace ca;\npub fn keep() -> u64 { 1 }\n")])
-    let r_rem = assert_checkout_parity(entries.clone(), rem_delta, no_add.clone(), .WhenClean)?
+    let r_rem = assert_checkout_parity(entries.clone(), rem_delta, no_add, .WhenClean)?
     assert !(r_rem.opened && r_rem.included)
 
     // Mixed clean + whole-file-faulted edits return `FallbackParseFault` in either file order.
@@ -1130,7 +1130,7 @@ test "checkout_index: differential parity on admit_added, pending, removed decl,
     // Rebuilding without src/drop_me.blood matches streaming without it.
     let kept: Vec<CheckoutEntry> = [e.clone() for e in entries if e.path != "src/drop_me.blood"]
     let edit_base = sv3_upsert_delta([sv3_unit("src/base.blood", "namespace ca;\npriv fn seed() -> u64 { 8 }\npub fn keep() -> u64 { seed() + 1 }\n")])
-    let _ = assert_checkout_parity(kept.clone(), edit_base, no_add, .WhenClean)?
+    let _ = assert_checkout_parity(kept, edit_base, no_add, .WhenClean)?
 
     // Rebuilding with a renamed file matches streaming and exposes only the new path.
     let new_e = make_pub_entry(100, "src/renamed_new.blood", "ca", "moved_fn", 0)

@@ -50,6 +50,9 @@ pinned AWS-LC archive in `v1/pkgs/native` and the licenses. The directory has th
 the suspend image use. The image is Ubuntu 24.04 with Clang and LLD 23 (23.1.8 or later) from
 apt.llvm.org, x86-64 only. A program it builds needs the glibc of Ubuntu 24.04 (2.39) or a newer one.
 
+The directories under `share` are owned by root with mode 0700, so another user cannot read them. A
+consumer that runs as a different user has to open them when it copies `share`.
+
 ## Checks
 
 [`live-edit.yml`](../../.github/workflows/live-edit.yml) runs on a push to `live-edit` and publishes

@@ -499,7 +499,7 @@ test "adding a fresh file against staged-catalog avoids LayoutChanged and empty 
         assert qv2_run(CliInvocation { read_only_store: true, ..chk_a.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?.code == 1u8
 
         // 4. Adding a declaration inside an existing sealed namespace still falls back (`LayoutChanged`).
-        std.sys.Fs.write("$root/a/src/conflict.blood", std.bytes.of_str("namespace a;\npub fn dup() -> u64 { 3u64 }\n"))?
+        std.sys.Fs.write("$root/a/src/conflict.blood", std.bytes.of_str("namespace a;\n@derive(Copy)\npub struct Dup { x: u64 }\n"))?
         let p_conf = qv2_test_profile()
         assert qv2_run(chk_a, root, mut lib, id.clone(), mut p_conf)?.code == 0u8
         assert p_conf.stats[stage_ord].calls == 1u64
@@ -2864,16 +2864,16 @@ test "scoped check advances staged-only head on PendingDecl, NonFnEdit, and Cata
         )?
         let b_path = "$root/b/src/lib.blood"
 
-        // 1. PendingDecl (new struct), NonFnEdit (enum variant), and untagged `checkout_edit`
-        //    bailouts that inherit CatalogMismatch (visibility flip, @export rename, and adding a
-        //    fn in a shared multi-file namespace) each advance the staged-only head once so the
+        // 1. PendingDecl (new derived struct), NonFnEdit (enum variant), and untagged `checkout_edit`
+        //    bailouts that inherit CatalogMismatch (visibility flip, @export rename, and the flip
+        //    back) each advance the staged-only head once so the
         //    repeat scoped check skips full staging.
         let steps: Vec<(str, blood.drive_core.QueryFallback)> = [
-            ("${b0}pub struct Added { x: u64 }\n", .PendingDecl),
-            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .NonFnEdit),
-            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .CatalogMismatch),
-            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .CatalogMismatch),
-            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n", .CatalogMismatch),
+            ("${b0}@derive(Copy)\npub struct Added { x: u64 }\n", .PendingDecl),
+            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n", .NonFnEdit),
+            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n", .CatalogMismatch),
+            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n", .CatalogMismatch),
+            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n", .CatalogMismatch),
         ]
         for i in 0..steps.len() {
             let (src, want_fb) = steps[i]
@@ -2915,9 +2915,9 @@ test "scoped check advances staged-only head on PendingDecl, NonFnEdit, and Cata
         assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
         let sealed_head = std.sys.Fs.read("$cache/HEAD")?
         let post_seal: Vec<str> = [
-            "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\npub struct After { y: u64 }\n",
-            "namespace b\npub enum Mode { A, B, C }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n",
-            "namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n",
+            "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n@inline\npub fn added_fn() -> u64 { 3 }\n@derive(Copy)\npub struct After { y: u64 }\n",
+            "namespace b\npub enum Mode { A, B, C }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n@inline\npub fn added_fn() -> u64 { 3 }\n",
+            "namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\n@derive(Copy)\npub struct Added { x: u64 }\n@inline\npub fn added_fn() -> u64 { 3 }\n",
         ]
         for src in post_seal {
             std.sys.Fs.write(b_path, std.bytes.of_str(src))?
@@ -2955,7 +2955,7 @@ test "blood test advances staged-only head on checkout_edit fallbacks" {
         let other = "$dir/other"
         let a_src = "namespace a\ntest \"ok\" { assert one() == 1u64 }\n"
         let b0 = "namespace b\npub enum Mode { A }\npub fn b1() -> u64 { 1 }\n"
-        let b_final = "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\npub struct Added { x: u64 }\n"
+        let b_final = "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@derive(Copy)\npub struct Added { x: u64 }\n"
         let sib_src = "namespace b\npub fn sib() -> u64 { 0 }\n"
         for (ws, b_src, sib) in [
             (root.clone(), b0.clone(), "sib.blood"),
@@ -2992,8 +2992,8 @@ test "blood test advances staged-only head on checkout_edit fallbacks" {
         // 1. PendingDecl, NonFnEdit, and CatalogMismatch (visibility flip) each advance once via
         //    the backed overlay so the repeat `blood test` hits `checkout_edit`.
         let steps: Vec<(str, blood.drive_core.QueryFallback)> = [
-            ("${b0}pub struct Added { x: u64 }\n", .PendingDecl),
-            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\npub struct Added { x: u64 }\n", .NonFnEdit),
+            ("${b0}@derive(Copy)\npub struct Added { x: u64 }\n", .PendingDecl),
+            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@derive(Copy)\npub struct Added { x: u64 }\n", .NonFnEdit),
             (b_final.clone(), .CatalogMismatch),
         ]
         for i in 0..steps.len() {
