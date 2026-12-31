@@ -1,0 +1,194 @@
+/// End to end tests of `blood build --kernel-filter`: each builds a program that asks the kernel
+/// itself, through a C call, so only the installed filter can refuse it, and runs it.
+namespace blood.drive;
+
+/// A `main` that opens a TCP socket through C: exit 0 when the kernel allows it, 1 when it does not.
+priv fn kf_socket_main(ns: str, needs_row: str, wiring: str) -> str {
+    "namespace ${ns};\n${KF_SOCKET}pub fn main() -> u8 ${needs_row} { provide { ${wiring} } { kf_try_socket() } }\n"
+}
+
+priv const KF_SOCKET: str = """
+priv extern service Sock {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+}
+
+priv fn kf_try_socket() -> u8 needs { Sock } {
+    try { let _ = Sock.socket(2, 1, 0)?; 0u8 } catch { std.os.Errno { .. } => 1u8 }
+}
+
+"""
+
+/// The test's workspace: `app` holds every capability, `narrow` only `.Stdio`.
+priv fn kf_workspace(dir: str, std_mounted: bool) needs { std.sys.Fs } {
+    let members = if std_mounted { "\"app\", \"narrow\"" } else { "\"std\", \"app\", \"narrow\"" }
+    b2b_put(dir, "workspace.blood", "Workspace { members: [${members}] }\n")
+    let ffi = "ffi: .Some { value: Ffi { symbols: [\"socket\", \"open\"] } }"
+    b2b_put(dir, "app/package.blood", "Package { name: \"app\", ${ffi} }\n")
+    b2b_put(dir, "narrow/package.blood", "Package { name: \"narrow\", caps: [.Stdio], ${ffi} }\n")
+    b2b_put(dir, "narrow/empty.blood", "namespace narrow;\n")
+}
+
+priv fn kf_exit(bin: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let run = std.sys.command(bin)
+    std.sys.timeout(mut run, 30_000_000_000u64)
+    blood.drive_core.exit_code(std.sys.Process.run_status(run)?.status)
+}
+
+priv fn kf_build(
+    dir: str, db: str, entry: str, out: str, filter: Option<str>, mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.os.Errno } {
+    let cmd = Command.Build { entry: entry.clone(), out: out.clone(), kernel_filter: filter.clone() }
+    let rep = tgt_run_with_std(tgt_inv(db, cmd), dir, mut lib, id)?
+    if rep.code != 0u8 { std.os.eprint(rep.text)? }
+    assert rep.code == 0u8
+    rep.text.clone()
+}
+
+priv fn kf_host() -> bool needs { std.os.Libc } {
+    std.os.linux() && blood.drive_core.host_target_triple().starts_with("x86_64")
+}
+
+@timeout(secs: 120)
+test "kernel filter: the switch is part of the build, and a main that declares nothing loses the network" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !kf_host() { return }
+        blood.dev_x64.enable_test_host_override()
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all(proj)?
+        let (lib, id, mounted) = drive_stage_std(proj)?
+        kf_workspace(proj, mounted)
+        b2b_put(proj, "app/bare.blood", kf_socket_main("bare", "", "Sock"))
+
+        // Unfiltered, the probe opens its socket, so a refusal below is the filter's.
+        let plain = kf_build(proj, db, "bare.main", "$dir/bare", .None, mut lib, id)?
+        assert kf_exit("$dir/bare")? == 0
+        assert !plain.contains("warning:")
+        // The same program, same store, same output path, switch on and off again.
+        let _ = kf_build(proj, db, "bare.main", "$dir/bare", .Some(""), mut lib, id)?
+        assert kf_exit("$dir/bare")? == 1
+        let _ = kf_build(proj, db, "bare.main", "$dir/bare", .None, mut lib, id)?
+        assert kf_exit("$dir/bare")? == 0
+    }
+}
+
+@timeout(secs: 120)
+test "kernel filter: main's needs, a default layer and a provide each open the network" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !kf_host() { return }
+        blood.dev_x64.enable_test_host_override()
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all(proj)?
+        let (lib, id, mounted) = drive_stage_std(proj)?
+        kf_workspace(proj, mounted)
+        b2b_put(proj, "app/declared.blood", kf_socket_main("declared", "needs { std.sys.Net }", "Sock"))
+        b2b_put(proj, "app/provided.blood", kf_socket_main("provided", "", "Sock, std.sys.Net.Live"))
+        // A declared service of the program's own, whose default layer is what needs the network.
+        b2b_put(proj, "app/defaulted.blood", """
+namespace defaulted;
+priv service Mail default Mail.Wire { fn address() -> u8; }
+priv layer Mail.Wire: Mail needs { std.sys.Net } { fn address() -> u8 { 0u8 } }
+${KF_SOCKET}pub fn main() -> u8 needs { Mail } { provide { Sock } { kf_try_socket() + Mail.address() } }
+""")
+
+        for entry in ["declared", "provided", "defaulted"] {
+            let text = kf_build(proj, db, "${entry}.main", "$dir/${entry}", .Some(""), mut lib, id)?
+            assert kf_exit("$dir/${entry}")? == 0
+            assert !text.contains("warning:")
+        }
+    }
+}
+
+@timeout(secs: 120)
+test "kernel filter: providing the whole host warns on every build, and caps bound it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !kf_host() { return }
+        blood.dev_x64.enable_test_host_override()
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all(proj)?
+        let (lib, id, mounted) = drive_stage_std(proj)?
+        kf_workspace(proj, mounted)
+        b2b_put(proj, "app/whole.blood", kf_socket_main("whole", "", "Sock, std.sys.Host"))
+        b2b_put(proj, "narrow/main.blood", kf_socket_main("narrow", "", "Sock, std.sys.Host"))
+
+        // A warning, not a refusal, and it is not lost on a second build.
+        for _ in 0..2 {
+            let text = kf_build(proj, db, "whole.main", "$dir/whole", .Some(""), mut lib, id)?
+            assert text.contains("warning: `main` provides std.sys.Host")
+        }
+        assert kf_exit("$dir/whole")? == 0
+        // `caps: [.Stdio]` bounds the whole host.
+        let _ = kf_build(proj, db, "narrow.main", "$dir/narrow", .Some(""), mut lib, id)?
+        assert kf_exit("$dir/narrow")? == 1
+    }
+}
+
+@timeout(secs: 120)
+test "kernel filter: a folder bounds files, and an in-memory provider grants none" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !kf_host() { return }
+        blood.dev_x64.enable_test_host_override()
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all(proj)?
+        std.os.mkdir_all("$dir/inside")?
+        std.os.mkdir_all("$dir/outside")?
+        b2b_put("$dir/inside", "in.txt", "in")
+        b2b_put("$dir/outside", "out.txt", "out")
+        let (lib, id, mounted) = drive_stage_std(proj)?
+        kf_workspace(proj, mounted)
+        // Exit bits: 1 read inside, 2 read outside, 4 write outside.
+        b2b_put(proj, "app/files.blood", """
+namespace files;
+
+priv fn reads(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.read(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn writes(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, "x")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    let code = 0u8
+    if reads("${dir}/inside/in.txt") { code += 1u8 }
+    if reads("${dir}/outside/out.txt") { code += 2u8 }
+    if writes("${dir}/outside/new.txt") { code += 4u8 }
+    code
+}
+""")
+        b2b_put(proj, "app/memory.blood", """
+namespace memory;
+
+priv extern service Raw {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+}
+
+pub fn main() -> u8 {
+    provide { Raw, std.sys.MemFs, std.mem.Arena } {
+        try { let _ = Raw.open(std.ffi.CStr.from_str("${dir}/outside/out.txt")?, 0)?; 0u8 } catch {
+            std.os.Errno { .. } => 1u8,
+            std.Malformed { .. } => 2u8,
+        }
+    }
+}
+""")
+        let _ = kf_build(proj, db, "files.main", "$dir/open", .Some(""), mut lib, id)?
+        assert kf_exit("$dir/open")? == 7
+        let _ = kf_build(proj, db, "files.main", "$dir/boxed", .Some("$dir/inside"), mut lib, id)?
+        assert kf_exit("$dir/boxed")? == 1
+        let _ = kf_build(proj, db, "memory.main", "$dir/memory", .Some(""), mut lib, id)?
+        assert kf_exit("$dir/memory")? == 1
+    }
+}

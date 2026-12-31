@@ -806,6 +806,7 @@ priv fn close_try_delta_snapshot_body(
         graph_nodes: inputs.graph.clone()
         test_cones, test_case_plans
         native_roots: inputs.native_roots.clone()
+        root: inputs.root
     }
     let need_tail = dirty_contracts.len() != 0
     let has_meta_edits = dirty_updates.len() != 0 || call_updates.len() != 0

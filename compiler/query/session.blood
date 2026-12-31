@@ -79,6 +79,8 @@ pub struct LinkInputs {
     /// Transitive unit ids owned exclusively by `prop_runtime` for `Subject.Group` test cohorts,
     /// retained only when a sliced subset includes a taped test.
     pub prop_runtime_units: Vec<blood.link.UnitId> = []
+    /// What the program's `main` holds (`RootRights`); empty for tests and libraries.
+    pub root: blood.RootRights = blood.RootRights {}
 }
 
 /// Lightweight resolved metadata for one test in a cohort `.TestManifest` facet.

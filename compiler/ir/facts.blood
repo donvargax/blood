@@ -195,6 +195,8 @@ pub struct FactsSig {
     /// Per-op `may_interrupt` for `SigNode.Impl` (in trait-op order) and `SigNode.Service`
     /// (in `defaults` order); empty when `!may_interrupt` or not an impl or service.
     op_may_interrupt: Vec<bool> = []
+    /// Set only for a function shaped like a program root; see `RootRights`.
+    root: RootRights = RootRights {}
 }
 
 /// Foreign `needs` classification of a layer provider at a `provide` site, shared by `Check` and
@@ -251,7 +253,18 @@ pub struct ProvideCheck {
     /// Outer eager or confirmed-allowed vouched platform-bridge layers whose target caps may
     /// expand `avail` once `Access` confirms their non-zero `ambient_caps | host_reach`.
     outer: Vec<ProvideGrant> = []
+    /// Set only on the extra record a program `main` gets per `provide`: every provider it names,
+    /// lazy bundle members included, for the kernel filter's rights (`RootRights`).
+    root: Vec<SlotPath> = []
+    /// That `provide` names `std.sys.Host`.
+    root_host: bool = false
 }
+
+/// What a program's `main` holds, for `blood build --kernel-filter`: the capability bits of its
+/// `needs`, of the default layers built for them and of the providers it names in `provide`, never
+/// past the package's `caps`; and whether it provides the whole host.
+@derive(Eq, bind.Pack, Copy)
+pub struct RootRights { pub caps: u32 = 0u32, pub whole_host: bool = false }
 
 @derive(Eq, Copy)
 pub enum Release { Read, Copy, Take, DropAfter }

@@ -3973,8 +3973,12 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if g.len() == 0 { fail blood_core.ReadFault.Inconsistent }
         (move g, Vec.new<TestConeSpec>(), move nr)
     }
+    let root_rights = blood.RootRights {}
+    if !library && roots is .Main { entry: main_lin } {
+        if FrontReads.loan(mut ctx, as_id(main_lin))? is .Ready(.Some(facts)) { root_rights = facts.root }
+    }
     let request = LinkRequest { roots, target: target.triple, exports, state: target.state }
-    let inputs = LinkInputs { request, units, graph, cones, cases, native_roots, prop_runtime }
+    let inputs = LinkInputs { request, units, graph, cones, cases, native_roots, prop_runtime, root: root_rights }
     let is_tests = inputs.request.roots is .Tests
     // Pre-size from the fetched `.DevRow` byte total plus `CloseNode` key and header headroom so
     // multi-megabyte `LinkInputs` pack without repeated doubling from `blood_core.packed`'s 64 B.
@@ -4118,6 +4122,7 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
     let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target.triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode) ?? fail blood_core.ReadFault.Inconsistent
     program.graph_nodes = ready.graph.clone()
     program.native_roots = ready.native_roots.clone()
+    program.root = ready.root
     if roots is .Tests {
         program.test_cones = ready.cones.clone()
         program.test_case_plans = ready.cases.clone()

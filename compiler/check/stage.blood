@@ -677,7 +677,7 @@ priv fn check_pending_finish(
     let raw_provides: Vec<blood.ProvideCheck> = std.mem.take(mut s.provides)
     let provides: Vec<blood.ProvideCheck> = []
     for pc in raw_provides {
-        if pc.layers.len() != 0 { provides.push(pc.clone()) }
+        if pc.layers.len() != 0 || pc.root.len() != 0 { provides.push(pc.clone()) }
     }
     for pc in ops.provides {
         if pc.layers.len() != 0 { provides.push(pc.clone()) }

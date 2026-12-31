@@ -1,8 +1,9 @@
 # Blood with live editing
 
 This branch is Blood v0.0.28 (`c3b7430d`) plus a server that keeps a program's source and checks
-each edit to it. The standard library, the packages and code generation are stock's, so a program it
-builds has stock task and wait behaviour.
+each edit to it, and a build switch for a [kernel filter](#kernel-filter). The standard library and
+the packages are stock's, and without that switch so is code generation, so a program it builds has
+stock task and wait behaviour.
 
 ## What it adds
 
@@ -12,6 +13,17 @@ builds has stock task and wait behaviour.
 - `try` checks an edit and runs the tests you name without recording it.
 - `check` after an edit that adds names binds the files the edit can reach instead of staging the
   whole program again. `BLOOD_CHECKOUT_FULL=1` turns that path off, to compare its verdict.
+
+## Kernel filter
+
+`blood build --kernel-filter` makes a Linux x86_64 program's `main` start by installing a seccomp and
+Landlock filter, built from the services `main` declares and provides and never wider than the
+package's `caps`. C constructors have run by then, and a thread one of them started is not under
+Landlock. `--filter-dir DIR` narrows what a file system right reaches to one folder; every filtered
+program can still read the system library folders and a few other places, and one with the right to
+start programs can read and run every file. A program with the network right can connect anywhere.
+The filter is off by default. [What it gives, stops and leaves
+open](../../docs/suspend-decisions/kernel-filter.md).
 
 ## Requests
 

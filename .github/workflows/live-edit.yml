@@ -70,6 +70,18 @@ jobs:
       - name: Tasks and waits, stock and this compiler
         run: ./build/live waits
 
+  filter:
+    name: kernel filter [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Build filtered programs and run them
+        run: build/fork/blood --db "$RUNNER_TEMP/db" test compiler/drive/kernel_filter_tests.blood
+
   offline:
     name: offline crypto and TLS app [blocks]
     needs: build
@@ -100,7 +112,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [build, check, tests, live, offline]
+    needs: [build, check, tests, live, filter, offline]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
