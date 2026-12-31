@@ -17,7 +17,7 @@ priv fn resident_put(mut r: Resident, store_dir: str, move state: blood.query.Re
 }
 
 /// `admit_open_store`, reusing the kept session when it is still current on disk and still
-/// belongs to `branch`.
+/// belongs to `branch` and publication `head`.
 priv fn resident_open(
     mut r: Resident,
     mut disk: blood.drive_core.Disk,
@@ -28,19 +28,20 @@ priv fn resident_open(
     branch: str,
     owner_label: str,
     backing: blood.store_v2.StdBacking,
+    head: blood.store_v2.HeadId,
 ) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if r.keep && !policy.is_frozen() {
         let state = resident_take(mut r, store_dir)
         let kept = blood.query.ResidentState.take_session(mut state, store_dir, backing)
         resident_put(mut r, store_dir, move state)
         if move kept is .Some(owner) {
-            if owner.owner().scope == blood.store_v2.branch_scope(writer, branch) {
+            if owner.head_id() == head && owner.owner().scope == blood.store_v2.branch_scope(writer, branch) {
                 owner.set_owner_label(owner_label)
                 return .Ok(move owner)
             }
         }
     }
-    admit_open_store(mut disk, policy, create_dir, store_dir, writer, branch, .CreateIfMissing, owner_label, backing, .Defer)
+    admit_open_store(mut disk, policy, create_dir, store_dir, writer, branch, .CreateIfMissing, owner_label, backing, .Defer, head)
 }
 
 /// Return a session no evaluation consumed.
