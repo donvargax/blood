@@ -66,6 +66,7 @@ pub fn sig_hash(s: blood.FactsSig) -> blood.Hash {
     bind.Pack.pack(s.op_host_reach, mut bytes)
     bind.Pack.pack(s.may_interrupt, mut bytes)
     bind.Pack.pack(s.op_may_interrupt, mut bytes)
+    bind.Pack.pack(s.root, mut bytes)
     blood.digest(blood.FACTS_SIG_DOMAIN, bytes.view_of())
 }
 

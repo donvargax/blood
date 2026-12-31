@@ -82,6 +82,11 @@ pub struct ClosedBundle {
     /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`LinkInputs.native_roots`),
     /// seeded as live roots by target-dead pruning (`emit_target_dead_units`).
     pub native_roots: Vec<blood.link.UnitId> = []
+    /// What the program's `main` holds (`LinkInputs.root`).
+    pub root: blood.RootRights = blood.RootRights {}
+    /// `blood build --kernel-filter`: the folder `--filter-dir` gave, `""` for none; `.None` without
+    /// the switch. Set by the build, not by the close.
+    pub kernel_filter: Option<str> = .None
     /// Every definition the close read, with the digests a later patch compares.
     tracked: Vec<TrackedDef> = []
     /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization

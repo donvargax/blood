@@ -1119,6 +1119,55 @@ priv fn body_check_self_provides<R: blood_core.Reads + FrontReads>(mut ctx: R, i
     .None
 }
 
+/// What one provider a `main` names costs: `ambient_caps | host_reach` of a layer, read from its
+/// own published facts so a member of a bundle such as `std.sys.Host` answers at any depth.
+/// Anything that is not a layer, such as an `extern service`, costs nothing.
+priv fn body_root_provider_cost<R: blood_core.Reads + FrontReads>(mut ctx: R, env: blood.Sigs, path: blood.SlotPath) -> u32 fails { blood_core.ReadFault } {
+    let .Some(r) = blood.row_from(env, std.u32.MAX, path) else { return 0u32 }
+    let row = r.to_u64()
+    if row >= env.sig_count() || row >= env.lineages.len() { return 0u32 }
+    let sig = env.sig_view(row)
+    let blood.SigNode.Layer { ambient_caps, .. } = sig.node else { return 0u32 }
+    let .Some(lin) = qt_lineage(env.lineages[row]) else { return ambient_caps }
+    let reach: u32 = match body_loan(mut ctx, as_id(lin), sig)? {
+        .Some(facts) => facts.host_reach
+        .None => 0u32
+    }
+    ambient_caps | reach
+}
+
+/// `RootRights` of a function shaped like a program root: what its `needs` name, what the default
+/// layers built for them cost (`entry_loans`) and what each provider it names costs
+/// (`ambient_caps | host_reach`, so an in-memory layer such as `std.sys.MemFs` costs nothing),
+/// never past the package's `caps`.
+priv fn body_root_rights<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    id: blood_core.DefId,
+    env: blood.Sigs,
+    own_row: u32,
+    own_sig: blood.Sig,
+    entry_loans: Vec<(blood_core.DefId, u32)>,
+    provides: Vec<blood.ProvideCheck>,
+    target_os_mask: u8,
+    derived_primary: Option<blood_core.DefId>,
+    mut package_cache: Map<str, PackageGrant>,
+) -> blood.RootRights fails { blood_core.ReadFault } {
+    let caps: u32 = 0u32
+    if own_sig.node is .Fn { needs, .. } { caps = body_needs_caps(env, own_row, needs, target_os_mask)? }
+    for (_, cost) in entry_loans { caps |= cost }
+    let whole_host = false
+    for pc in provides {
+        if pc.root_host { whole_host = true }
+        for path in pc.root { caps |= body_root_provider_cost(mut ctx, env, path)? }
+    }
+    if caps == 0u32 && !whole_host { return blood.RootRights {} }
+    // The package is read only to bound a right that exists.
+    let .Some(own_name) = FrontReads.binding(mut ctx, id)? else { return blood.RootRights {} }
+    let raw_meta = FrontReads.pkg_meta(mut ctx, own_name.pkg)?
+    let meta = body_authority_meta(mut ctx, id, own_name.pkg, move raw_meta, derived_primary, mut package_cache)?
+    blood.RootRights { caps: blood.widen_derived_caps(caps) & entry_root_ceiling(meta), whole_host }
+}
+
 priv fn body_check_entry_providers<R: blood_core.Reads + FrontReads>(
     mut ctx: R,
     id: blood_core.DefId,

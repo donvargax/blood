@@ -52,6 +52,7 @@ Why the fork is built this way, what was not chosen and what that costs:
 - [Waiting tasks are state machines made by Blood's compiler](docs/suspend-decisions/waiting-tasks.md)
 - [The host resumes a library's paused calls](docs/suspend-decisions/libraries.md)
 - [Loop checks are off unless a build asks for them](docs/suspend-decisions/loop-checks.md)
+- [A build can ask for a kernel filter](docs/suspend-decisions/kernel-filter.md)
 
 Narrower choices are explained where the code makes them, such as
 [why a runtime wait stays on its thread](std/rt/smwait.blood) and
@@ -125,6 +126,17 @@ on the thread that started it. Only an export whose arguments and result are pla
 pause this way; other exports, and a host without the hooks, run synchronously. `fork` jobs inside a
 library run on the library's own carriers. This is a test host, not an application server.
 
+## Kernel filter
+
+`blood build --kernel-filter` makes a Linux x86_64 program's `main` start by installing a seccomp and
+Landlock filter, built from the services `main` declares and provides and never wider than the
+package's `caps`. C constructors have run by then, and a thread one of them started is not under
+Landlock. `--filter-dir DIR` narrows what a file system right reaches to one folder; every filtered
+program can still read the system library folders and a few other places, and one with the right to
+start programs can read and run every file. A program with the network right can connect anywhere.
+The filter is off by default. [What it gives, stops and leaves
+open](docs/suspend-decisions/kernel-filter.md).
+
 ## Blood releases
 
 [A workflow](.github/workflows/suspend-release.yml) looks every six hours for a Blood release this branch
@@ -141,9 +153,10 @@ merged by the workflow.
 publishes it as `ghcr.io/donvargax/blood-suspend:COMMIT`, where `COMMIT` is the full 40-character id of
 the pushed commit. The same image is also tagged `VERSION.RUN`, such as `0.0.28.123`: the Blood release
 it is on, then the workflow's run number. Compared part by part as numbers, a higher tag is a newer run.
-The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, an offline app
-and a release `libdemo` library built with the image's own Clang block publishing; the library and
-compiler tests, speed runs, the two programs' jobs and an anonymous pull only report.
+The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, programs
+built with the kernel filter, an offline app and a release `libdemo` library built with the image's own
+Clang block publishing; the library and compiler tests, speed runs, the two programs' jobs and an
+anonymous pull only report.
 [suspend-checks.yml](.github/workflows/suspend-checks.yml) holds the checks that block and
 [suspend-reports.yml](.github/workflows/suspend-reports.yml) the library, compiler, speed and program
 runs. A program's job keeps its timings, profiles and both builds as the artifact `app-NAME`. A

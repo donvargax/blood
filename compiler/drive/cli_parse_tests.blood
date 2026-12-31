@@ -1385,6 +1385,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     }
     if verb == "build" {
         if flag == "--std-store" { return ["build", "--std-store", "ss"] }
+        if flag == "--filter-dir" { return ["build", "app.main", "-o", "out", "--kernel-filter", "--filter-dir", "data"] }
         if flag == "--no-fallback" { return ["build", "--dev", "app.main", "-o", "out", "--no-fallback"] }
         if flag == "--emit" { return ["build", "app.main", "-o", "out", "--emit", "cdylib"] }
         if flag == "-o" { return ["build", "app.main", "-o", "out"] }
@@ -2600,6 +2601,25 @@ test "cli_parse: blood build --loop-checks is off unless given and refuses --emi
     assert try { let _ = pa(["build", "--emit-ir", "--loop-checks", "app.main", "-o", "/tmp/ir"])?; false } catch {
         CliError.BadOperand { verb: "build", arg: "--loop-checks", refusal: true, .. } => true
         _ => ?
+    }
+}
+
+test "cli_parse: blood build --kernel-filter is off unless given, takes a folder and covers executables only" {
+    assert pa(["build", "app.main"])?.cmd is Command.Build { kernel_filter: .None, .. }
+    assert pa(["build", "--kernel-filter", "app.main"])?.cmd is Command.Build { kernel_filter: .Some(""), .. }
+    assert pa(["build", "--kernel-filter", "--filter-dir", "/srv/app", "app.main"])?.cmd is Command.Build { kernel_filter: .Some("/srv/app"), .. }
+    let refused: Vec<(str, Vec<str>)> = [
+        ("--filter-dir", ["build", "--filter-dir", "/srv/app", "app.main"]),
+        ("--filter-dir", ["build", "--kernel-filter", "--filter-dir=", "app.main"]),
+        ("--kernel-filter", ["build", "--kernel-filter", "--cdylib", "app.main"]),
+        ("--kernel-filter", ["build", "--kernel-filter", "--emit", "staticlib", "app.main"]),
+        ("--kernel-filter", ["build", "--kernel-filter", "--export-rt", "app.main"]),
+    ]
+    for (flag, argv) in refused {
+        assert try { let _ = pa(argv.clone())?; false } catch {
+            CliError.BadOperand { arg, refusal: true, .. } => arg == flag
+            _ => ?
+        }
     }
 }
 

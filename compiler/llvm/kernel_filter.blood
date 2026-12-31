@@ -1,0 +1,238 @@
+/// `blood build --kernel-filter`: the Linux x86_64 filter a program's `main` installs as its first
+/// step, after C constructors have run: a seccomp allow-list, and a Landlock rule set for file paths, which
+/// seccomp cannot see. Its rights are `RootRights.caps`, the capability bits of what `main` names in
+/// `needs` and `provide`. Emitted into `entry.ll` with inline `syscall`, so it declares no symbol
+/// that could collide with the runtime's. Anything not listed returns `EPERM`; `io_uring` is never
+/// listed because seccomp does not see its operations. The design and what it leaves open are in
+/// `docs/suspend-decisions/kernel-filter.md`.
+namespace compiler;
+
+/// `caps`: the widened `blood.Cap` bits of `RootRights`. `folder`: the one folder `Cap.Fs` reaches,
+/// besides the baseline reads and what other rights open; `""` leaves `Cap.Fs` the whole file system.
+pub struct KernelFilter { pub caps: u32, pub folder: str }
+
+@derive(Copy)
+priv struct BpfInsn { priv code: u32, priv jt: u32, priv jf: u32, priv k: u32 }
+
+priv const BPF_LD: u32 = 0x20
+priv const BPF_JEQ: u32 = 0x15
+priv const BPF_JGE: u32 = 0x35
+priv const BPF_JSET: u32 = 0x45
+priv const BPF_RET: u32 = 0x06
+
+priv const KF_ALLOW: u32 = 0x7fff0000
+priv const KF_EPERM: u32 = 0x00050001
+priv const KF_ENOSYS: u32 = 0x00050026
+priv const KF_KILL: u32 = 0x80000000
+
+/// What the runtime and libc need whatever a program declares: memory, signals on itself, waiting,
+/// threads, already-open descriptors, and read-only looks at the file system.
+priv const KF_BASE: [u32; 74] = [
+    0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 32, 33,
+    35, 39, 60, 63, 72, 79, 89, 96, 97, 98, 99, 102, 104, 107, 108, 110, 128, 130, 131, 158, 186,
+    202, 204, 217, 218, 219, 221, 228, 229, 230, 231, 232, 233, 262, 267, 269, 270, 271, 273, 281,
+    318, 324, 332, 334, 439, 441, 449,
+]
+/// epoll, eventfd, timerfd, pipes, `dup3`, vectored reads and writes, `getcpu`.
+priv const KF_BASE_EVENTS: [u32; 10] = [283, 284, 286, 287, 290, 291, 292, 293, 295, 309]
+priv const KF_FS: [u32; 34] = [
+    40, 73, 74, 75, 76, 77, 82, 83, 84, 85, 86, 87, 88, 90, 91, 92, 93, 94, 95, 132, 133, 137, 138,
+    235, 258, 259, 260, 263, 264, 265, 266, 268, 280, 285,
+]
+priv const KF_FS_MORE: [u32; 6] = [296, 306, 316, 326, 328, 452]
+priv const KF_NET: [u32; 19] = [40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 275, 288, 299, 307]
+priv const KF_PROCESS: [u32; 19] = [53, 57, 58, 59, 61, 80, 81, 109, 111, 112, 121, 247, 319, 322, 424, 434, 435, 436, 437]
+priv const KF_SIGNALS: [u32; 4] = [128, 130, 282, 289]
+
+priv fn kf_has(caps: u32, cap: blood.Cap) -> bool { (caps & cap.bit()) != 0u32 }
+
+priv fn kf_insn(mut f: Vec<BpfInsn>, code: u32, jt: u32, jf: u32, k: u32) {
+    f.push(BpfInsn { code, jt, jf, k })
+}
+
+priv fn kf_allow_all(mut f: Vec<BpfInsn>, nrs: [u32]) {
+    for nr in nrs {
+        kf_insn(mut f, BPF_JEQ, 0, 1, nr)
+        kf_insn(mut f, BPF_RET, 0, 0, KF_ALLOW)
+    }
+}
+
+/// Syscall `nr`: load the low word of argument `arg`, then `hit` when `code k` holds, else `miss`.
+priv fn kf_arg_test(mut f: Vec<BpfInsn>, nr: u32, arg: u32, code: u32, k: u32, hit: u32, miss: u32) {
+    kf_insn(mut f, BPF_JEQ, 0, 4, nr)
+    kf_insn(mut f, BPF_LD, 0, 0, 16u32 + 8u32 * arg)
+    kf_insn(mut f, code, 0, 1, k)
+    kf_insn(mut f, BPF_RET, 0, 0, hit)
+    kf_insn(mut f, BPF_RET, 0, 0, miss)
+}
+
+/// Syscall `nr` only when argument `arg` is one of `values`.
+priv fn kf_arg_one_of(mut f: Vec<BpfInsn>, nr: u32, arg: u32, values: [u32]) {
+    let n = values.len().to_u32()
+    kf_insn(mut f, BPF_JEQ, 0, 2u32 * n + 2u32, nr)
+    kf_insn(mut f, BPF_LD, 0, 0, 16u32 + 8u32 * arg)
+    for v in values {
+        kf_insn(mut f, BPF_JEQ, 0, 1, v)
+        kf_insn(mut f, BPF_RET, 0, 0, KF_ALLOW)
+    }
+    kf_insn(mut f, BPF_RET, 0, 0, KF_EPERM)
+}
+
+/// The filter, and the indices of the instructions whose `k` start-up replaces with its own pid.
+priv fn kf_filter(caps: u32) -> (Vec<BpfInsn>, Vec<u64>) {
+    let f = Vec.new<BpfInsn>()
+    let pid_slots = Vec.new<u64>()
+    kf_insn(mut f, BPF_LD, 0, 0, 4)
+    kf_insn(mut f, BPF_JEQ, 1, 0, 0xC000003E)
+    kf_insn(mut f, BPF_RET, 0, 0, KF_KILL)
+    kf_insn(mut f, BPF_LD, 0, 0, 0)
+    // The x32 numbers would slip past a list of x86_64 ones.
+    kf_insn(mut f, BPF_JGE, 0, 1, 0x40000000)
+    kf_insn(mut f, BPF_RET, 0, 0, KF_EPERM)
+    kf_allow_all(mut f, KF_BASE)
+    kf_allow_all(mut f, KF_BASE_EVENTS)
+    let fs = kf_has(caps, blood.Cap.Fs)
+    let net = kf_has(caps, blood.Cap.Net)
+    let process = kf_has(caps, blood.Cap.Process)
+    let signals = kf_has(caps, blood.Cap.Signals)
+    // Opens are decided by path, which only Landlock sees: without `Fs` it is always on, and
+    // leaves `/dev/null` as the one place to write.
+    kf_allow_all(mut f, [2u32, 257u32])
+    if fs {
+        kf_allow_all(mut f, KF_FS)
+        kf_allow_all(mut f, KF_FS_MORE)
+    }
+    if net {
+        kf_allow_all(mut f, KF_NET)
+        // AF_UNIX, AF_INET, AF_INET6, AF_NETLINK.
+        kf_arg_one_of(mut f, 41, 0, [1u32, 2u32, 10u32, 16u32])
+    }
+    if signals { kf_allow_all(mut f, KF_SIGNALS) }
+    if process {
+        kf_allow_all(mut f, KF_PROCESS)
+        kf_allow_all(mut f, [56u32, 62u32, 234u32, 302u32])
+    } else {
+        // CLONE_THREAD: a thread stays under this filter; anything else is a new process.
+        kf_arg_test(mut f, 56, 0, BPF_JSET, 0x10000, KF_ALLOW, KF_EPERM)
+        // `clone3` takes a struct seccomp cannot read; glibc falls back to `clone` on ENOSYS.
+        kf_insn(mut f, BPF_JEQ, 0, 1, 435)
+        kf_insn(mut f, BPF_RET, 0, 0, KF_ENOSYS)
+        // `kill` and `tgkill` on itself only; `prlimit64` on itself only.
+        for nr in [62u32, 234u32] {
+            pid_slots.push(f.len() + 2u64)
+            kf_arg_test(mut f, nr, 0, BPF_JEQ, 0, KF_ALLOW, KF_EPERM)
+        }
+        kf_arg_test(mut f, 302, 0, BPF_JEQ, 0, KF_ALLOW, KF_EPERM)
+    }
+    if kf_has(caps, blood.Cap.Tty) {
+        kf_allow_all(mut f, [16u32])
+    } else {
+        // TCGETS, TIOCGWINSZ, FIONREAD, FIONBIO, TCGETS2: asking only, never typing into a terminal.
+        kf_arg_one_of(mut f, 16, 1, [0x5401u32, 0x5413u32, 0x541Bu32, 0x5421u32, 0x802C542Au32])
+    }
+    kf_insn(mut f, BPF_RET, 0, 0, KF_EPERM)
+    (f, pid_slots)
+}
+
+/// One Landlock rule: `access` bits beneath `path`; `required` stops start-up when it cannot open.
+priv struct KfPath { priv path: str, priv access: u64, priv required: bool }
+
+priv const LL_ALL: u64 = 65535
+priv const LL_READ_DIR: u64 = 12
+priv const LL_READ_FILE: u64 = 4
+
+priv fn kf_rule(mut rules: Vec<KfPath>, path: str, access: u64) {
+    rules.push(KfPath { path: path.clone(), access, required: false })
+}
+
+priv fn kf_paths(spec: KernelFilter) -> Vec<KfPath> {
+    let rules = Vec.new<KfPath>()
+    for dir in ["/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/share", "/proc/self", "/sys/devices/system/cpu", "/sys/fs/cgroup"] {
+        kf_rule(mut rules, dir, LL_READ_DIR)
+    }
+    kf_rule(mut rules, "/etc/ld.so.cache", LL_READ_FILE)
+    kf_rule(mut rules, "/dev/urandom", LL_READ_FILE)
+    kf_rule(mut rules, "/dev/null", 6)
+    // Name lookup reads these files, not the rest of `/etc`. A rule follows a symlink and holds the
+    // file it found, so a resolver file replaced after start-up is refused; the resolvers that
+    // replace theirs keep it in one of the two folders.
+    if kf_has(spec.caps, blood.Cap.Net) {
+        for file in ["/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf", "/etc/services", "/etc/protocols"] {
+            kf_rule(mut rules, file, LL_READ_FILE)
+        }
+        kf_rule(mut rules, "/run/systemd/resolve", LL_READ_DIR)
+        kf_rule(mut rules, "/run/NetworkManager", LL_READ_DIR)
+    }
+    if kf_has(spec.caps, blood.Cap.TlsRoots) {
+        for dir in ["/etc/ssl", "/etc/pki", "/etc/ca-certificates"] { kf_rule(mut rules, dir, LL_READ_DIR) }
+    }
+    if kf_has(spec.caps, blood.Cap.Tty) {
+        kf_rule(mut rules, "/dev/tty", 32774)
+        kf_rule(mut rules, "/dev/pts", 32782)
+    }
+    // Run and read any program; what it may then do is still this same filter.
+    if kf_has(spec.caps, blood.Cap.Process) { kf_rule(mut rules, "/", 13) }
+    if kf_has(spec.caps, blood.Cap.Fs) && spec.folder != "" {
+        rules.push(KfPath { path: spec.folder.clone(), access: LL_ALL, required: true })
+    }
+    rules
+}
+
+priv fn kf_hex_digit(v: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    "${digits[v.to_u64()..v.to_u64() + 1u64]}"
+}
+
+priv fn kf_cstring(mut out: str, name: str, text: str) {
+    let body: str = ""
+    for i in 0u64..text.len {
+        let b = text.byte(i)
+        body.push("\\${kf_hex_digit(b >> 4u8)}${kf_hex_digit(b & 15u8)}")
+    }
+    out.push("@$name = private unnamed_addr constant [${text.len + 1u64} x i8] c\"$body\\00\"\n")
+}
+
+/// The definitions of `@__blood_kernel_filter()`, which `main` calls first. Any step the kernel refuses
+/// ends the program with status 71.
+pub fn kernel_filter_ir(spec: KernelFilter) -> str {
+    let out: str = "\n"
+    let (filter, pid_slots) = kf_filter(spec.caps)
+    let n = filter.len()
+    let rows = Vec.new<str>()
+    for i in filter { rows.push("{ i16, i8, i8, i32 } { i16 ${i.code}, i8 ${i.jt}, i8 ${i.jf}, i32 ${i.k} }") }
+    out.push("; kernel filter caps=${spec.caps} instructions=$n\n")
+    out.push("@__blood_kf_filter = internal global [$n x { i16, i8, i8, i32 }] [${c_join(rows)}], align 8\n")
+    out.push("@__blood_kf_prog = internal constant { i16, ptr } { i16 $n, ptr @__blood_kf_filter }, align 8\n")
+    let message = "blood: the kernel refused the kernel filter; not starting\n"
+    kf_cstring(mut out, "__blood_kf_msg", message)
+    let locked = !kf_has(spec.caps, blood.Cap.Fs) || spec.folder != ""
+    let rules = if locked { kf_paths(spec) } else { Vec.new<KfPath>() }
+    for i in 0u64..rules.len() { kf_cstring(mut out, "__blood_kf_path$i", rules[i].path) }
+    out.push("define internal i64 @__blood_kf_sys(i64 %n, i64 %a, i64 %b, i64 %c, i64 %d) {\n  %r = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory}\"(i64 %n, i64 %a, i64 %b, i64 %c, i64 %d, i64 0)\n  ret i64 %r\n}\n")
+    out.push("define internal void @__blood_kf_die() noreturn {\n  %w = call i64 @__blood_kf_sys(i64 1, i64 2, i64 ptrtoint (ptr @__blood_kf_msg to i64), i64 ${message.len}, i64 0)\n  %x = call i64 @__blood_kf_sys(i64 231, i64 71, i64 0, i64 0, i64 0)\n  unreachable\n}\n")
+    out.push("define internal void @__blood_kf_check(i64 %r) {\n  %bad = icmp slt i64 %r, 0\n  br i1 %bad, label %die, label %ok\ndie:\n  call void @__blood_kf_die()\n  unreachable\nok:\n  ret void\n}\n")
+    out.push("define internal void @__blood_kernel_filter() {\nentry:\n")
+    // PR_SET_NO_NEW_PRIVS, which both Landlock and seccomp require of an unprivileged process.
+    out.push("  %nnp = call i64 @__blood_kf_sys(i64 157, i64 38, i64 1, i64 0, i64 0)\n  call void @__blood_kf_check(i64 %nnp)\n")
+    if locked {
+        out.push("  %attr = alloca i64, align 8\n  store i64 $LL_ALL, ptr %attr, align 8\n  %attr_i = ptrtoint ptr %attr to i64\n  %rs = call i64 @__blood_kf_sys(i64 444, i64 %attr_i, i64 8, i64 0, i64 0)\n  call void @__blood_kf_check(i64 %rs)\n  %rule = alloca <{ i64, i32 }>, align 8\n  %rule_i = ptrtoint ptr %rule to i64\n  br label %rule0\n")
+        for i in 0u64..rules.len() {
+            let r = rules[i]
+            // openat(AT_FDCWD, path, O_PATH | O_CLOEXEC)
+            out.push("rule$i:\n  %fd$i = call i64 @__blood_kf_sys(i64 257, i64 -100, i64 ptrtoint (ptr @__blood_kf_path$i to i64), i64 2621440, i64 0)\n")
+            if r.required { out.push("  call void @__blood_kf_check(i64 %fd$i)\n") }
+            out.push("  %miss$i = icmp slt i64 %fd$i, 0\n  br i1 %miss$i, label %rule${i + 1u64}, label %add$i\nadd$i:\n  %ap$i = getelementptr inbounds <{ i64, i32 }>, ptr %rule, i32 0, i32 0\n  store i64 ${r.access}, ptr %ap$i, align 8\n  %fp$i = getelementptr inbounds <{ i64, i32 }>, ptr %rule, i32 0, i32 1\n  %fd32_$i = trunc i64 %fd$i to i32\n  store i32 %fd32_$i, ptr %fp$i, align 4\n  %ar$i = call i64 @__blood_kf_sys(i64 445, i64 %rs, i64 1, i64 %rule_i, i64 0)\n  call void @__blood_kf_check(i64 %ar$i)\n  %cl$i = call i64 @__blood_kf_sys(i64 3, i64 %fd$i, i64 0, i64 0, i64 0)\n  br label %rule${i + 1u64}\n")
+        }
+        out.push("rule${rules.len()}:\n  %rr = call i64 @__blood_kf_sys(i64 446, i64 %rs, i64 0, i64 0, i64 0)\n  call void @__blood_kf_check(i64 %rr)\n  %rc = call i64 @__blood_kf_sys(i64 3, i64 %rs, i64 0, i64 0, i64 0)\n")
+    }
+    if pid_slots.len() > 0 {
+        out.push("  %pid = call i64 @__blood_kf_sys(i64 39, i64 0, i64 0, i64 0, i64 0)\n  %pid32 = trunc i64 %pid to i32\n")
+        for i in 0u64..pid_slots.len() {
+            out.push("  %slot$i = getelementptr inbounds [$n x { i16, i8, i8, i32 }], ptr @__blood_kf_filter, i64 0, i64 ${pid_slots[i]}, i32 3\n  store i32 %pid32, ptr %slot$i, align 4\n")
+        }
+    }
+    // SECCOMP_SET_MODE_FILTER with SECCOMP_FILTER_FLAG_TSYNC, for threads a C constructor started.
+    out.push("  %sc = call i64 @__blood_kf_sys(i64 317, i64 1, i64 1, i64 ptrtoint (ptr @__blood_kf_prog to i64), i64 0)\n")
+    out.push("  %nz = icmp ne i64 %sc, 0\n  br i1 %nz, label %die, label %done\ndie:\n  call void @__blood_kf_die()\n  unreachable\ndone:\n  ret void\n}\n")
+    out
+}

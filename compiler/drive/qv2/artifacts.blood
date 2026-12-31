@@ -844,11 +844,12 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, loop_checks, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, loop_checks, kernel_filter, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
     let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
-    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt, loop_checks }
+    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt, loop_checks, kernel_filter: kernel_filter.clone() }
+    prog.kernel_filter = kernel_filter.clone()
     let purpose: blood.drive_core.EmitPurpose = if dev { .Dev } else { .Release }
     // Preflight both cold builds and warm link-only rebuilds before IR emission, object receipts,
     // or `wasm-ld` so a Clang lacking the `wasm32` backend is blamed up front.
@@ -1693,8 +1694,10 @@ fn qv2_artifacts(
         } else {
             .None
         }
+        let whole_host = env.cmd is .Build { kernel_filter: .Some(_), .. } && library.root.whole_host
         qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode)?
-        return .Built { text: "ok: built ${root.name} -> $out\n" }
+        let warning = if whole_host { "warning: `main` provides std.sys.Host, so the kernel filter allows everything the package's `caps` grant\n" } else { "" }
+        return .Built { text: "${warning}ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }
 }

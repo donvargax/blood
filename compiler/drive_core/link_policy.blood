@@ -390,18 +390,21 @@ pub fn opt_level_is_optimized(level: OptLevel) -> bool { !(level is OptLevel.O0)
 
 /// Explicit CLI overrides for `blood build`. Each `None` field preserves the existing environment
 /// variable (`BLOOD_LTO`/`BLOOD_NO_LTO`, `BLOOD_PGO_*`) or purpose default. `loop_checks` is
-/// `--loop-checks`, which has no variable and is off unless given.
+/// `--loop-checks` and `kernel_filter` is `--kernel-filter` (the folder of `--filter-dir`, or `""`);
+/// neither has a variable and both are off unless given.
 @derive(Eq, bind.Pack)
 pub struct BuildKnobs {
     lto: Option<LtoMode> = Option.None
     pgo: Option<PgoMode> = Option.None
     opt: Option<OptLevel> = Option.None
     loop_checks: bool = false
+    kernel_filter: Option<str> = Option.None
 }
 
-/// Whether `knobs` sets any explicit `--lto`, `--pgo`, `--opt`, or `--loop-checks` override.
+/// Whether `knobs` sets any explicit `--lto`, `--pgo`, `--opt`, `--loop-checks`, or
+/// `--kernel-filter` override.
 pub fn build_knobs_any(knobs: BuildKnobs) -> bool {
-    knobs.lto is Option.Some || knobs.pgo is Option.Some || knobs.opt is Option.Some || knobs.loop_checks
+    knobs.lto is Option.Some || knobs.pgo is Option.Some || knobs.opt is Option.Some || knobs.loop_checks || knobs.kernel_filter is Option.Some
 }
 
 /// Whether `target` (trimmed, without defaulting blank to the host) names a WebAssembly triple or

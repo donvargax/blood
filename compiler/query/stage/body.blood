@@ -339,7 +339,7 @@ priv fn splice_into<R: blood_core.Reads + FrontReads>(mut ctx: R, mut g: blood.c
 }
 
 @derive(Copy)
-priv struct BodyShape { priv is_template: bool, priv has_closures: bool, priv has_contract_bounds: bool }
+priv struct BodyShape { priv is_template: bool, priv has_closures: bool, priv has_contract_bounds: bool, priv root: blood.RootRights = blood.RootRights {} }
 
 /// How one `Access` attempt runs: directly with capability checks and `CheckedUnit` sealing,
 /// collecting a grouped pure-function SCC, or iterating a joint SCC fixpoint with capability
@@ -905,7 +905,10 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         }
     }
     let is_template = body_is_template(env.sig_view(own_ix), cfg, env, self_row)
-    let shape = BodyShape { is_template, has_closures: body_has_closures(cfg, ops), has_contract_bounds }
+    let root = if check_caps && blood.check.provide_fn_has_entry_shape(own_row_sig) {
+        body_root_rights(mut ctx, id, env, own_row, own_row_sig, entry_loans, provides, target_os_mask, derived_primaries.get_cloned(id), mut package_cache)?
+    } else { blood.RootRights {} }
+    let shape = BodyShape { is_template, has_closures: body_has_closures(cfg, ops), has_contract_bounds, root }
     let check = blood.own.SccMemberInput { cfg, env, base_callees: callees, slot_to_member: [], self_row, target_os_mask }
     let ap = blood.drive_core.AccessPhaseStats {}
     if timed { ap.sigs_splice_ns = blood.drive_core.profile_since_ns(t_start, std.rt.monotonic_ns()) }
@@ -996,7 +999,11 @@ priv fn body_finish(
     mut timing: blood.link.PlanUnitTiming,
 ) -> Result<Vec<blood_core.Output>, ConductFault> from {} {
     let lin = as_lineage(id)
-    let BodyShape { is_template, has_closures, has_contract_bounds } = shape
+    let BodyShape { is_template, has_closures, has_contract_bounds, root: rights } = shape
+    if rights.caps != 0u32 || rights.whole_host {
+        checked.facts.sig.root = rights
+        checked.facts.sig.hash = blood.own.sig_hash(checked.facts.sig)
+    }
     let root = body_root_site(cfg)
     // An open body has no single plan to lower here: its arguments are not closed, so this
     // stage seals the checked graph and the signature of the facts it proved, and the stage

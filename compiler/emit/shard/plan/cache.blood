@@ -272,6 +272,10 @@ priv fn emit_entry_cache_key(prog: blood.query.ClosedBundle, const_by_hash: Map<
                 let rc = emit_resolve_callee_with(prog, entry_unit, const_by_hash, mut cache)?
                 if rc.failure is Option.Some { return Option.None }
                 buf.push(1u8); bind.Pack.pack(prog.units[entry_unit].id, mut buf.items); bind.Pack.pack(rc, mut buf.items)
+                match emit_kernel_filter(prog) {
+                    .Some(filter) => { buf.push(1u8); bind.Pack.pack(filter.caps, mut buf.items); bind.Pack.pack(filter.folder, mut buf.items) }
+                    .None => buf.push(0u8)
+                }
             }
             blood.query.BundleEntry.Tests { dispatch_unit, cases } => {
                 if dispatch_unit >= n_units { return Option.None }

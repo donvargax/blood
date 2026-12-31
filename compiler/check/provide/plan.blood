@@ -42,18 +42,31 @@ priv fn provide_host_fix(env: Env, s: State, r: Request) -> str {
     "`$name` becomes one when it is declared `pub fn main()`, not exported to C (read the command line with `std.os.args()`)$entry"
 }
 
+/// The definition a provider written as a name or a call refers to.
+priv fn provide_named_def(env: Env, e: std.meta.Expr) -> Option<std.meta.Def> {
+    if e.id >= env.d.exprs.len() { return .None }
+    match env.d.exprs[e.id] {
+        std.meta.ExprNode.Def { target: ref_, .. } => Option.Some(ref_)
+        std.meta.ExprNode.Call { callee, has_member: false, .. } => Option.Some(callee)
+        _ => Option<std.meta.Def>.None
+    }
+}
+
+/// Whether the provider written as `e` is the whole host, for `RootRights.whole_host`.
+priv fn provide_expr_names_host(env: Env, e: std.meta.Expr) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some(ref_) = provide_named_def(env, e) else { return false }
+    let at = site(e)
+    let t = target(env, ref_, at)?
+    provide_names_host(env, t.path, 0u32, at)?
+}
+
 /// Decision 11: refuses `provide { std.sys.Host }`, `provide { std.sys.Host(...) }`,
 /// `provide { S = std.sys.Host }`, or `provide { S = std.sys.Host(...) }` (or a bundle wrapping
 /// it) outside a program root (`provide_host_root`). A library asks for the services it uses
 /// (`needs { std.sys.Fs }`).
 priv fn provide_host_seal(env: Env, s: State, r: Request, e: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
-    if provide_host_root(env, s, r) || e.id >= env.d.exprs.len() { return }
-    let ref_opt: Option<std.meta.Def> = match env.d.exprs[e.id] {
-        std.meta.ExprNode.Def { target: ref_, .. } => Option.Some(ref_)
-        std.meta.ExprNode.Call { callee, has_member: false, .. } => Option.Some(callee)
-        _ => Option<std.meta.Def>.None
-    }
-    let Option.Some(ref_) = ref_opt else { return }
+    if provide_host_root(env, s, r) { return }
+    let Option.Some(ref_) = provide_named_def(env, e) else { return }
     let at = site(e)
     let t = target(env, ref_, at)?
     if !provide_names_host(env, t.path, 0u32, at)? { return }
@@ -91,6 +104,7 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
     let next_pos: u64 = 0
     let eager_ix: Vec<u64> = []
     let bundle_ps: Vec<blood.SlotPath> = []
+    let names_host = false
     for item in items {
         let item_at = at
         let pinned: Option<blood.SlotPath> = .None
@@ -102,6 +116,7 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
                 if !(arg.convention is std.meta.Convention.Read) { fail missing(site(arg.value), blood.Construct.Provide) }
                 let kind = provide_name_kind(env, mut s, arg.value)?
                 provide_host_seal(env, s, r, arg.value)?
+                names_host = provide_expr_names_host(env, arg.value)? || names_host
                 kind
             }
             std.meta.ProvideItem.Service { service, layer } => {
@@ -110,6 +125,7 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
                 if !(expected.sig.node is blood.SigNode.Service) { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "`${sig_name(env, expected.path)}` is not a service: a `provide` entry pairs a service with a layer that implements it: write `provide { S = L }`, where `L` is declared `layer L: S`" }]) }
                 let (actual, is_bundle, call) = provide_name_kind(env, mut s, layer)?
                 provide_host_seal(env, s, r, layer)?
+                names_host = provide_expr_names_host(env, layer)? || names_host
                 if is_bundle { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "a `provide` entry cannot pin `${sig_name(env, expected.path)}` to a bundle: name a single layer (`provide { S = L }`), or write `provide { B }` to provide the bundle" }]) }
                 if actual.len() != 1 || !effect_contains(env, provided_services(env, actual[0], site(layer))?, expected.path, site(layer))? { fail reject(site(layer), blood.Code.LayerServiceMismatch, [blood.DiagArg.Word { text: "this layer does not provide `${sig_name(env, expected.path)}`: declare it as `layer L: ${sig_name(env, expected.path)}` and implement every op that service declares" }]) }
                 pinned = .Some(expected.path)
@@ -142,11 +158,16 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
             services.push(entry)
         }
     }
+    let root_paths: Vec<blood.SlotPath> = if env.subject_kind is .TopFn && provide_entry_allowed(env) && !provide_platform_home(env) {
+        [p.path.clone() for p in services]
+    } else { [] }
     let eager_ps: Vec<Provided> = [services[i].clone() for i in eager_ix]
     if !provide_opens_region(env, services, at)? {
-        return provide_wired(
+        let value = provide_wired(
             env, mut s, r, services, calls, written, eager_ps, bundle_ps, body, at,
         )?
+        provide_record_root(env, mut s, r, move root_paths, names_host, at)
+        return value
     }
     // A layer named for `Arena` is the region the bare service opens (Issue #148): its block owns
     // what it bumps, frees it on every exit, and refuses a slice that would outlive it.
@@ -156,7 +177,25 @@ pub fn provide_items(env: Env, mut s: State, r: Request, items: Vec<std.meta.Pro
     let n = provide_wired(
         env, mut s, inner, services, calls, written, eager_ps, bundle_ps, body, at,
     )?
+    provide_record_root(env, mut s, r, move root_paths, names_host, at)
     region_leave(env, mut s, r, arena, n)?
+}
+
+/// What a program's `main` provides here, whether or not its body demands it, for `RootRights`: on
+/// this `provide`'s record where it has one, else on a record of its own.
+priv fn provide_record_root(env: Env, mut s: State, r: Request, move paths: Vec<blood.SlotPath>, names_host: bool, at: blood.Site) {
+    if paths.len() == 0 { return }
+    for i in 0..s.provides.len() {
+        if s.provides[i].at == at {
+            s.provides[i].root = move paths
+            s.provides[i].root_host = names_host
+            return
+        }
+    }
+    let record = provide_make_check(env, s, r, 0u32, 0u32, at, [], [])
+    record.root = move paths
+    record.root_host = names_host
+    s.provides.push(move record)
 }
 
 /// Merge a bare `S = L` pin into the first earlier bare pin of the same layer `L` that does not

@@ -407,6 +407,14 @@ priv fn emit_library_metadata_mode(target_triple: str, target: compiler.LlvmTarg
     }
 }
 
+/// The filter `blood build --kernel-filter` asks a program's `main` to install: `None` without
+/// the switch, for a library or for a test batch.
+priv fn emit_kernel_filter(prog: blood.query.ClosedBundle) -> Option<compiler.KernelFilter> {
+    if prog.entry_abi is compiler.EntryAbi.Library || !(prog.entry is blood.query.BundleEntry.Main { .. }) { return .None }
+    let .Some(folder) = prog.kernel_filter else { return .None }
+    .Some(compiler.KernelFilter { caps: prog.root.caps, folder: folder.clone() })
+}
+
 /// `entry.ll` for both programs (infallible and fallible `main`) and test batches through the
 /// one direct `EntryIrSpec` path, using `labels` (`emit_program_label_map`). `main` itself is
 /// emitted and cached as a regular function unit.
@@ -490,7 +498,7 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
             buf_flush_sym: flush, const_trap: emit_const_trap(prog.const_trap), blames, kind, arena_sym, arena_pre_adopt: inp.flags.arena_pre_adopt,
             apple_objc: inp.apple_objc, rt_mode: prog.rt_mode,
             target_attrs: emit_target_cpu_attrs(inp.cfg.cc), cold_syms, strip_blame: inp.omit_blames,
-            prop_rt,
+            prop_rt, kernel_filter: emit_kernel_filter(prog),
         })?
     } catch {
         compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "entry", reason }

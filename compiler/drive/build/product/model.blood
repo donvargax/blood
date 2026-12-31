@@ -322,7 +322,9 @@ fn build_product_file(dir: str, slot: blood_core.ContentDigest) -> CheckoutFile 
 /// (`compiler/emit/*`, `compiler/runner/*` and `CcIdentity`) is folded here explicitly
 /// beside `emitter`: an emitter edit misses every finished artifact.
 fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, request: blood.query.QueryRequest) -> Option<(blood_core.ContentDigest, blood_core.ContentDigest)> needs { std.os.Libc } {
-    let .Build { entry, out, dev, target, kind, symbols, strip_blame, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, loop_checks } = inv.cmd else { return .None }
+    let .Build { entry, out, dev, target, kind, symbols, strip_blame, no_fallback, emit_ir: false, emit_header, state_type: .None, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, loop_checks, kernel_filter } = inv.cmd else { return .None }
+    // A `--kernel-filter` build closes every time: its whole-host warning comes from the close.
+    if kernel_filter is .Some(_) { return .None }
     if !build_product_kind_ok(kind) { return .None }
     if inv.read_only_store || request.mode is .Cold || !request.ban.permits(request.ban, request.domains.check.space) { return .None }
     let host = blood.drive_core.host_target_triple()
@@ -362,7 +364,7 @@ fn build_product_base(disk: blood.drive_core.Disk, inv: CliInvocation, root: str
     }
     // Append explicit --lto/--pgo/--opt/--loop-checks overrides behind a 0xFF sentinel outside Sanitizer's 0..=3 tags
     // (omitted when none is given so plain and sanitized build slots stay byte-identical).
-    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt, loop_checks }
+    let knobs = blood.drive_core.BuildKnobs { lto, pgo: pgo.clone(), opt, loop_checks, kernel_filter: kernel_filter.clone() }
     if blood.drive_core.build_knobs_any(knobs) {
         bind.Pack.pack(0xFFu8, mut slot_bytes.items)
         bind.Pack.pack(knobs, mut slot_bytes.items)
