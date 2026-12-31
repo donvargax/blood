@@ -137,16 +137,14 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
     value
 }
 
-/// EXPERIMENT (call stays on its thread), not for adoption. Runs the job here.
-/// Its queue goes to another thread if it takes long, and then this task parks
-/// and resumes there, on whichever thread has the queue.
+/// EXPERIMENT (stuck thread monitor), not for adoption. Runs the job here. If
+/// the queue went to another thread meanwhile, this task parks and resumes
+/// there, so that this thread stops running tasks.
 @overflow(wrap)
 priv fn sm_stay(job: (u64, u64, u64)) {
     let t = tls_get(TLS_SM_TASK)
-    let c = rt_load_u64(t, T_CARRIER)
-    let mark = sm_call_enter(c)
     provide { JobSys } { JobSys.run(job.0, job.1) }
-    if !sm_call_leave(c, mark) {
+    if sm_lost(t) {
         let _ = sm_count(sm_state(), SM_LOST_N, 1)
         rt_store_u64(t, T_LOST, 1)
         sm_suspend()

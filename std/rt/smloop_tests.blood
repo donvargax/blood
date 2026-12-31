@@ -464,8 +464,10 @@ test "a runtime wait marked as the thread's own hides the task and puts it back"
 // --- every order of one waiter, one notifier and one deadline ---
 //
 // The test is the carrier and both other sides. It calls the runtime's own publish,
-// register, notify, expiry, ready queue, unregister and resume check one at a time,
-// on a private carrier and task. No stack is suspended and no thread is started.
+// settle, take back, notify, expiry, ready queue, unregister and resume check one at
+// a time, on a private carrier and task. No stack is suspended and no thread is
+// started. A wait marked lost had its queue handed to another thread during the turn:
+// the old thread hands the task back, and only the new owner registers or resumes it.
 
 priv const SM_RACE_TIMED: u64 = 0
 priv const SM_RACE_FAR: u64 = 1
@@ -478,6 +480,8 @@ priv const SM_RACE_START: u64 = 0
 priv const SM_RACE_PUBLISHED: u64 = 1
 priv const SM_RACE_PARKED: u64 = 2
 priv const SM_RACE_DONE: u64 = 3
+/// Handed back by a thread that lost the queue, not yet taken back.
+priv const SM_RACE_BACK: u64 = 4
 
 // Steps, and their letters in a trace.
 priv const SM_STEP_PUBLISH: u64 = 0
@@ -487,6 +491,7 @@ priv const SM_STEP_NOTIFY: u64 = 3
 priv const SM_STEP_DEADLINE: u64 = 4
 priv const SM_STEP_EXPIRE: u64 = 5
 priv const SM_STEP_READY: u64 = 6
+priv const SM_STEP_TAKE_BACK: u64 = 7
 
 // Race windows the exhaustive walk must reach.
 priv const SM_SAW_EARLY_NOTIFY: u64 = 0
@@ -496,7 +501,9 @@ priv const SM_SAW_EXPIRY_LOST: u64 = 3
 priv const SM_SAW_NOTIFY_THEN_DUE: u64 = 4
 priv const SM_SAW_RELINK: u64 = 5
 priv const SM_SAW_LATE_NOTIFY: u64 = 6
-priv const SM_SAW: u64 = 7
+priv const SM_SAW_WOKEN_UNSAVED: u64 = 7
+priv const SM_SAW_HANDED_BACK: u64 = 8
+priv const SM_SAW: u64 = 9
 
 /// The real carrier, task and word, beside what the rules say they should hold.
 priv struct SmRace {
@@ -514,11 +521,14 @@ priv struct SmRace {
     queued: bool,
     timer: bool,
     expired: bool,
+    lost: Vec<bool>,
+    /// The new owner already met this wait's wake before its frame was saved.
+    peeked: bool,
     trace: str,
     saw: Vec<u64>,
 }
 
-priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>) -> SmRace {
+priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>, move lost: Vec<bool>) -> SmRace {
     let _ = sm_wait_state()
     let c = sm_zeroed(C_STRIDE)
     let fd = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
@@ -528,7 +538,7 @@ priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>) -> SmRace {
     SmRace {
         c, t, word: sm_zeroed(8), waits, notes, wait: 0, note: 0, stored: false,
         stage: SM_RACE_START, expect: 0, linked: false, queued: false, timer: false,
-        expired: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
+        expired: false, lost, peeked: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
     }
 }
 
@@ -556,6 +566,11 @@ priv fn sm_race_steps(r: SmRace) -> Vec<u64> {
     // ready work, turn after turn, so either can be the next to find something.
     if r.stage == SM_RACE_PARKED && r.timer && r.expired { out.push(SM_STEP_EXPIRE) }
     if r.stage == SM_RACE_PARKED && r.queued { out.push(SM_STEP_READY) }
+    // A new owner may find the wake while the old thread is still saving the frame.
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_BACK) && r.queued && r.lost[r.wait] && !r.peeked {
+        out.push(SM_STEP_READY)
+    }
+    if r.stage == SM_RACE_BACK { out.push(SM_STEP_TAKE_BACK) }
     out
 }
 
@@ -568,6 +583,7 @@ priv fn sm_race_finish(mut r: SmRace) {
     r.stage = SM_RACE_START
     r.expect = sm_race_word(r)
     r.expired = false
+    r.peeked = false
 }
 
 /// The rest of a carrier's wake, as far as the resumed wait's own check.
@@ -582,6 +598,7 @@ priv fn sm_race_resume(mut r: SmRace) -> str {
     if over { sm_race_finish(mut r) }
     else {
         r.stage = SM_RACE_START
+        r.peeked = false
         r.saw[SM_SAW_RELINK] += 1
     }
     ""
@@ -589,9 +606,11 @@ priv fn sm_race_resume(mut r: SmRace) -> str {
 
 /// Takes one step. Returns the rule it broke, or "".
 priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
-    r.trace = "${r.trace}${"PKSNDER"[step..step + 1]}"
+    r.trace = "${r.trace}${"PKSNDERT"[step..step + 1]}"
     if step == SM_STEP_PUBLISH {
         let same = sm_race_word(r) == r.expect
+        // As sm_run does before the turn that makes the wait.
+        atomic_store_at<u64>(r.t + T_RUNNING, 1, .Release)
         if sm_publish(sm_line_for(sm_state(), r.word), r.t, r.word, r.expect) != same { return "a wait is published only while the word is unchanged" }
         if same {
             r.stage = SM_RACE_PUBLISHED
@@ -604,10 +623,22 @@ priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
         let kind = r.waits[r.wait]
         let due = if kind == SM_RACE_TIMED { SM_RACE_DUE } else if kind == SM_RACE_FAR { SM_RACE_NEVER } else { 0u64 }
         rt_store_u64(r.t, T_DUE, due)
-        sm_register(r.c, r.t)
+        if r.lost[r.wait] {
+            sm_settle(r.c, r.t, false)
+            r.stage = SM_RACE_BACK
+            r.saw[SM_SAW_HANDED_BACK] += 1
+            let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+            if (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) != 8 { return "handing a task back rings the queue" }
+        } else {
+            sm_settle(r.c, r.t, true)
+            r.stage = SM_RACE_PARKED
+            r.timer = due != 0
+            if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+        }
+    } else if step == SM_STEP_TAKE_BACK {
+        sm_take_back(r.c)
         r.stage = SM_RACE_PARKED
-        r.timer = due != 0
-        if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+        r.timer = rt_load_u64(r.t, T_DUE) != 0
     } else if step == SM_STEP_STORE {
         atomic_store_at<u32>(r.word, sm_race_word(r) + 1, .SeqCst)
         r.stored = true
@@ -643,7 +674,13 @@ priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
         rt_store_u64(r.c, C_EXPIRING, 0)
         return broke
     } else {
-        if sm_take(r.c, C_READY) != r.t { return "a notified task is on its carrier's ready queue" }
+        if r.stage != SM_RACE_PARKED {
+            if sm_take_ready(r.c) != 0 { return "a task is not resumed before its frame is saved" }
+            r.peeked = true
+            r.saw[SM_SAW_WOKEN_UNSAVED] += 1
+            return ""
+        }
+        if sm_take_ready(r.c) != r.t { return "a notified task is on its carrier's ready queue" }
         r.queued = false
         if r.expired { r.saw[SM_SAW_NOTIFY_THEN_DUE] += 1 }
         return sm_race_resume(mut r)
@@ -674,7 +711,7 @@ priv fn sm_race_check(r: SmRace) -> str {
     if rt_load_u64(r.c, C_NTIMERS) != (if r.timer { 1u64 } else { 0u64 }) || (rt_load_u64(r.t, T_HEAP) != 0) != r.timer {
         return "the timer heap holds only the current wait's deadline"
     }
-    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED || r.stage == SM_RACE_BACK) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
     ""
 }
 
@@ -695,13 +732,14 @@ test "every order of a wait, a notify and a deadline keeps one wake and no stale
     let saw: Vec<u64> = [0u64 for _ in 0..SM_SAW]
     let orders = 0u64
     // A timed wait, then a second wait. The notifier stores then notifies, or only notifies.
+    // Either wait's turn may have lost the queue.
     for second in [SM_RACE_FAR, SM_RACE_UNTIMED] {
-        for store in [true, false] {
+        for (store, lose_first, lose_second) in [(true, false, false), (false, false, false), (true, true, false), (false, true, false), (true, false, true), (false, false, true), (true, true, true), (false, true, true)] {
             // A depth-first walk: replay the choices so far, then take the first of each new step.
             let choices: Vec<u64> = []
             let widths: Vec<u64> = []
             loop {
-                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store])
+                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store], move [lose_first, lose_second])
                 let depth = 0u64
                 let broke = ""
                 while broke == "" {
@@ -747,7 +785,8 @@ test "longer seeded runs of waits, notifies and deadlines keep the same rules" (
     for _ in 0..32 {
         let waits: Vec<u64> = [t.pick(3) for _ in 0..6]
         let notes: Vec<bool> = [t.pick(2) == 0 for _ in 0..8]
-        let r = sm_race_new(move waits, move notes)
+        let lost: Vec<bool> = [t.pick(2) == 0 for _ in 0..6]
+        let r = sm_race_new(move waits, move notes, move lost)
         let broke = ""
         while broke == "" {
             let steps = sm_race_steps(r)
@@ -762,4 +801,55 @@ test "longer seeded runs of waits, notifies and deadlines keep the same rules" (
         std.test.assert_eq("seed ${seed} broke [${broke}] after ${r.trace}", broke, "")
         sm_race_free(r)
     }
+}
+
+test "a file call that lost its queue is run again by the new owner, after its frame is saved" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let r = sm_race_new(move [SM_RACE_UNTIMED], move [], move [true])
+    atomic_store_at<u64>(r.t + T_RUNNING, 1, .Release)
+    rt_store_u64(r.t, T_LOST, 1)
+    assert sm_take_ready(r.c) == 0
+    sm_settle(r.c, r.t, false)
+    assert sm_take_ready(r.c) == 0
+    sm_take_back(r.c)
+    assert sm_take_ready(r.c) == r.t
+    assert rt_load_u64(r.t, T_LOST) == 0 && rt_load_u64(r.t, T_RUNNING) == 0
+    sm_race_free(r)
+}
+
+/// Computes without ever parking until `flag` opens, for at most 10 s.
+priv fn sm_test_spin(flag: std.sync.Latch) -> bool needs { std.sys.Clock } {
+    let start = monotonic_ns()
+    while !flag.try_wait() {
+        if monotonic_ns() - start > 10_000_000_000 { return false }
+    }
+    true
+}
+
+test "tasks that never park do not keep a later task and its timer from running" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let flag = std.sync.Latch.new(1)
+    let saw = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let width = std.tasks.Tasks.width()
+        scope {
+            // One for each queue.
+            let spinners = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..width { spinners.push_linear(fork { sm_test_spin(flag) }) }
+            let sleeper = fork {
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                flag.count_down()
+            }
+            sleeper.join_ok()
+            let all = true
+            for t in move spinners { if !t.join_ok() { all = false } }
+            all
+        }
+    }
+    assert saw
 }
