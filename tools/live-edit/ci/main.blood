@@ -1,0 +1,416 @@
+/// The live-edit checks that are more than one compiler command. Run from the repository root with
+/// stock Blood in build/stock and this tree's compiler in build/fork.
+///     live edit            drive `--truth-serve`: import, try, edit, check again, build and run
+///     live waits           build tools/live-edit/waits with both compilers and compare the output
+///     live suite SHARD     run a test shard with stock on build/stock-tree (stock's source) and with
+///                          this compiler here; fail if this compiler fails a test stock passes
+namespace live
+
+struct Failed {
+    what: str,
+}
+
+// ---------------------------------------------------------------- running commands
+
+priv fn words(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in line.split(" ") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn command_of(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd
+}
+
+priv fn code_of(out: std.sys.Output) -> u8 {
+    match out.status {
+        .Code { code } => code,
+        _ => 128,
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+}
+
+/// Run `argv` in `dir` with this program's own output; fail unless it exits 0.
+priv fn must(argv: Vec<str>, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let what = std.text.join(argv.clone(), " ")
+    say("+ (cd $dir && $what)")?
+    let cmd = command_of(argv)
+    std.sys.in_dir(mut cmd, dir)
+    if code_of(std.sys.Process.run_status(cmd)?) != 0 {
+        fail Failed { what }
+    }
+}
+
+/// What a command printed, trimmed; fail unless it exits 0.
+priv fn output(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let what = std.text.join(argv.clone(), " ")
+    let cmd = command_of(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if code_of(out) != 0 {
+        fail Failed { what }
+    }
+    out.stdout.trim()
+}
+
+priv fn root() -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    output(words("pwd"))?
+}
+
+/// A new directory for compiler caches: Blood refuses a cache inside the checkout it builds.
+priv fn scratch() -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    output(words("mktemp -d"))?
+}
+
+priv fn expect(ok: bool, what: str) fails { Failed } {
+    if !ok {
+        fail Failed { what: what.clone() }
+    }
+}
+
+// ---------------------------------------------------------------- live edit
+
+priv const GREETING: str = "pub fn greeting"
+priv const BEFORE: str = "pub fn greeting() -> str { \"hello\\n\" }\n"
+priv const AFTER: str = "pub fn greeting() -> str { \"hello again\\n\" }\n"
+/// Passes the check and fails the program's test.
+priv const EMPTY: str = "pub fn greeting() -> str { \"\" }\n"
+priv const ILL_TYPED: str = "pub fn greeting() -> str { 1u8 }\n"
+priv const EXTRA: str = "pub fn extra() -> u32 { 1u32 }\n"
+priv const PROGRAM: str = "\npub fn main() needs { std.sys.Stdio } {\n    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(greeting()).view_of())\n}\n\ntest \"greeting is not empty\" {\n    assert greeting().len() > 0u64\n}\n"
+
+priv struct Reply {
+    priv ok: bool
+    priv body: str
+}
+
+/// Send one request to the server and return its reply: `OK` or `ERR`, a tab, the body's length
+/// in bytes, a newline and the body.
+priv fn ask(mut server: std.sys.PipeChild, request: str) -> Reply
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    server.write_all(std.bytes.of_str(request).view_of())?
+    let held: Vec<u8> = []
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        for i in 0..held.len() {
+            if held[i] != '\n' { continue }
+            let head = std.bytes.to_str(held.view_of()[0u64..i])?.clone().split("\t")
+            if head.len() != 2 { fail Failed { what: "not a server reply" } }
+            let end = i + 1 + std.num.parse_u64(head[1])?
+            if held.len() < end { break }
+            let body = std.bytes.to_str(held.view_of()[i + 1..end])?.clone()
+            if !request.is_empty() { say("> ${request.trim()}")? }
+            say("${head[0]} $body")?
+            return Reply { ok: head[0] == "OK", body }
+        }
+        chunk.clear()
+        if server.read_some(mut chunk)? == 0u64 { fail Failed { what: "the server ended without a reply" } }
+        for b in chunk.view_of() { held.push(b) }
+    }
+}
+
+/// `ask` for a request the server has to accept.
+priv fn must_ask(mut server: std.sys.PipeChild, request: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    let reply = ask(mut server, request)?
+    expect(reply.ok, "the server refused: ${request.trim()}")?
+    reply.body
+}
+
+priv fn update(verb: str, head: str, text: str, targets: str) -> str {
+    "$verb\t$head\t1$targets\nupdate\ta/src/lib.blood\t$GREETING\t\t${text.len()}\n$text"
+}
+
+/// The head and the greeting are what they were.
+priv fn unchanged(mut server: std.sys.PipeChild, head: str, text: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    expect(must_ask(mut server, "head\n")? == head, "the head moved")?
+    let held = must_ask(mut server, "read\ta/src/lib.blood\t$GREETING\n")?
+    expect(held.trim() == text.trim(), "the greeting is $held, not $text")?
+}
+
+priv fn first_session(mut server: std.sys.PipeChild, tmp: str) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    // The server says it is ready before the first request.
+    let _ = must_ask(mut server, "")?
+    let _ = must_ask(mut server, "import\t$tmp/src\n")?
+    let _ = must_ask(mut server, "check\n")?
+    let _ = must_ask(mut server, "build\ta.main\t--release\t-o\t$tmp/before\n")?
+    let head = must_ask(mut server, "head\n")?
+
+    // try: checks and tests an edit, and records nothing.
+    let tried = must_ask(mut server, update("try", head, AFTER, "\ta/src/lib.blood"))?
+    expect(tried.starts_with("tried "), "try did not say it tried")?
+    unchanged(mut server, head, BEFORE)?
+    let failing = ask(mut server, update("try", head, EMPTY, "\ta/src/lib.blood"))?
+    expect(!failing.ok, "try accepted an edit its test refuses")?
+    unchanged(mut server, head, BEFORE)?
+    let refused = ask(mut server, update("edit", head, ILL_TYPED, ""))?
+    expect(!refused.ok, "edit accepted an ill-typed definition")?
+    unchanged(mut server, head, BEFORE)?
+
+    let _ = must_ask(mut server, update("edit", head, AFTER, ""))?
+    let edited = must_ask(mut server, "head\n")?
+    expect(edited != head, "the edit did not move the head")?
+    // An added name, then a check of the tree as it now is.
+    let _ = must_ask(mut server, "edit\t$edited\t1\ncreate\ta/src/lib.blood\t\t$GREETING\t${EXTRA.len()}\n$EXTRA")?
+    let _ = must_ask(mut server, "check\n")?
+    let _ = must_ask(mut server, "build\ta.main\t--release\t-o\t$tmp/after\n")?
+    must_ask(mut server, "head\n")?
+}
+
+/// A second server over the same store holds what the first one recorded.
+priv fn second_session(mut server: std.sys.PipeChild, head: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    let _ = must_ask(mut server, "")?
+    unchanged(mut server, head, AFTER)?
+    let _ = must_ask(mut server, "check\n")?
+}
+
+priv fn serve(here: str, tmp: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command_of([
+        "env", "BLOOD_CACHE_DIR=$tmp/cache", "$here/build/fork/blood", "--truth-serve", "$tmp/store", "$tmp/root", "$tmp/db",
+    ])
+    cmd.stdout = std.sys.Stream.Capture
+    std.sys.spawn_stdin(cmd)?
+}
+
+/// Closing its input ends the server.
+priv fn finish(move server: std.sys.PipeChild) needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let status = server.close_exit()?
+    expect(status is .Code { code: 0 }, "the server ended badly: $status")?
+}
+
+priv fn prints(program: str, expected: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let got = output([program.clone()])?
+    say("$program printed: $got")?
+    expect(got == expected, "expected $expected, got $got")?
+}
+
+priv fn edit() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
+    let here = root()?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    std.sys.Fs.make_dir_all("$tmp/src/a/src")?
+    std.sys.write_text("$tmp/src/workspace.blood", "Workspace { members: [\"a\"] }\n")?
+    std.sys.write_text("$tmp/src/a/package.blood", "Package {\n    name: \"a\"\n}\n")?
+    std.sys.write_text("$tmp/src/a/src/lib.blood", "namespace a\n\n$BEFORE$PROGRAM")?
+    let first = serve(here, tmp)?
+    let head = ""
+    try {
+        head = first_session(mut first, tmp)?
+    } catch {
+        err => {
+            first.abort()
+            fail err
+        }
+    }
+    finish(move first)?
+    let second = serve(here, tmp)?
+    try {
+        second_session(mut second, head)?
+    } catch {
+        err => {
+            second.abort()
+            fail err
+        }
+    }
+    finish(move second)?
+    prints("$tmp/before", "hello")?
+    prints("$tmp/after", "hello again")?
+    say("live edit passed")?
+}
+
+// ---------------------------------------------------------------- tasks and waits
+
+/// Build the waits program with `compiler` and return what it prints.
+priv fn built_waits(compiler: str, arm: str, tmp: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", compiler.clone(), "--db", "$tmp/db-$arm", "build", "--release", "waits.main", "-o", "$tmp/waits-$arm"], "tools/live-edit/waits")?
+    say("$arm:")?
+    let got = output(["$tmp/waits-$arm"])?
+    say(got.clone())?
+    got
+}
+
+priv fn waits() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let stock = built_waits("$here/build/stock/blood", "stock", tmp)?
+    let fork = built_waits("$here/build/fork/blood", "fork", tmp)?
+    expect(stock == fork, "the two programs printed different things")?
+    say("waits: the same output")?
+}
+
+// ---------------------------------------------------------------- suites
+
+@derive(std.Json)
+priv struct Observed {
+    priv stop: str
+}
+
+@derive(std.Json)
+priv struct Choice {
+    priv name: str
+    priv path: str
+    priv observation: Option<Observed>
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv choices: Vec<Choice>
+    priv picked: u64
+    priv passed: u64
+    priv failed: u64
+    priv skipped: u64
+    priv refused: u64
+}
+
+/// The compiler directories each shard takes; `rest` takes every other one.
+priv fn shard_dirs(shard: str) -> Vec<str> {
+    if shard == "check" {
+        words("compiler/check/")
+    } else if shard == "drive" {
+        words("compiler/drive/ compiler/drive_core/")
+    } else if shard == "backend" {
+        words("compiler/llvm/ compiler/emit/ compiler/link/ compiler/codegen/")
+    } else if shard == "analysis" {
+        words("compiler/eval/ compiler/own/ compiler/prove/ compiler/query/")
+    } else {
+        Vec.new<str>()
+    }
+}
+
+priv fn under(path: str, dirs: Vec<str>) -> bool {
+    for dir in dirs {
+        if path.starts_with(dir) { return true }
+    }
+    false
+}
+
+priv fn in_shard(path: str, shard: str) -> bool {
+    if shard == "std" { return path.starts_with("std/") }
+    if !path.starts_with("compiler/") { return false }
+    if shard != "rest" { return under(path, shard_dirs(shard)) }
+    for named in words("check drive backend analysis") {
+        if under(path, shard_dirs(named)) { return false }
+    }
+    true
+}
+
+/// The tracked files of `tree` under `std/` and `compiler/` that declare a test, in `shard`.
+priv fn test_files(tree: str, shard: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Failed } {
+    let found = output(["git", "-C", tree.clone(), "grep", "-lE", "^(pub |priv )?(test|prop) ", "--", "std", "compiler"])?
+    let out = Vec.new<str>()
+    for path in found.lines() {
+        if in_shard(path, shard) { out.push(path.clone()) }
+    }
+    out
+}
+
+priv fn run_arm(arm: str, compiler: str, tree: str, shard: str, tmp: str) -> Report
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Failed } {
+    let files = test_files(tree, shard)?
+    expect(!files.is_empty(), "no test files in shard $shard")?
+    let argv: Vec<str> = [
+        "env", "BLOOD_STD_STORE=0", "BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TEST_TIMEOUT_MS=240000", "BLOOD_CACHE_DIR=$tmp/cache-$arm",
+        compiler.clone(), "--db", "$tmp/db-$arm", "--format=json", "test", "--all-reaching",
+    ]
+    for file in files { argv.push(file.clone()) }
+    let cmd = command_of(argv)
+    std.sys.in_dir(mut cmd, tree)
+    cmd.stdout = std.sys.Stream.Capture
+    // The exit status is not the verdict: the two reports are compared.
+    let out = std.sys.Process.run_status(cmd)?
+    let text = out.stdout.trim()
+    if !text.starts_with("{") {
+        say(text.clone())?
+        fail Failed { what: "$arm gave no report" }
+    }
+    let report = std.json.decode<Report>(text)?
+    say("$arm $shard: ${files.len()} files, ${report.picked} picked, ${report.passed} passed, ${report.failed} failed, ${report.skipped} skipped, ${report.refused} refused")?
+    expect(report.picked != 0, "$arm picked no test")?
+    report
+}
+
+/// How each test of a report ended, by file and name.
+priv fn endings(report: Report) -> Map<str, str> {
+    let out: Map<str, str> = []
+    for choice in report.choices {
+        let stop = if choice.observation is .Some(seen) { seen.stop.clone() } else { "NotRun" }
+        out.insert("${choice.path}: ${choice.name}", move stop)
+    }
+    out
+}
+
+priv fn good(stop: str) -> bool { stop == "Complete" || stop == "Skipped" }
+
+priv fn suite(shard: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Failed } {
+    let here = root()?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let stock = endings(run_arm("stock", "$here/build/stock/blood", "$here/build/stock-tree", shard, tmp)?)
+    let fork = endings(run_arm("fork", "$here/build/fork/blood", here, shard, tmp)?)
+    let worse = 0u64
+    let added = 0u64
+    for name in fork.keys_view() {
+        let now = fork.lookup(name) ?? "NotRun"
+        let was = stock.lookup(name)
+        if was is .None { added += 1 }
+        if good(now) { continue }
+        if was is .Some(old) && !good(old) {
+            say("fails on both: $name (stock $old, fork $now)")?
+        } else {
+            say("WORSE: $name ($now)")?
+            worse += 1
+        }
+    }
+    for name in stock.keys_view() {
+        if fork.lookup(name) is .None {
+            say("MISSING: $name ran with stock only")?
+            worse += 1
+        }
+    }
+    say("$shard: $added tests only this tree has, $worse worse than stock")?
+    expect(worse == 0, "$shard: $worse tests worse than stock")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "edit" {
+                edit()?
+            } else if args.len() == 1 && args[0] == "waits" {
+                waits()?
+            } else if args.len() == 2 && args[0] == "suite" {
+                suite(args[1].clone())?
+            } else {
+                fail Failed { what: "usage: live edit | waits | suite SHARD" }
+            }
+            0u8
+        } catch {
+            Failed { what } => {
+                std.sys.Stdio.eprintln("FAILED: $what")
+                1u8
+            }
+            err => {
+                std.sys.Stdio.eprintln("FAILED: a fault outside the checks")
+                1u8
+            }
+        }
+    }
+}

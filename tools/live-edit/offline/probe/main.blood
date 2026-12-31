@@ -1,0 +1,19 @@
+/// An HMAC and a TLS ClientHello through AWS-LC, linked from the archive the image ships.
+namespace probe
+
+pub fn main() fails { crypto.Error, tls.Error } {
+    provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let tag = crypto.hmac.sha256(b"key", b"message")?
+        assert tag.len() == 32
+        let roots = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+        defer roots.release()
+        let now = std.time.Timestamp { ns: 1800000000000000000 }
+        let conn = tls.Tls.open_client(.Dns { name: "example.test" }, roots, [], [], [0; 32], now)?
+        defer tls.Tls.close(move conn)
+        let input: Vec<u8> = []
+        let output: Vec<u8> = []
+        let step = tls.Tls.step(conn, mut input, mut output)?
+        assert step is .NeedMore
+        assert !output.is_empty()
+    }
+}

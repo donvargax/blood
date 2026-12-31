@@ -1,0 +1,4 @@
+Package {
+    name: "waits"
+    entry: "waits.main"
+}

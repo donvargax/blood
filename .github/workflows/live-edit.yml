@@ -1,0 +1,123 @@
+name: live-edit
+
+# Builds the image tools/live-edit/Dockerfile describes and checks it. A push to live-edit publishes
+# it as blood-live-edit, tagged with the full commit id, when every job marked [blocks] passed. The
+# suite jobs only report: nothing waits for them. No job that runs this tree's code may write.
+
+on:
+  push:
+    branches: [live-edit]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/donvargax/blood-live-edit:${{ github.sha }}
+  BLOOD_CACHE_DIR: /home/runner/work/_temp/blood-cache
+
+jobs:
+  build:
+    name: build [blocks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build -f tools/live-edit/Dockerfile --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Save
+        shell: bash
+        run: docker save "$IMAGE" | zstd -o "$RUNNER_TEMP/image.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar.zst
+
+  check:
+    name: check std and compiler [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: build/fork/blood --db "$RUNNER_TEMP/db" check std/ compiler/
+
+  tests:
+    name: live-editing tests [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: >-
+          build/fork/blood --db "$RUNNER_TEMP/db" test --all-reaching
+          compiler/drive/truth/serve.blood compiler/drive/session/edit_tests.blood
+          compiler/drive/session/execute_tests.blood compiler/ingest/stage_v3_tests.blood
+
+  live:
+    name: live edit, tasks and waits [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Import, try, edit, check again, build and run
+        run: ./build/live edit
+      - name: Tasks and waits, stock and this compiler
+        run: ./build/live waits
+
+  offline:
+    name: offline crypto and TLS app [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Build and run the app with no network
+        run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/live-edit/offline
+
+  suite:
+    name: ${{ matrix.shard }} tests against stock [reports]
+    needs: build
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [std, check, drive, backend, analysis, rest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: ./build/live suite ${{ matrix.shard }}
+
+  publish:
+    name: publish
+    needs: [build, check, tests, live, offline]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+      - name: Push the checked image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zstd -dc "$RUNNER_TEMP/image/image.tar.zst" | docker load
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
