@@ -247,7 +247,7 @@ priv fn sm_deliver(c: u64, got: i64) {
             continue
         }
         let t = rt_load_u64(sm_slot(c, fd), 0)
-        if t != 0 { sm_wake(c, t) }
+        if t != 0 { sm_hold(c, t) }
     }
 }
 
@@ -329,7 +329,7 @@ priv fn sm_poll_carrier(c: u64, due: u64) {
         let fired = if ready < 0 {
             (provide { SmSys } { SmSys.poll(fds + at, count, 0) }) != 0
         } else { sm_any_event(fds, at, count) }
-        if fired { sm_wake(c, t) }
+        if fired { sm_hold(c, t) }
         at += count * 8
         t = next
     }

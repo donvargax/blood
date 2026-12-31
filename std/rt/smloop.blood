@@ -25,10 +25,21 @@ priv const SM_TURN: u64 = 8u64;
 priv const SM_IO_JOB: u64 = 16u64
 priv const SM_JOBS: u64 = 24u64
 priv const SM_QUEUED: u64 = 32u64
-priv const SM_FIRST_LINE: u64 = 40u64
+// EXPERIMENT (call stays on its thread), not for adoption.
+/// Lock of the spare thread list.
+priv const SM_POOL_LOCK: u64 = 40u64
+/// Threads with no queue to run, linked by M_NEXT.
+priv const SM_SPARES: u64 = 48u64
+/// u32 the monitor parks on: 1 while it is parked.
+priv const SM_MONITOR: u64 = 56u64
+/// Counters: queues handed over, calls that found their queue gone, spare threads started.
+priv const SM_TAKEN_N: u64 = 64u64
+priv const SM_LOST_N: u64 = 72u64
+priv const SM_SPARE_N: u64 = 80u64
+priv const SM_FIRST_LINE: u64 = 96u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
-priv const C_STRIDE: u64 = 192u64;
+priv const C_STRIDE: u64 = 256u64;
 priv const C_WATCH: u64 = 0u64
 priv const C_NFDS: u64 = 88u64
 priv const C_FDS: u64 = 96u64
@@ -42,6 +53,27 @@ priv const C_NO_PWAIT2: u64 = 160u64
 /// Nonzero only while this carrier resumes expired timers. Readiness
 /// events and address notifications run outside that loop.
 priv const C_EXPIRING: u64 = 168
+/// Length of the ready queue.
+priv const C_NREADY: u64 = 176
+/// 0, or the start time of the file call the owner is inside, or SM_GONE.
+priv const C_CALL: u64 = 192
+priv const SM_GONE: u64 = 1
+// a spare thread's record
+priv const M_WORD: u64 = 0u64
+priv const M_CARRIER: u64 = 8u64
+priv const M_NEXT: u64 = 16u64
+priv const M_BYTES: u64 = 24u64
+/// The argument that makes a carrier entry the monitor instead.
+priv const SM_MONITOR_ARG: u64 = 1
+// The experiment's own numbers, none of them a limit on work.
+/// A call older than this gives its queue to another thread.
+priv const SM_LONG_NS: u64 = 100_000
+/// How often the monitor looks while any call is in flight.
+priv const SM_TICK_NS: u64 = 50_000
+/// Looks that found no call before the monitor parks.
+priv const SM_IDLE_LOOKS: u64 = 200
+/// Print one line per handover. A trace build turns this on.
+priv const SM_TRACE: bool = false
 priv const C_WAKE: u64 = 8u64;
 priv const C_LOCK: u64 = 16u64;
 priv const C_READY: u64 = 72u64;
@@ -85,7 +117,9 @@ priv const T_CLEANUP: u64 = 240
 priv const T_READER_NEXT: u64 = 248
 /// 1 when the wait may end early because its task looks again, 2 once it is in the epoll set.
 priv const T_EPOLL: u64 = 256
-priv const T_BYTES: u64 = 264
+/// Set when a call returned on a thread that had lost the queue.
+priv const T_LOST: u64 = 264
+priv const T_BYTES: u64 = 272
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
@@ -287,6 +321,7 @@ priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
     if tail == 0 { rt_store_u64(c, queue, t) } else { rt_store_u64(tail, T_NEXT, t) }
     rt_store_u64(c, queue + Q_TAIL, t)
     if queue == C_INBOX { let _ = sm_count(sm_state(), SM_QUEUED, 1) }
+    else { let _ = atomic_fetch_add_at<u64>(c + C_NREADY, 1, .SeqCst) }
     mutex_unlock_raw(c + C_LOCK)
     // Only the original carrier may touch a suspended frame. Any idle
     // carrier may claim a newly submitted job, even if its owner is busy.
@@ -301,15 +336,16 @@ priv fn sm_ring(fd: i32) {
     }
 }
 
-/// Ready frames are local and can be detached together. Leave unstarted
-/// work in the inbox until its carrier or a thief is about to run it.
+/// One at a time: what stays queued must be visible to a thread that takes the
+/// queue over while the current task is in a call.
 @overflow(wrap)
 priv fn sm_take(c: u64, queue: u64) -> u64 {
     mutex_lock_raw(c + C_LOCK)
     let t = rt_load_u64(c, queue)
     if t != 0 {
-        let next = if queue == C_INBOX { rt_load_u64(t, T_NEXT) } else { 0u64 }
+        let next = rt_load_u64(t, T_NEXT)
         rt_store_u64(c, queue, next)
+        if queue == C_READY { let _ = atomic_fetch_sub_at<u64>(c + C_NREADY, 1, .SeqCst) }
         if next == 0 { rt_store_u64(c, queue + Q_TAIL, 0) }
     }
     mutex_unlock_raw(c + C_LOCK)
@@ -375,8 +411,9 @@ priv fn sm_switch(t: u64) {
     sm_swap_tls(t, T_EXPORT_DEPTH, std.sync.TLS_EXPORT_DEPTH)
 }
 
+/// True when this thread no longer runs the queue `c`: the caller must not touch it again.
 @overflow(wrap)
-priv fn sm_run(c: u64, t: u64) {
+priv fn sm_run(c: u64, t: u64) -> bool {
     let handle = rt_load_u64(t, T_HANDLE)
     rt_store_u64(t, T_CARRIER, c)
     sm_switch(t)
@@ -402,9 +439,17 @@ priv fn sm_run(c: u64, t: u64) {
         else { pool_done_at_cell(pool_page(), live, rt_load_u64(t, T_CELL)) }
         rt_free(rt_load_u64(t, T_ENV))
         rt_free(t)
-        return
+        // A call that finds its queue gone parks at once, so a task ends on an owner.
+        return false
+    }
+    if rt_load_u64(t, T_LOST) != 0 {
+        // Frame saved. Only now may the thread that owns the queue resume it.
+        rt_store_u64(t, T_LOST, 0)
+        sm_enqueue(c, t, C_READY)
+        return true
     }
     sm_register(c, t)
+    false
 }
 
 /// What a carrier does with a task once its frame is saved.
@@ -414,9 +459,124 @@ priv fn sm_register(c: u64, t: u64) {
     if sm_due(t) != 0 { sm_heap_add(c, t) }
 }
 
-priv fn sm_wake(c: u64, t: u64) {
+priv fn sm_wake(c: u64, t: u64) -> bool {
     sm_unregister(c, t)
     sm_run(c, t)
+}
+
+/// Takes a fired wait off the queue's descriptors and timers and queues its task.
+/// Running it in the middle of a scan could leave the scan to a thread that has
+/// lost the queue.
+@overflow(wrap)
+priv fn sm_hold(c: u64, t: u64) {
+    sm_unregister(c, t)
+    rt_store_u64(t, T_NEXT, 0)
+    mutex_lock_raw(c + C_LOCK)
+    let tail = rt_load_u64(c, C_READY + Q_TAIL)
+    if tail == 0 { rt_store_u64(c, C_READY, t) } else { rt_store_u64(tail, T_NEXT, t) }
+    rt_store_u64(c, C_READY + Q_TAIL, t)
+    let _ = atomic_fetch_add_at<u64>(c + C_NREADY, 1, .SeqCst)
+    mutex_unlock_raw(c + C_LOCK)
+}
+
+// --- the call that stays on its thread (experiment) ---
+
+/// Marks the queue `c` as inside a file call. The mark is what [[sm_call_leave]] wants back.
+@overflow(wrap)
+priv fn sm_call_enter(c: u64) -> u64 {
+    let now = monotonic_ns()
+    atomic_store_at<u64>(c + C_CALL, now, .SeqCst)
+    let word = sm_state() + SM_MONITOR
+    if atomic_load_at<u32>(word, .SeqCst) != 0 {
+        atomic_store_at<u32>(word, 0, .SeqCst)
+        std.rt.wake_one_u32_raw(word)
+    }
+    now
+}
+
+/// False when the monitor handed the queue to another thread during the call.
+priv fn sm_call_leave(c: u64, mark: u64) -> bool {
+    let (_, kept) = atomic_cas_at<u64>(c + C_CALL, mark, 0, .SeqCst, .SeqCst)
+    kept
+}
+
+priv fn sm_start(arg: u64) {
+    let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
+    provide { SmSys } {
+        let tid: u64 = 0u64
+        if SmSys.create(mut tid, 0u64, entry, arg) != 0i32 { sm_fail(10u64) }
+    }
+}
+
+/// Another thread runs `c` from here on: a spare one, or a new one.
+@overflow(wrap)
+priv fn sm_give(c: u64) {
+    let state = sm_state()
+    atomic_store_at<u64>(c + C_CALL, 0, .SeqCst)
+    let _ = sm_count(state, SM_TAKEN_N, 1)
+    if SM_TRACE { sm_line("handover of carrier ", (c - state - SM_FIRST_CARRIER) / C_STRIDE) }
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    let m = rt_load_u64(state, SM_SPARES)
+    if m != 0 { rt_store_u64(state, SM_SPARES, rt_load_u64(m, M_NEXT)) }
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+    if m == 0 {
+        let _ = sm_count(state, SM_SPARE_N, 1)
+        sm_start(c)
+        return
+    }
+    rt_store_u64(m, M_CARRIER, c)
+    atomic_store_at<u32>(m + M_WORD, 1, .Release)
+    std.rt.wake_one_u32_raw(m + M_WORD)
+}
+
+/// Sleeps as a spare until given a queue.
+@overflow(wrap)
+priv fn sm_idle(m: u64) -> u64 {
+    let state = sm_state()
+    atomic_store_at<u32>(m + M_WORD, 0, .Release)
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    rt_store_u64(m, M_NEXT, rt_load_u64(state, SM_SPARES))
+    rt_store_u64(state, SM_SPARES, m)
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+    while atomic_load_at<u32>(m + M_WORD, .Acquire) == 0 { std.rt.park_u32_raw(m + M_WORD, 0) }
+    rt_load_u64(m, M_CARRIER)
+}
+
+@overflow(wrap)
+priv fn sm_call_running(state: u64) -> bool {
+    for i in 0..rt_load_u64(state, SM_CARRIERS) {
+        if atomic_load_at<u64>(state + SM_FIRST_CARRIER + i * C_STRIDE + C_CALL, .SeqCst) > SM_GONE { return true }
+    }
+    false
+}
+
+/// One thread that hands over the queue of a call older than [[SM_LONG_NS]].
+@overflow(wrap)
+priv fn sm_monitor(state: u64) {
+    let word = state + SM_MONITOR
+    let idle = 0u64
+    while state != 0 { // the monitor has no end
+        let now = monotonic_ns()
+        let busy = false
+        for i in 0..rt_load_u64(state, SM_CARRIERS) {
+            let c = state + SM_FIRST_CARRIER + i * C_STRIDE
+            let since = atomic_load_at<u64>(c + C_CALL, .SeqCst)
+            if since <= SM_GONE { continue }
+            busy = true
+            if now.saturating_sub(since) < SM_LONG_NS { continue }
+            let (_, won) = atomic_cas_at<u64>(c + C_CALL, since, SM_GONE, .SeqCst, .SeqCst)
+            if won { sm_give(c) }
+        }
+        idle = if busy { 0 } else { idle + 1 }
+        if idle > SM_IDLE_LOOKS {
+            atomic_store_at<u32>(word, 1, .SeqCst)
+            if !sm_call_running(state) { std.rt.park_u32_raw(word, 1) }
+            atomic_store_at<u32>(word, 0, .SeqCst)
+            idle = 0
+            continue
+        }
+        let _ = provide { SmSys } { SmSys.ppoll(0, 0, std.sys.poll_timespec(.Some(SM_TICK_NS)), 0) }
+    }
 }
 
 /// Drops what [[sm_register]] left, before the task runs again.
@@ -443,38 +603,51 @@ priv fn sm_next_expired(c: u64, now: u64) -> u64 {
     0
 }
 
+/// One turn of the queue `c`. False once this thread has lost `c`.
+@overflow(wrap)
+priv fn sm_turn(c: u64) -> bool {
+    let state = sm_state()
+    let due = if atomic_load_at<u64>(c + C_NREADY, .Acquire) != 0 { 1u64 }
+        else if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
+    sm_poll_carrier(c, due)
+    let now = std.rt.monotonic_ns()
+    rt_store_u64(c, C_EXPIRING, 1)
+    loop {
+        let t = sm_next_expired(c, now)
+        if t == 0 { break }
+        if sm_wake(c, t) { return false }
+    }
+    rt_store_u64(c, C_EXPIRING, 0)
+    // As many as were queued on entry.
+    let ready = atomic_load_at<u64>(c + C_NREADY, .Acquire)
+    for _ in 0..ready {
+        let t = sm_take(c, C_READY)
+        if t == 0 { break }
+        if sm_wake(c, t) { return false }
+    }
+    // Admit a snapshot of the backlog per turn. Polling the entire
+    // watch list once per arrival starves new clients under load.
+    // A stream of new forks cannot extend the turn indefinitely.
+    let queued = atomic_load_at<u64>(state + SM_QUEUED, .Acquire)
+    for _ in 0..queued {
+        let job = sm_steal(state, c)
+        if job == 0 { break }
+        if sm_run(c, job) { return false }
+    }
+    true
+}
+
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
     if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
-    while c != 0u64 { // a carrier has no end
-        let due = if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
-        sm_poll_carrier(c, due)
-        let now = std.rt.monotonic_ns()
-        rt_store_u64(c, C_EXPIRING, 1)
-        loop {
-            let t = sm_next_expired(c, now)
-            if t == 0 { break }
-            sm_wake(c, t)
-        }
-        rt_store_u64(c, C_EXPIRING, 0)
-        let t = sm_take(c, C_READY)
-        while t != 0 {
-            let next = rt_load_u64(t, T_NEXT)
-            sm_wake(c, t)
-            t = next
-        }
-        // Admit a snapshot of the backlog per turn. Polling the entire
-        // watch list once per arrival starves new clients under load.
-        // A stream of new forks cannot extend the turn indefinitely.
-        let queued = atomic_load_at<u64>(state + SM_QUEUED, .Acquire)
-        for _ in 0..queued {
-            let job = sm_steal(state, c)
-            if job == 0 { break }
-            sm_run(c, job)
-        }
+    if c == SM_MONITOR_ARG { sm_monitor(state) }
+    let me = sm_zeroed(M_BYTES)
+    let queue = c
+    while queue != 0u64 { // a thread has no end
+        if !sm_turn(queue) { queue = sm_idle(me) }
     }
     0u64
 }
@@ -537,6 +710,7 @@ priv fn sm_boot(state: u64) -> u64 {
             if SmSys.create(mut tid, 0u64, entry, state + SM_FIRST_CARRIER + i * C_STRIDE) != 0i32 { sm_fail(10u64) }
         }
     }
+    sm_start(SM_MONITOR_ARG)
     let (job, _, _) = rt_job_parts_fn({ => sm_io_job() })
     atomic_store_at<u64>(slot, job, .Release)
     job

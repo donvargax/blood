@@ -43,7 +43,16 @@ priv fn cell_swap(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @in
 priv fn cell_or(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @intrinsic("atomic_fetch_or");
 priv fn cell_cas(c: ScopeCell, expect: u64, want: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) = @intrinsic("atomic_compare_exchange");
 /// This thread's id (the VM: the running fiber's), unique while it runs.
-priv fn task_tid() -> u64 = @intrinsic("current_tid");
+priv fn task_os_tid() -> u64 = @intrinsic("current_tid");
+// EXPERIMENT (task takeover): a scope opened in a task belongs to the task,
+// which may resume on another thread.
+priv fn task_tid() -> u64 {
+    let t = std.rt.tls_get(std.rt.TLS_SM_TASK)
+    if t == 0 { task_os_tid() } else { t | 0x8000_0000_0000_0000u64 }
+}
+
+/// EXPERIMENT (database offload), not for adoption: [[std.rt.sm_offload]] for programs.
+pub fn offload(body: || -> ()) { std.rt.sm_offload(body) }
 
 /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
 /// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted on

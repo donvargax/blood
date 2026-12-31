@@ -25,6 +25,21 @@ priv fn sm_set_errno(err: u32) {
     }
 }
 
+/// EXPERIMENT (database offload), not for adoption. Runs `body` once on a
+/// blocking worker while the calling task waits, so file calls inside it cost no
+/// hand-off of their own. Outside a task it runs on the caller. A trap in
+/// `body` is not carried back.
+pub fn sm_offload(body: || -> ()) {
+    if !sm_enabled() || tls_get(TLS_SM_TASK) == 0 {
+        body()
+        return
+    }
+    let req = SmRequest {}
+    let live = sm_request_addr(req)
+    if !sm_submit(live, rt_job_parts_fn(body)) { sm_fail(12u64) }
+    let _ = std.u64.black_box(live)
+}
+
 /// Readers of one blocking descriptor must not all enter the worker pool
 /// on the strength of a single byte or connection. The current reader
 /// hands the descriptor to the oldest waiter, which checks readiness anew.
@@ -91,7 +106,7 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
         rt_store_u64(result, SM_BLOCK_ARGS + i * 8, tls_get(TLS_SM_ARGS + i * 8))
     }
     if op == SM_IO_BLOCK {
-        if !sm_submit(live, (code, live + 8, 8)) { return -1 }
+        sm_stay((code, live + 8, 8))
     } else {
         // fstat can itself block. Classify the file on a worker and perform
         // the original call there when no descriptor wait is needed.
@@ -104,7 +119,7 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
                 rt_store_u64(live, 8, line)
             }
         })
-        if !sm_submit(live, first) { return -1 }
+        sm_stay(first)
         let line = rt_load_u64(live, 8)
         if line != result {
             let t = tls_get(TLS_SM_TASK)
@@ -120,6 +135,22 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
     if value < 0 { sm_set_errno(rt_load_u64(result, SM_BLOCK_ERRNO).to_u32()) }
     let _ = std.u64.black_box(live)
     value
+}
+
+/// EXPERIMENT (call stays on its thread), not for adoption. Runs the job here.
+/// Its queue goes to another thread if it takes long, and then this task parks
+/// and resumes there, on whichever thread has the queue.
+@overflow(wrap)
+priv fn sm_stay(job: (u64, u64, u64)) {
+    let t = tls_get(TLS_SM_TASK)
+    let c = rt_load_u64(t, T_CARRIER)
+    let mark = sm_call_enter(c)
+    provide { JobSys } { JobSys.run(job.0, job.1) }
+    if !sm_call_leave(c, mark) {
+        let _ = sm_count(sm_state(), SM_LOST_N, 1)
+        rt_store_u64(t, T_LOST, 1)
+        sm_suspend()
+    }
 }
 
 priv fn sm_submit(live: u64, job: (u64, u64, u64)) -> bool {

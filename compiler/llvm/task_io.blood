@@ -26,9 +26,9 @@ priv fn task_io_site(sig: CSignature) -> u64 {
     task_io_op(sig.symbol)
 }
 
-priv fn task_io_store(mut out: str, fe: FnEmitter, name: str, off: u64, value: str) {
-    inst_push(mut out, fe, "  $name = getelementptr inbounds i8, ptr %task_tls, i64 $off")
-    inst_push(mut out, fe, "  store i64 $value, ptr $name, align 8")
+priv fn task_io_store(mut out: str, mut fe: FnEmitter, off: u64, value: str) {
+    let at = task_addr(mut out, mut fe, off)
+    inst_push(mut out, fe, "  store i64 $value, ptr $at, align 8")
 }
 
 /// Emit the blocking job once per physical signature. The worker uses the
@@ -107,14 +107,14 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
     let host = ctx.c.rt_mode is .Library && site.task_op == std.rt.SM_IO_POLL && ty == "i32"
         && site.task_args[1].0 != "ptr" && site.task_args[2].0 != "ptr"
     if host { task_host_poll(mut out, mut fe, site, n) }
-    inst_push(mut out, fe, "  %io_slot_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_IO}")
-    inst_push(mut out, fe, "  %io_entry_$n = load ptr, ptr %io_slot_$n, align 8")
+    let io_slot = task_addr(mut out, mut fe, std.rt.TLS_SM_IO)
+    inst_push(mut out, fe, "  %io_entry_$n = load ptr, ptr $io_slot, align 8")
     inst_push(mut out, fe, "  %io_outside_$n = icmp eq ptr %io_entry_$n, null")
     let now = task_io_now(mut out, fe, site, n)
     inst_push(mut out, fe, "  %io_direct_$n = or i1 %io_outside_$n, $now")
     inst_push(mut out, fe, "  br i1 %io_direct_$n, label %native_io_$n, label %task_io_$n")
     push_ir_label_id(mut out, "task_io_", n)
-    task_io_store(mut out, fe, "%io_op_$n", std.rt.TLS_SM_OP, ir_id("", site.task_op))
+    task_io_store(mut out, mut fe, std.rt.TLS_SM_OP, ir_id("", site.task_op))
     for i in 0..site.task_args.len() {
         let (arg_ty, v) = site.task_args[i]
         let word = if arg_ty == "i64" { v.clone() } else {
@@ -123,16 +123,16 @@ priv fn task_emit_io(mut out: str, mut fe: FnEmitter, ctx: CCallEmitCtx, spec: C
             inst_push(mut out, fe, "  $arg = $op $arg_ty $v to i64")
             arg
         }
-        task_io_store(mut out, fe, "%io_at_${n}_$i", std.rt.TLS_SM_ARGS + 8 * i, word)
+        task_io_store(mut out, mut fe, std.rt.TLS_SM_ARGS + 8 * i, word)
     }
     if std.rt.sm_uses_worker(site.task_op) {
         let job = task_block_job(mut fe, sym, ty, site)
-        task_io_store(mut out, fe, "%io_job_$n", std.rt.TLS_SM_RESULT, "ptrtoint (ptr $job to i64)")
+        task_io_store(mut out, mut fe, std.rt.TLS_SM_RESULT, "ptrtoint (ptr $job to i64)")
     }
     inst_push(mut out, fe, "  call fastcc i8 %io_entry_$n(ptr null)")
     task_emit_site(mut out, mut fe, n, "", "", "")
-    inst_push(mut out, fe, "  %io_out_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_RESULT}")
-    inst_push(mut out, fe, "  %io_res_$n = load $ty, ptr %io_out_$n, align 8")
+    let io_out = task_addr(mut out, mut fe, std.rt.TLS_SM_RESULT)
+    inst_push(mut out, fe, "  %io_res_$n = load $ty, ptr $io_out, align 8")
     push_ir_br(mut out, fe, "io_done_$n")
     push_ir_label_id(mut out, "native_io_", n)
     inst_push(mut out, fe, "  %io_raw_$n = call $ty ${spec.callee}")

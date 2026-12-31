@@ -109,8 +109,8 @@ priv fn task_host_poll(mut out: str, mut fe: FnEmitter, site: CSite, n: u64) {
     let (nt, count) = site.task_args[1]
     let (mt, ms) = site.task_args[2]
     let id = fresh_tmp(mut fe)
-    inst_push(mut out, fe, "  %host_at_$n = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_SM_HOST}")
-    inst_push(mut out, fe, "  %host_val_$n = load i64, ptr %host_at_$n, align 8")
+    let host_at = task_addr(mut out, mut fe, std.rt.TLS_SM_HOST)
+    inst_push(mut out, fe, "  %host_val_$n = load i64, ptr $host_at, align 8")
     inst_push(mut out, fe, "  %hosting_$n = icmp ne i64 %host_val_$n, 0")
     inst_push(mut out, fe, "  %hook_$n = icmp ne ptr @blood_sm_wait_poll, null")
     inst_push(mut out, fe, "  %call_hook_$n = and i1 %hosting_$n, %hook_$n")
@@ -134,8 +134,10 @@ priv fn task_host_poll(mut out: str, mut fe: FnEmitter, site: CSite, n: u64) {
     inst_push(mut out, fe, "  %ready_$n = icmp eq i8 %how_$n, 0")
     inst_push(mut out, fe, "  br i1 %ready_$n, label %host_ready_$n, label %host_wait_$n")
     push_ir_label_id(mut out, "host_wait_", n)
-    inst_push(mut out, fe, "  store ptr null, ptr %task_top, align 8")
-    inst_push(mut out, fe, "  store i64 $CONT_STATE_PARKING_IR, ptr %task_state, align 8")
+    let top = task_addr(mut out, mut fe, CONT_TLS_END_OFF)
+    inst_push(mut out, fe, "  store ptr null, ptr $top, align 8")
+    let state = task_addr(mut out, mut fe, CONT_TLS_STATE_OFF)
+    inst_push(mut out, fe, "  store i64 $CONT_STATE_PARKING_IR, ptr $state, align 8")
     task_emit_site(mut out, mut fe, id, "", "", "")
     inst_push(mut out, fe, "  %retry_$n = icmp eq i8 %how_$n, 1")
     inst_push(mut out, fe, "  br i1 %retry_$n, label %host_ask_$n, label %host_ready_$n")
