@@ -385,6 +385,9 @@ priv fn qv2_read(mut disk: blood.drive_core.Disk, root: str, path: str, package_
             error: qv2_fault(path, "source path contains a literal backslash (`\\`); source paths must use `/` separators"),
         }
     }
+    if disk.tree_text(path) is .Some(text) {
+        return Result<Vec<u8>, blood.ingest.LocatedFault>.Ok { value: std.bytes.of_str(text) }
+    }
     let clean = qv2_source_root(std.path.host_flavor(), root)
     let mem_path = cli_disk_for_rel(clean, path)
     let read: Option<CheckoutRead> = try {
@@ -581,6 +584,12 @@ fn capture_file(
     mut prof: blood.drive_core.RunProfile,
     package_cache: Option<str> = .None,
 ) -> Result<(str, blood.Hash, bool), blood.ingest.LocatedFault> needs { std.os.Libc } {
+    if disk.tree_digest(path) is .Some(digest) {
+        // The omitted form carries no text: an edit reads the changed files back from the tree.
+        if reuse { return .Ok(("", digest, true)) }
+        let text = disk.tree_text(path) ?? ""
+        return .Ok((text, digest, false))
+    }
     let stat_t0 = qv2_file_sub_begin(prof)
     let observe = disk.is_system() && !blood.drive_core.pkg_external_dir(path) && checkout_rel_fault(path) is .None
     let parents_checked = false

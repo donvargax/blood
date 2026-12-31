@@ -211,6 +211,121 @@ priv fn qv2_born_fresh(
     true
 }
 
+/// What an unedited file must spell to look one born name up: `leaf`, and from outside the born
+/// namespace (`near` lists the files in or under it) the namespace's last segment `tail` too.
+priv struct BornNeedle {
+    leaf: str
+    tail: str
+    near: Set<str>
+}
+
+priv fn qv2_under(ns: str, space: str) -> bool {
+    ns == space || (ns.len > space.len && ns.starts_with(space) && ns.byte(space.len) == '.')
+}
+
+/// The needles for born names `qv2_born_fresh` refuses only because unedited files might look
+/// them up, so the driver can bind the files that spell them. `.None` needs a full stage: the
+/// born names clash, or a sealed name owns a born namespace (a born name would be a member of
+/// it, reached through a receiver without being spelled) or sits under a born name.
+priv fn qv2_born_reach(decls: Vec<V2Decl>, born: Vec<V2Decl>, pkgs: Vec<blood.PkgMeta>) -> Option<Vec<BornNeedle>> {
+    if !qv2_born_fresh([], born, pkgs) { return .None }
+    let claims = blood.ingest.Declarations {}
+    for d in decls {
+        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, d.path), d.path, d.store_name, .None) is .Some { return .None }
+    }
+    for b in born {
+        if blood.ingest.claim_declaration(mut claims, blood.ingest.pkg_id_of_path(pkgs, b.path), b.path, b.store_name, .None) is .Some { return .None }
+    }
+    let out: Vec<BornNeedle> = []
+    for b in born {
+        let space = b.name.ns
+        let label = blood.ingest.vis_label(b.name.label)
+        let full = blood.declared_join(space, label)
+        let near = Set.new<str>()
+        for d in decls {
+            if qv2_under(d.name.ns, full) || qv2_under(d.lexical, full) { return .None }
+            if qv2_under(d.name.ns, space) || qv2_under(d.lexical, space) {
+                let _ = near.insert(d.path.clone())
+            }
+            if (d.is_test && !qv2_ident_label(d.name.label)) || d.key is .Impl { continue }
+            if qv2_under(space, blood.declared_join(d.name.ns, blood.ingest.vis_label(d.name.label))) { return .None }
+        }
+        // A test title is free text: nothing can call it.
+        if b.is_test && !qv2_ident_label(label) { continue }
+        let tail = space
+        loop {
+            let dot = std.text.find_byte_in(tail, 0u64, tail.len, '.')
+            if dot >= tail.len { break }
+            tail = tail[dot + 1u64..tail.len]
+        }
+        out.push(BornNeedle { leaf: label.clone(), tail: tail.clone(), near: move near })
+    }
+    .Some(move out)
+}
+
+priv fn qv2_ident_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+/// Whether `word` occurs in `raw` as a whole identifier, comments and strings included.
+priv fn qv2_mentions(raw: [u8], word: str) -> bool {
+    let needle = std.bytes.of_str(word)
+    let from = 0u64
+    loop {
+        let at = std.bytes.find(raw, from, raw.len(), needle)
+        if at == raw.len() { return false }
+        let end = at + needle.len()
+        if (at == 0u64 || !qv2_ident_byte(raw[at - 1u64])) && (end == raw.len() || !qv2_ident_byte(raw[end])) {
+            return true
+        }
+        from = at + 1u64
+    }
+}
+
+priv fn qv2_born_hit(raw: [u8], path: str, needles: [BornNeedle]) -> bool {
+    for n in needles {
+        if qv2_mentions(raw, n.leaf) && (n.near.contains(path) || qv2_mentions(raw, n.tail)) { return true }
+    }
+    false
+}
+
+/// The unedited checkout files that spell a born name, as the units to bind beside the edit.
+/// `.None` when a born namespace holds sealed names from outside the checkout (a mounted library,
+/// whose files cannot be bound here), or a file cannot be read back with its captured digest.
+priv fn qv2_born_hits(
+    root: str, units: [CheckoutUnit], needles: [BornNeedle], edited: Set<str>,
+    files: Map<str, blood_core.ContentDigest>, tree: Map<str, blood.drive_core.TreeFile>,
+) -> Option<Vec<blood.ingest.SourceUnit>> needs { std.sys.Fs } {
+    let out: Vec<blood.ingest.SourceUnit> = []
+    if needles.len() == 0u64 { return .Some(move out) }
+    let paths = Set.new<str>()
+    for unit in units { let _ = paths.insert(unit.path.clone()) }
+    for n in needles {
+        for path in n.near.items_view() {
+            if !paths.contains(path) { return .None }
+        }
+    }
+    for unit in units {
+        if edited.contains(unit.path) { continue }
+        // A checkout held in memory is read from memory; otherwise from the file under the root.
+        let text = if tree.get_view_str(unit.path) is .Some(held) {
+            if !qv2_born_hit(std.bytes.of_str(held.text), unit.path, needles) { continue }
+            held.text.clone()
+        } else {
+            let raw = (try std.sys.Fs.read("$root/${unit.path}")).ok() ?? return .None
+            if !qv2_born_hit(raw.view_of(), unit.path, needles) { continue }
+            match qv2_text(raw, unit.path) {
+                .Ok(s) => s
+                .Err(_) => return .None
+            }
+        }
+        let want = files.get_cloned(unit.path) ?? return .None
+        if blood.query.as_digest(blood.ingest.source_digest(text)) != want { return .None }
+        out.push(blood.ingest.SourceUnit { path: unit.path.clone(), batch: unit.batch.clone(), text: move text })
+    }
+    .Some(move out)
+}
+
 /// Whether a mounted library's package table can own checkout paths: a library with no mounted
 /// paths or packages is unmounted; a mounted one must name its packages with non-empty roots.
 priv fn qv2_mounted_layout_ok(lib: QueryStd) -> bool {
@@ -368,7 +483,7 @@ priv fn checkout_edit(mut owner: blood.store_v2.Session, cmd: Command, request: 
     }
     let ignored_roots: Option<ScopedCheckRoots> = .None
     checkout_edit_finish(
-        mut owner, .None, cmd, .None, request, move base, now.units.view_of(),
+        mut owner, .None, [], cmd, .None, request, move base, now.units.view_of(),
         move delta_files, added, move touched, rule, .Exact, lib, std_cache, demand,
         files, mut changed, mut prof, mut fallback, mut registry, mut sites,
         mut ignored_roots,
@@ -544,7 +659,7 @@ priv fn checkout_edit_with_disk_scoped(
     } else { .None }
     let root_opt: Option<str> = if scoped_mode is .Reuse && disk.is_system() { .Some(root.clone()) } else { .None }
     checkout_edit_finish(
-        mut owner, root_opt, cmd, file, request, move base, now.units.view_of(),
+        mut owner, root_opt, disk.tree, cmd, file, request, move base, now.units.view_of(),
         move delta_files, added, move touched, rule, parse_reject, lib, std_cache, demand,
         files, mut changed, mut prof, mut fallback, mut registry, mut sites,
         mut scoped_roots,
@@ -592,6 +707,8 @@ priv struct CheckoutEditDraft {
     edits: Vec<blood_core.EditOp>
     born_decls: Vec<V2Decl>
     priv removed_lins: Set<blood.ingest.Lineage>
+    /// Born names the draft holds only if no unedited file spells them.
+    priv reach: Vec<BornNeedle> = []
 }
 
 @derive(Copy, Eq)
@@ -1377,7 +1494,7 @@ priv fn checkout_edit_build_draft(
         let scoped = qv2_scoped(move form, d) ?? return .None
         let first = scoped.slot_form.canon.get_cloned(0) ?? return .None
         let tag = blood.codec.def_tag_of(first)
-        if !(tag is .Some(.Fn) || tag is .Some(.Test)) { return .None }
+        if !(tag is .Some(.Fn | .Test | .Struct | .Enum)) { return .None }
         for target in scoped.targets {
             let .Follow { lineage } = target else { continue }
             if targets.contains(lineage) { continue }
@@ -1414,14 +1531,17 @@ priv fn checkout_edit_build_draft(
             edits.push(.DeleteDef(removed_ids[i]))
         }
     }
+    let reach: Vec<BornNeedle> = []
     if born_decls.len() != 0 {
         let edited_paths = qv2_edited_paths(delta_files)
-        if !qv2_born_fresh(decls, born_decls, delta_files.pkgs, edited_paths) { return .None }
+        if !qv2_born_fresh(decls, born_decls, delta_files.pkgs, edited_paths) {
+            reach = qv2_born_reach(decls, born_decls, delta_files.pkgs) ?? return .None
+        }
     }
     edited.capture(move cand)
     .Some(CheckoutEditDraft {
         edited: move edited, edits: move edits,
-        born_decls: move born_decls, removed_lins: move removed_lins,
+        born_decls: move born_decls, removed_lins: move removed_lins, reach: move reach,
     })
 }
 
@@ -1476,6 +1596,7 @@ priv fn qv2_unpack_catalog_decls(
 priv fn checkout_edit_finish(
     mut owner: blood.store_v2.Session,
     root_opt: Option<str>,
+    tree: Map<str, blood.drive_core.TreeFile>,
     cmd: Command,
     file: Option<str>,
     request: blood.query.QueryRequest,
@@ -1804,6 +1925,21 @@ priv fn checkout_edit_finish(
         fallback = saved_fallback
         return .Fallback
     }
+    // Files that could look a born name up are bound beside the edit, as a full stage binds them.
+    if draft_out is .Draft(d) && d.reach.len() != 0 {
+        let root = root_opt ?? return .Fallback
+        let hits = qv2_born_hits(root, units, d.reach.view_of(), qv2_edited_paths(delta_files), files, tree)
+            ?? return .Fallback
+        if hits.len() != 0 {
+            for unit in move hits { delta_files.ops.push(.Upsert { unit: move unit }) }
+            fallback = saved_fallback
+            draft_out = checkout_edit_try_bind(
+                mut owner, mut read_scope, cur_pin, delta_files, qv2_checkout_test_paths(units, delta_files.ops.view_of()),
+                added, rule, parse_reject, runtime.view_of(), catalog_policy, .Full, has_frozen, frozen_idx, decls,
+                catalog_frame_body(raw.view_of()), false, lazy_cat, .None, mut fallback,
+            )
+        }
+    }
     let CheckoutEditDraft { edited, edits, born_decls, removed_lins } = match move draft_out {
         .Draft(d) => move d
         .NeedsFullDecls => return .Fallback
@@ -2038,7 +2174,8 @@ priv fn checkout_discover_with_manifest_typed(
     image: Option<blood.Hash> = .None,
 ) -> Result<DiscoveredCheckout, DiscoverError> needs { std.os.Libc } {
     let pre: Option<blood.Hash> = if need_manifest { qv2_manifest_hash(mut disk, root) } else { .None }
-    if reuse {
+    // The probe compares directory listings on disk, which a source tree held in memory lacks.
+    if reuse && !disk.has_tree() {
         let mode: blood.drive_core.DiscoveryPurpose = if include_tests { .CheckoutWithTests } else { .Checkout }
         let probed = blood.drive_core.probe_discovery(mut disk, root, stats.discovery.view_of(), mode, image)
         if probed is .Some(probe) {
@@ -2347,7 +2484,8 @@ fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal,
         else if stage_cold_target is .Some { blood.drive.admit.AdmitPolicy.stage(oracle) }
         else { blood.drive.admit.AdmitPolicy.ephemeral(oracle) }
     if policy.is_frozen() { lib.frozen = true }
-    let reuse = policy.is_incremental()
+    // `BLOOD_CHECKOUT_FULL=1` skips the incremental edit, so its verdict can be compared.
+    let reuse = policy.is_incremental() && blood.drive_core.env_text("BLOOD_CHECKOUT_FULL") != "1"
     let loaded_stats = admit_load_stats(mut disk, q.cache_dir, root, policy)
     let reuse_stats = loaded_stats.reuse
     let path = move loaded_stats.path

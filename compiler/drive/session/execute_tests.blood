@@ -211,8 +211,11 @@ test "qv2_run check retries forward HEAD advances, bounds retries, and skips bac
                     fail_sync_dir: if fail_sync { "$db_sc/k2" } else { "" },
                 })
                 let _ = provide { TestHeadGateFs } {
+                    let disk = blood.drive_core.system_disk()
+                    let resident = Resident {}
+                    defer resident_close(mut resident)
                     qv2_run_in_resident_body(
-                        sc_inv, root, mut lib_sc, id, mut prof, Qv2RunOpts {},
+                        mut disk, mut resident, sc_inv, root, mut lib_sc, id, mut prof, Qv2RunOpts {},
                         mut active, mut warnings, mut cc, .Allow, mut obs, mut rf,
                     )?
                 }

@@ -1,0 +1,105 @@
+/// One `check`, `build` or `test` for the source-tree server, inside its process: the standard
+/// library and the compiler's sessions stay loaded between requests.
+namespace blood.drive;
+
+priv extern service TruthCwd {
+    @target(os: "linux", os: "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir";
+}
+
+priv fn truth_chdir(dir: str) -> bool {
+    if std.os.target_os() > 1u8 || dir.len() == 0u64 { return false }
+    (try { provide { TruthCwd } { TruthCwd.chdir(dir)? } }).is_ok()
+}
+
+priv struct TruthCompiler {
+    priv identity: blood.emit.BinaryIdentity
+    priv resident: Resident
+    priv std_loaded: bool = false
+    priv std_dir: Option<str> = .None
+    priv std_stamp: str = ""
+    priv std_lib: QueryStd = QueryStd {}
+}
+
+priv fn truth_compiler(identity: blood.emit.BinaryIdentity) -> TruthCompiler {
+    TruthCompiler { identity: identity.clone(), resident: Resident { keep: true } }
+}
+
+priv fn truth_ensure_std(mut c: TruthCompiler, mut disk: blood.drive_core.Disk, db: str, root: str) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let dir_opt = resolve_std_store(mut disk, db, root)?
+    let stamp = std_store_stamp(dir_opt)
+    if c.std_loaded && c.std_dir == dir_opt && c.std_stamp == stamp { return }
+    let lib = match dir_opt {
+        .Some(dir) => query_std(mut disk, dir, c.identity.image)?
+        .None => QueryStd {}
+    }
+    c.std_dir = dir_opt
+    c.std_stamp = move stamp
+    c.std_lib = move lib
+    c.std_loaded = true
+}
+
+/// Run `args` (which name `--db`) from `root` over `disk`. `.Err` is a request the server cannot
+/// run at all; a refused program is an `.Ok` with a non-zero code.
+priv fn truth_compile(mut disk: blood.drive_core.Disk, mut c: TruthCompiler, root: str, args: Vec<str>) -> Result<blood.diag.Rendered, str> needs { std.os.Libc } {
+    let inv = match (try parse_args(args, "", .Compact)) {
+        .Ok(v) => v
+        .Err(err) => return .Err(render_cli_error(err))
+    }
+    if inv.read_only_store || !(inv.profile is ProfileOutput.Off) {
+        return .Err("the source-tree server takes neither --read-only-store nor profiling flags")
+    }
+    if !(inv.cmd is .Check { .. } || inv.cmd is .Build { .. } || inv.cmd is .Test) {
+        return .Err("the source-tree server runs only `check`, `build` and `test`")
+    }
+    let orig_cwd = blood.drive_core.call_cwd() ?? "/"
+    if !truth_chdir(root) { return .Err("cannot change directory to $root") }
+    defer { if !truth_chdir(orig_cwd) { let _ = truth_chdir("/") } }
+    let abs_root = match (provide { std.sys.SystemFs } { try std.sys.Fs.resolve(root) }) {
+        .Ok(path) => path
+        .Err(_) => return .Err("cannot resolve the root '$root'")
+    }
+    let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, .ReadWrite, .Require, .Collect, .Some(abs_root.clone()))
+    let (resolved, lease) = match move opened_db {
+        .Ok(pair) => move pair
+        .Err(refusal) => return .Ok(move refusal)
+    }
+    defer release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut lease, .None))
+    inv.db = resolved.db
+    let build_resolved = false
+    if inv.cmd is .Build { .. } {
+        let start = cli_build_launch_dir(mut disk, abs_root)
+        match qv2_resolve_build_cmd(mut disk, abs_root, inv.cmd, start) {
+            Result.Ok { value } => {
+                inv = CliInvocation { cmd: value, ..inv }
+                build_resolved = true
+            }
+            Result.Err { error } => return .Ok(cli_usage_refusal(error, inv.format))
+        }
+    }
+    let started = blood.drive_core.clock_now_ns()
+    let prof = blood.drive_core.RunProfile.off()
+    let warnings: Vec<str> = []
+    let observed_cc: Option<ObservedBuildCc> = .None
+    let rendered = try {
+        truth_ensure_std(mut c, mut disk, inv.db, abs_root)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            if inv.cmd is .Test {
+                dispatch_test_plan_k2_on(mut disk, inv.clone(), c.identity, mut prof)
+            } else {
+                qv2_run_on_disk(mut disk, mut c.resident, inv.clone(), abs_root, mut c.std_lib, c.identity, mut prof, Qv2RunOpts { build_resolved }, mut warnings, mut observed_cc)?
+            }
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, fault } => {
+            c.std_loaded = false
+            c.std_dir = .None
+            c.std_stamp = ""
+            c.std_lib = QueryStd {}
+            blood.diag.render_store_error(.StdStoreRefused { refused: blood.drive_core.BackingRefused { dir, fault } }, inv.format)
+        }
+        blood.drive_core.IoFailed { path, code } => {
+            blood.diag.render_store_error(.Io { path, code }, inv.format)
+        }
+    }
+    .Ok(attach_elapsed_and_stages(move rendered, prof, started))
+}

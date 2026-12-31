@@ -1530,15 +1530,17 @@ pub fn helper() -> u8 { 1u8 }
         if warm { assert p_lib_bad.stats[fb_ord].calls == 1 }
         qv2e_write(lib_path, "namespace lib\npub fn helper() -> u8 { 1u8 }\n")?
 
-        // 5. Adding a non-plain `struct` still falls back with `PendingDecl`.
+        // 5. Adding a plain `struct` to an edited file stays on the edit path and matches cold.
         let app_struct = "${app_v1}pub struct Extra { v: u8 }\n"
         qv2e_write(app_path, app_struct)?
         let p_st = qv2_test_profile()
         assert qv2_run(inv, root, mut lib, id, mut p_st)?.code == 0u8
         if warm {
-            assert p_st.stats[fb_ord].calls == 1
-            assert p_st.query is .Some(q) && (q.fallback is .PendingDecl)
+            assert p_st.stats[fb_ord].calls == 0
         }
+        let c_st_db = "$dir/c-st"
+        assert qv2_run(qv2e_check_inv(c_st_db), root, mut lib, id, mut off)?.code == 0u8
+        assert_accepted_key_eq(db, c_st_db)?
 
         // 6. Streaming path (no `checkout.index`) adds and removes plain `fn`s at 0 fallbacks.
         let idx_path = "$db/k2-cache/checkout.index"
@@ -1804,5 +1806,81 @@ test "checkout_edit updates const and struct forms in place without full restage
             let .Some(q) = p_enum.query else { fail std.NotFound {} }
             assert q.fallback is .NonFnEdit
         }
+    }
+}
+
+/// Run the warm store and a cold one over the same files: same verdict and text, no full stage,
+/// and for a clean tree the same accepted catalog.
+priv fn qv2e_quick_matches_cold(
+    dir: str, root: str, db: str, id: blood.emit.BinaryIdentity, step: str, ok: bool,
+)
+needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError, blood.store_v2.DiskFault } {
+    let lib = QueryStd {}
+    let off = blood.drive_core.RunProfile.off()
+    let prof = qv2_test_profile()
+    let warm = qv2_run(qv2e_check_inv(db), root, mut lib, id, mut prof)?
+    let cold_db = "$dir/cold-$step"
+    let cold = qv2_run(qv2e_check_inv(cold_db), root, mut lib, id, mut off)?
+    assert (warm.code == 0u8) == ok
+    assert warm.code == cold.code
+    assert warm.text == cold.text
+    if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" {
+        assert prof.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
+    }
+    if ok { assert_accepted_key_eq(db, cold_db)? }
+}
+
+test "checkout_edit admits names born in a shared namespace without full restage" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-born-shared")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        std.os.mkdir_all("$root/std")?
+        std.os.mkdir_all("$root/app/src")?
+        qv2e_write("$root/workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")?
+        qv2e_write("$root/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+        qv2e_write("$root/std/probe.blood", blood.query.LIVE_DERIVER_STD_SRC)?
+        qv2e_write("$root/app/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
+        let one = "$root/app/src/one.blood"
+        let two = "$root/app/src/two.blood"
+        let lib = "$root/app/src/lib.blood"
+        let caller = "$root/app/src/caller.blood"
+        let one_ok = "namespace app\npub fn one() -> u8 { 1u8 }\n"
+        qv2e_write(one, one_ok)?
+        qv2e_write(two, "namespace app\npriv fn two() -> u8 { 2u8 }\npub fn four() -> u8 { two() + two() }\n")?
+        qv2e_write(lib, "namespace lib\npub fn pick() -> u8 { 1u8 }\n")?
+        qv2e_write(caller, "namespace app\npub fn call() -> u8 { lib.pick() }\n")?
+
+        let db = "$dir/db"
+        let h = blood.Hash { a: 81, b: 82, c: 83, d: 84 }
+        let id = blood.emit.BinaryIdentity.from_hash(h, "")?
+        let off = blood.drive_core.RunProfile.off()
+        let seed = QueryStd {}
+        assert qv2_run(qv2e_check_inv(db), root, mut seed, id, mut off)?.code == 0u8
+
+        // A public and a private function and a test in a namespace two other files share.
+        let fns = "${one_ok}pub fn five() -> u8 { one() + four() }\npriv fn six() -> u8 { five() + 1u8 }\ntest \"five adds\" { let _ = six() }\n"
+        qv2e_write(one, fns)?
+        qv2e_quick_matches_cold(dir, root, db, id, "fns", true)?
+
+        // A struct, an enum and a function that uses both.
+        let types = "${fns}pub struct Pair { a: u8, b: u8 }\npub enum Side { Left, Right }\npub fn sum(p: Pair, s: Side) -> u8 { match s { .Left => p.a\n .Right => p.b } }\n"
+        qv2e_write(one, types)?
+        qv2e_quick_matches_cold(dir, root, db, id, "types", true)?
+
+        // An invalid addition is refused, and the tree before it is accepted again.
+        qv2e_write(one, "${types}pub fn bad() -> u8 { \"no\" }\n")?
+        qv2e_quick_matches_cold(dir, root, db, id, "bad", false)?
+        qv2e_write(one, types)?
+        qv2e_quick_matches_cold(dir, root, db, id, "restored", true)?
+
+        // `app.lib.pick` takes over `lib.pick()` in the unedited caller, which is bound again:
+        // a `u16` result no longer fits there, a `u8` one does and moves the call.
+        let shadow = "$root/app/src/shadow.blood"
+        qv2e_write(shadow, "namespace app.lib\npub fn pick() -> u16 { 9u16 }\n")?
+        qv2e_quick_matches_cold(dir, root, db, id, "shadow-bad", false)?
+        qv2e_write(shadow, "namespace app.lib\npub fn pick() -> u8 { 9u8 }\n")?
+        qv2e_quick_matches_cold(dir, root, db, id, "shadow-ok", true)?
     }
 }

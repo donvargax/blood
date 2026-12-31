@@ -589,6 +589,14 @@ priv fn qv2_render_check_fault(
 }
 
 priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let disk = blood.drive_core.system_disk()
+    let resident = Resident {}
+    qv2_run_on_disk(mut disk, mut resident, raw_inv, root, mut lib, identity, mut prof, opts, mut warnings, mut observed_cc)?
+}
+
+/// `qv2_run_with_warnings` over the caller's disk and kept state, so the source-tree server can
+/// lend its texts and its open sessions.
+priv fn qv2_run_on_disk(mut disk: blood.drive_core.Disk, mut resident: Resident, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let db = raw_inv.db.clone()
     let fmt = raw_inv.format
     let can_retry = raw_inv.cmd is .Check { .. } && !raw_inv.read_only_store && db != ""
@@ -609,7 +617,7 @@ priv fn qv2_run_with_warnings(raw_inv: CliInvocation, root: str, mut lib: QueryS
             BackingResetPolicy.Skip
         }
         let out = qv2_run_in_resident_body(
-            raw_inv, root, mut lib, identity, mut prof, opts,
+            mut disk, mut resident, raw_inv, root, mut lib, identity, mut prof, opts,
             mut active_store_dir, mut warnings, mut observed_cc,
             reset_policy, mut observed_anchor, mut retry_fault,
         )?
@@ -694,7 +702,7 @@ priv fn qv2_wants_std_proofs(sites: ImportSites, upstream_mounted: bool, staged_
     has_fresh_genesis(sites) || (upstream_mounted && staged_edit)
 }
 
-priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>, reset_policy: BackingResetPolicy, mut observed_anchor: Option<blood.store_v2.Anchor>, mut retry_fault: Qv2RetryFault) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn qv2_run_in_resident_body(mut disk: blood.drive_core.Disk, mut resident: Resident, raw_inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, opts: Qv2RunOpts, mut active_store_dir: str, mut warnings: Vec<str>, mut observed_cc: Option<ObservedBuildCc>, reset_policy: BackingResetPolicy, mut observed_anchor: Option<blood.store_v2.Anchor>, mut retry_fault: Qv2RetryFault) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     if query_v2_validate(raw_inv) is .Unsupported {
         let verb = if raw_inv.verb != "" { raw_inv.verb.clone() } else if raw_inv.cmd is .Test { "test" } else { "" }
         let msg = if verb != "" {
@@ -761,7 +769,6 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     }
     let verb = query_v2_verb(cmd)
     let rule = blood.ingest.CommitRule.WhenClean
-    let disk = blood.drive_core.system_disk()
     let request = qv2_request(db, cmd, identity)
     // Scratch-only script builds (`--read-only-store` or `cache_base is .None`) keep `request.mode`
     // so a frozen `lib` still reads the shipped sealed `std` snapshot and proofs, while
@@ -938,7 +945,8 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     // incremental runs still save `sources.stat` whenever missed or newly settled files dirty it.
     // Windows stays off `frozen_build` because `capture_file` already disables source-stat hits
     // there (`target_os() != 2u8`) and `discovery_cache` declines saved evidence on Windows.
-    let read_stats = !script_default_ns && (use_stats || (request.mode is .Incremental &&
+    // `BLOOD_CHECKOUT_FULL=1` leaves no checkout index, so neither a seal nor an edit answers.
+    let read_stats = blood.drive_core.env_text("BLOOD_CHECKOUT_FULL") != "1" && !script_default_ns && (use_stats || (request.mode is .Incremental &&
         (cmd is .Check || (borrowed && !inv.read_only_store) || stage_only || frozen_build)))
     // Workspace defaults hold for `--frozen` (never `.Selection`); unfrozen runs finalize the
     // `.Selection` route once after capture, when `staged_only_borrow` is resolved.
@@ -1104,9 +1112,9 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
                 }
             } else { .None }
             defer { if move target_pin is .Some(pin) { qv2_close_target_dir_pin(move pin) } }
-            let opened = admit_open_store(
-                mut disk, policy, create_dir, store_dir, writer, label,
-                .CreateIfMissing, inv.verb, query_std_backing(lib), .Defer,
+            let opened = resident_open(
+                mut resident, mut disk, policy, create_dir, store_dir, writer, label, inv.verb,
+                query_std_backing(lib),
             )
             let session = match opened {
                 .Ok(value) => value
@@ -1739,6 +1747,21 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         // `--read-only-store` judges the snapshot read-only: no seal or cache record is written.
         if inv.read_only_store {
             Result<blood.query.QuerySession, blood.query.QueryFault>.Ok { value: blood.query.QuerySession.inspect(move owner, request)? }
+        } else if resident.keep {
+            let kept_dir = owner.dir()
+            let state = resident_take(mut resident, kept_dir)
+            let checked = if pending_cap is .Some(ccap) {
+                blood.query.QuerySession.check_resident_with_commit(mut state, move owner, request) { step =>
+                    admit_pending_commit_step(
+                        step, ccap, db, pending_dir, pending_domains, pending_ban,
+                        catalog, pending_clock, mut pending, mut pending_lock,
+                    )
+                }?
+            } else {
+                blood.query.QuerySession.check_resident_with_commit(mut state, move owner, request) { _ => .None }?
+            }
+            resident_put(mut resident, kept_dir, move state)
+            .Ok(checked)
         } else {
             let checked = if pending_cap is .Some(ccap) {
                 blood.query.QuerySession.check_with_commit(move owner, request) { step =>
@@ -1772,7 +1795,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         }
     }
     admit_close_staged_lock(move pending_lock)
-    defer cs.close()
+    defer { resident_release(mut resident, store_dir, move cs) }
     if cs.is_clean() { if policy.store_cap() is .Some(scap) { admit_remember_root(scap, mut disk, db, branch, root) } }
     let fence_matches = cs.result.owner == cs.result.evaluated.fence
     let wcap: Option<blood.drive.admit.WriteCap> = if cs.is_clean() && use_stats && !borrowed { policy.write_cap() } else { .None }

@@ -1423,7 +1423,7 @@ priv fn Session.admit_objects_batch(mut s: Session, fd: std.os.Fd, digests: [blo
 /// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`, batching
 /// `objects` reads via [[Session.admit_objects_batch]] and resolving any remaining misses
 /// (backing-pack pages or missing/corrupt digests) through [[Session.load_page]].
-priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if s.admit_objects_batch(fd, digests)? { return }
     for h in digests {
         if !h.is_zero() && !s.store.pages.has(h) {

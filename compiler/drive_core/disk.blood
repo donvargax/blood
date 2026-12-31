@@ -24,7 +24,29 @@ pub struct Disk {
     calls: u64 = 0,
     write_fails: bool = false,
     list_fails: bool = false,
+    /// Checkout source served from memory instead of the files under the root, keyed by
+    /// checkout-relative path. Discovery lists these paths and capture reads them.
+    tree: Map<str, TreeFile> = [],
 }
+
+/// One in-memory source file and the digest of its text, computed once when it changes.
+pub struct TreeFile { pub text: str, pub digest: blood.Hash }
+
+pub fn Disk.has_tree(d: Disk) -> bool { d.tree.len() != 0u64 }
+
+pub fn Disk.tree_paths(d: Disk) -> Vec<str> { [path.clone() for path in d.tree.keys_view()] }
+
+pub fn Disk.tree_digest(d: Disk, path: str) -> Option<blood.Hash> {
+    if d.tree.get_view_str(path) is .Some(file) { .Some(file.digest) } else { .None }
+}
+
+pub fn Disk.tree_text(d: Disk, path: str) -> Option<str> {
+    if d.tree.get_view_str(path) is .Some(file) { .Some(file.text.clone()) } else { .None }
+}
+
+pub fn Disk.set_tree(mut d: Disk, move tree: Map<str, TreeFile>) { d.tree = move tree }
+
+pub fn Disk.take_tree(mut d: Disk) -> Map<str, TreeFile> { std.mem.take(mut d.tree) }
 
 pub fn Disk.is_system(d: Disk) -> bool { d.backend is DiskBackend.System }
 pub fn Disk.is_mem(d: Disk) -> bool { d.backend is DiskBackend.Mem }

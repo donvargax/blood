@@ -546,7 +546,8 @@ priv fn checkout_admit_added(
                 if !b.pending.contains(d.store_name) { continue }
                 let slot = d.item_idx.to_u64()
                 if slot >= s.items.len() || !checkout_plain_item(s.items[slot])
-                    || d.kind is .NonFn || d.type_owner || d.fold_companion || d.key is .Impl
+                    || ((d.kind is .NonFn || d.type_owner) && !checkout_plain_type(s.items[slot]))
+                    || d.fold_companion || d.key is .Impl
                 {
                     return .None
                 }
@@ -648,7 +649,7 @@ pub fn checkout_bind_admit_pending_indexed(
     .Some(move res)
 }
 
-/// A function or test reaches other files only through its name: no intrinsic or extern
+/// A function, test or plain type reaches other files only through its name: no intrinsic or extern
 /// binding, no attribute on functions (`test` and `prop` items may carry built-in attributes
 /// accepted by `blood.test_attr_known`: `@skip`, `@timeout`, `@tag`, `@target`, and on `prop`,
 /// `@trials` and `@seed`), and a plain (undotted) function or test name.
@@ -660,8 +661,14 @@ priv fn checkout_plain_item(it: blood.SurfaceItem) -> bool {
             !vis_is_private(it.name) && !it.name.contains(".")
                 && !it.attrs.any({ a => !blood.test_attr_known(a.path) })
         }
+        .Struct | .Enum => checkout_plain_type(it)
         _ => false
     }
+}
+
+/// A struct or enum with no attribute (so no derive output) and no dotted name.
+priv fn checkout_plain_type(it: blood.SurfaceItem) -> bool {
+    (it.kind is .Struct | .Enum) && it.attrs.len() == 0 && !it.name.contains(".")
 }
 
 /// Whether any declaration parsed in the edited files remains unmatched by the prior catalog.

@@ -997,6 +997,9 @@ pub fn main() -> u8 {
     if fast_args.len() > 0 && fast_args[0] == blood.dev_arm64.WORKER_FLAG {
         return blood.dev_arm64.worker_main(fast_args)
     }
+    if fast_args.len() > 0 && fast_args[0] == TRUTH_SERVE_FLAG {
+        return truth_main(fast_args)
+    }
     if provide { std.sys.SystemEnv, std.os.Libc } {
         cli_invalid_rewrite_args_from_env(fast_args)
     } is .Some((msg, to_stdout)) {

@@ -1,0 +1,70 @@
+/// Compiler state the source-tree server (`truth/serve.blood`) keeps between its requests: one
+/// `blood.query.ResidentState` per store directory, so a `check` after an edit reuses the open K2
+/// session and its cache. One-shot commands pass `Resident {}`, which keeps nothing.
+namespace blood.drive;
+
+priv struct Resident {
+    priv keep: bool = false
+    priv stores: Map<str, blood.query.ResidentState> = Map.new()
+}
+
+priv fn resident_take(mut r: Resident, store_dir: str) -> blood.query.ResidentState {
+    r.stores.shift_remove(store_dir) ?? blood.query.ResidentState.new()
+}
+
+priv fn resident_put(mut r: Resident, store_dir: str, move state: blood.query.ResidentState) {
+    r.stores.insert(store_dir.clone(), move state)
+}
+
+/// `admit_open_store`, reusing the kept session when it is still current on disk and still
+/// belongs to `branch`.
+priv fn resident_open(
+    mut r: Resident,
+    mut disk: blood.drive_core.Disk,
+    policy: blood.drive.admit.AdmitPolicy,
+    create_dir: Option<str>,
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    backing: blood.store_v2.StdBacking,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if r.keep && !policy.is_frozen() {
+        let state = resident_take(mut r, store_dir)
+        let kept = blood.query.ResidentState.take_session(mut state, store_dir, backing.clone())
+        resident_put(mut r, store_dir, move state)
+        if move kept is .Some(owner) {
+            if owner.owner().scope == blood.store_v2.branch_scope(writer, branch) {
+                owner.set_owner_label(owner_label)
+                return .Ok(move owner)
+            }
+        }
+    }
+    admit_open_store(mut disk, policy, create_dir, store_dir, writer, branch, .CreateIfMissing, owner_label, backing, .Defer)
+}
+
+/// Return a session no evaluation consumed.
+priv fn resident_keep_session(mut r: Resident, move owner: blood.store_v2.Session) {
+    if !r.keep { return }
+    let dir = owner.dir()
+    let state = resident_take(mut r, dir)
+    let _ = blood.query.ResidentState.put_session(mut state, move owner)
+    resident_put(mut r, dir, move state)
+}
+
+/// Close an evaluated session, or return it and its cache to the kept state.
+priv fn resident_release(mut r: Resident, store_dir: str, move cs: blood.query.QuerySession) {
+    if !r.keep {
+        cs.close()
+        return
+    }
+    let state = resident_take(mut r, store_dir)
+    blood.query.QuerySession.into_resident(move cs, mut state)
+    resident_put(mut r, store_dir, move state)
+}
+
+priv fn resident_close(mut r: Resident) {
+    let states: [blood.query.ResidentState] = r.stores.values_view_mut()
+    for i in 0u64..states.len() { blood.query.ResidentState.close(mut states[i]) }
+    r.stores.clear()
+}

@@ -595,6 +595,11 @@ priv fn pkg_select_files(
             }
             .None => pkg_walk_in(mut disk, clean, pkg_src(f.dir, f.manifest.src), f.dir, walk_root)?
         }
+        // A checkout held in memory has its sources there, not under the root.
+        if disk.has_tree() && ext_tree is .None && !(walk_root is .ExternalTree) {
+            let held = disk.tree_paths()
+            pkg_merge_virtual_paths(mut disk, clean, pkg_src(f.dir, f.manifest.src), held.view_of(), mut walked)?
+        }
         manifest_files([pkg_plan(f, pkg_spec_base(clean, vouched, f.dir), walked.view_of())], walked, purpose)?
     } catch { _ => fail WorkspaceFault.Malformed { path: clean.clone(), at: "ffi.symbols cannot be checked: the package's sources could not be listed" } }
     pkg_check_selected_paths(files)?
@@ -641,7 +646,7 @@ priv fn pkg_collect_exports_split(
     for mf in files {
         if !(pkg_home_of(found, mf.path) is .Some(home) && home == index) { continue }
         let full = pkg_physical_file_path(disk, clean, mf.path, package_cache)?
-        let text = pkg_file_text(mut disk, full)?
+        let text = if disk.tree_text(mf.path) is .Some(held) { held } else { pkg_file_text(mut disk, full)? }
         if !pkg_has_foreign_marker(text) { continue }
         let (_, exports) = pkg_cached_symbol_split(mut disk, cache, text, mf.path)?
         let kind: ExportFileKind = if mf.is_test { .Test } else { .Ordinary }
@@ -703,7 +708,7 @@ priv fn pkg_symbols_gate_inner(
     for mf in files {
         if !(pkg_home_of(found, mf.path) is .Some(home) && home == index) { continue }
         let full = pkg_physical_file_path(disk, clean, mf.path, package_cache)?
-        let text = pkg_file_text(mut disk, full)?
+        let text = if disk.tree_text(mf.path) is .Some(held) { held } else { pkg_file_text(mut disk, full)? }
         if !pkg_has_foreign_marker(text) { continue }
         let (names, exports): (Vec<str>, Vec<str>) = if callbacks is .Some(_) || want_exports {
             pkg_cached_symbol_split(mut disk, cache, text, mf.path)?

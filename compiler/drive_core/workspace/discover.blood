@@ -888,6 +888,7 @@ priv fn discover_program(
     manifest_overrides: [(str, str)],
 ) -> (PkgProgram, Option<PackageLock>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal, PkgCacheMiss } {
     let clean = pkg_clean(root)
+    let tree_paths: Vec<str> = if overlays.len() == 0u64 { disk.tree_paths() } else { [] }
     let shape = pkg_shape(mut disk, clean)?
     let checked = pkg_found_checked_with_miss(mut disk, clean, shape, true, false, access, image, manifest_overrides)?
     let found = move checked.found
@@ -966,6 +967,9 @@ priv fn discover_program(
         }
         if !is_external && overlays.len() > 0u64 {
             pkg_merge_virtual_paths(mut disk, clean, src, overlays, mut paths)?
+        }
+        if !is_external && tree_paths.len() > 0u64 {
+            pkg_merge_virtual_paths(mut disk, clean, src, tree_paths.view_of(), mut paths)?
         }
         let plan = pkg_plan(f, pkg_spec_base(clean, shape.vouched, f.dir), paths.view_of())
         let kept_purpose: LoadPurpose = if is_external { LoadPurpose.Ordinary } else { purpose }

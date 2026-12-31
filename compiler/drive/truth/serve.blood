@@ -1,0 +1,742 @@
+/// The source-tree server: `blood --truth-serve STORE ROOT DB`.
+///
+/// STORE is the one record of the code: a K2 store holding one definition per top-level item
+/// (its exact bytes and its place in the file) and one asset per other file. ROOT holds only the
+/// assets, written once from STORE at start; `.blood` source lives in memory and reaches the
+/// compiler through `Disk.tree`. DB is the compiler's semantic store, derived and rebuildable.
+///
+/// Requests on stdin are one tab-separated line, `edit` followed by its operations. Replies are
+/// `OK\tN` or `ERR\tN` and N bytes.
+namespace blood.drive;
+
+priv const TRUTH_SERVE_FLAG: str = "--truth-serve"
+priv const TRUTH_PKG: str = "source"
+priv const TRUTH_ORDER_STEP: u64 = 4_294_967_296u64
+
+priv struct TruthItem {
+    priv order: u64
+    priv label: str
+    priv text: str
+}
+
+priv struct TruthOp {
+    priv kind: str
+    priv file: str
+    priv label: str
+    priv after: str
+    priv text: str
+    /// A created item's place, chosen once so the store record and the tree agree.
+    priv order: u64 = 0
+}
+
+priv struct TruthReply {
+    priv ok: bool
+    priv body: str
+}
+
+priv struct TruthInput {
+    priv held: Vec<u8> = []
+    priv at: u64 = 0
+}
+
+priv fn TruthInput.fill(mut input: TruthInput) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    if std.sys.Stdio.read_in(mut chunk)? == 0u64 { return false }
+    for b in chunk.view_of() { input.held.push(b) }
+    true
+}
+
+priv fn TruthInput.line(mut input: TruthInput) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let i = input.at
+    loop {
+        if i < input.held.len() {
+            if input.held[i] == '\n' {
+                let line = std.bytes.to_str(input.held.view_of()[input.at..i])?.clone()
+                input.at = i + 1u64
+                return .Some(line)
+            }
+            i += 1u64
+        } else if !input.fill()? {
+            return .None
+        }
+    }
+}
+
+priv fn TruthInput.take(mut input: TruthInput, n: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    while input.held.len() - input.at < n {
+        if !input.fill()? { fail std.Malformed { at: input.at } }
+    }
+    let text = std.bytes.to_str(input.held.view_of()[input.at..input.at + n])?.clone()
+    input.at += n
+    if input.at == input.held.len() {
+        input.held.clear()
+        input.at = 0
+    }
+    text
+}
+
+/// A Wasm build turns SIMD off for its own duration (the app server's guest interpreter has
+/// none), and native `test` refuses that flag, so it cannot be set for the whole process.
+priv extern service TruthCpu {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv"
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+priv struct TruthServer {
+    priv store_dir: str
+    priv root: str
+    priv db: str
+    priv session: blood.store_v2.Session
+    priv files: Map<str, Vec<TruthItem>> = []
+    priv ids: Map<str, blood_core.DefId> = []
+    priv assets: Vec<str> = []
+    priv tree: Map<str, blood.drive_core.TreeFile> = []
+    priv compiler: TruthCompiler
+    /// Set for a `try`: the edit is checked, `targets` are tested, and nothing is published.
+    priv trial: bool = false
+    priv targets: Vec<str> = []
+}
+
+priv fn truth_key(file: str, label: str) -> str { "$file\t$label" }
+
+priv fn truth_form(order: u64, text: str) -> Vec<u8> { std.bytes.of_str("$order\n$text") }
+
+priv fn truth_tree_file(items: [TruthItem]) -> blood.drive_core.TreeFile {
+    let text = ""
+    for item in items { text.push(item.text) }
+    let digest = blood.ingest.source_digest(text)
+    blood.drive_core.TreeFile { text, digest }
+}
+
+priv fn truth_item_less(a: TruthItem, b: TruthItem) -> std.Ordering {
+    if a.order != b.order { return a.order.cmp(b.order) }
+    a.label.cmp(b.label)
+}
+
+/// Where the item sits, or the length when no item has the label.
+priv fn truth_position(items: [TruthItem], label: str) -> u64 {
+    for i in 0..items.len() {
+        if items[i].label == label { return i }
+    }
+    items.len()
+}
+
+/// The store derives a path from a definition's namespace, so a namespace must be dotted
+/// identifiers. A `.blood` file path is written as one: `/` becomes `.`, and every other byte that
+/// is not a letter or digit (and a leading digit) becomes `_` and two hex digits.
+priv fn truth_ns(file: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let head = true
+    for i in 0..file.len() - 6u64 {
+        let c = file.byte(i)
+        if c == '/' {
+            out.push(".")
+            head = true
+            continue
+        }
+        if std.text.is_ascii_alnum(c) && !(head && std.text.is_ascii_digit(c)) {
+            out.push(file[i..i + 1u64])
+        } else {
+            let hi = (c / 16u8).to_u64()
+            let lo = (c % 16u8).to_u64()
+            out.push("_")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+        head = false
+    }
+    out
+}
+
+priv fn truth_nibble(c: u8) -> u8 { if std.text.is_ascii_digit(c) { c - '0' } else { c - 'a' + 10u8 } }
+
+/// The file a namespace written by `truth_ns` names.
+priv fn truth_file(ns: str) -> str fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < ns.len() {
+        let c = ns.byte(i)
+        if c == '_' && i + 2u64 < ns.len() {
+            out.push(truth_nibble(ns.byte(i + 1u64)) * 16u8 + truth_nibble(ns.byte(i + 2u64)))
+            i += 3u64
+        } else {
+            out.push(if c == '.' { '/' } else { c })
+            i += 1u64
+        }
+    }
+    let file = std.bytes.to_str(out.view_of())?.clone()
+    file.push(".blood")
+    file
+}
+
+priv fn truth_is_code(path: str) -> bool {
+    path.ends_with(".blood") && !(path == "package.blood" || path == "workspace.blood" ||
+        path.ends_with("/package.blood") || path.ends_with("/workspace.blood"))
+}
+
+priv fn truth_parent(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 0u64 && path.byte(end - 1u64) != '/' { end -= 1u64 }
+    if end == 0u64 { "" } else { path[0u64..end - 1u64].clone() }
+}
+
+/// Loads every record at the head into memory.
+fn TruthServer.load(mut srv: TruthServer) needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError, std.Malformed, std.Overflow } {
+    srv.files = []
+    srv.ids = []
+    srv.assets = []
+    srv.tree = []
+    for row in srv.session.source_rows()? {
+        if row.entry.name.pkg != TRUTH_PKG { continue }
+        let form = std.bytes.to_str(row.content.form.view_of())?
+        let cut: u64 = 0
+        while cut < form.len() && form.byte(cut) != '\n' { cut += 1u64 }
+        if cut == form.len() { fail std.Malformed { at: 0 } }
+        let order = std.text.parse_u64(form[0u64..cut])?
+        let file = truth_file(row.entry.name.ns)?
+        let label = row.entry.name.label.clone()
+        srv.ids.insert(truth_key(file, label), row.entry.id)
+        if !srv.files.contains_str(file) { srv.files.insert(file.clone(), []) }
+        let items = srv.files.remove(file) ?? []
+        let held: Vec<TruthItem> = move items
+        held.push(TruthItem { order, label, text: form[cut + 1u64..form.len()].clone() })
+        srv.files.insert(file, move held)
+    }
+    let names: Vec<str> = [k.clone() for k in srv.files.keys_view()]
+    for file in names {
+        let items: Vec<TruthItem> = srv.files.remove(file) ?? []
+        items.sort_by(truth_item_less)
+        if truth_is_code(file) { srv.tree.insert(file.clone(), truth_tree_file(items.view_of())) }
+        srv.files.insert(file.clone(), move items)
+    }
+}
+
+/// Writes the files that are not code, so manifests and data are where the compiler looks.
+fn TruthServer.write_assets(mut srv: TruthServer, dir: str) needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError, std.Malformed } {
+    srv.assets = []
+    for asset in srv.session.source_assets()? {
+        let rel = asset.entry.spec.path.text().to_owned()
+        let path = "$dir/$rel"
+        let parent = truth_parent(path)
+        std.sys.Fs.make_dir_all(parent)?
+        match asset.entry.spec.mode {
+            .Symlink => std.sys.Fs.symlink(std.bytes.to_str(asset.bytes.view_of())?, path)?
+            .Executable => {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 493u32)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, asset.bytes.view_of())?
+            }
+            .Regular => std.sys.Fs.write(path, asset.bytes.clone())?
+        }
+        srv.assets.push(rel)
+    }
+    // Manifests are items in the store but the compiler reads them from disk.
+    let names: Vec<str> = [k.clone() for k in srv.files.keys_view()]
+    for file in names {
+        if truth_is_code(file) { continue }
+        let path = "$dir/$file"
+        std.sys.Fs.make_dir_all(truth_parent(path))?
+        let text = ""
+        if srv.files.get_view(file) is .Some(items) {
+            for item in items.view_of() { text.push(item.text) }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        srv.assets.push(file.clone())
+    }
+}
+
+priv fn truth_walk(root: str, rel: str, mut out: Vec<(str, std.sys.FileKind)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = if rel == "" { root.clone() } else { "$root/$rel" }
+    for entry in std.sys.Fs.list(here)? {
+        if entry.name == ".git" { continue }
+        let child = if rel == "" { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => truth_walk(root, child, mut out)?
+            .File => out.push((child, .File))
+            .Symlink => out.push((child, .Symlink))
+            .Other => ()
+        }
+    }
+}
+
+priv const TRUTH_BATCH_OPS: u64 = 4096
+
+fn TruthServer.commit_batch(mut srv: TruthServer, move edits: Vec<blood_core.EditOp>) needs { std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError, blood_core.Conflict } {
+    let base = srv.session.current()
+    let prepared = srv.session.prepare(base, move edits)?
+    match prepared {
+        .Ok(_) => ()
+        .Err(conflict) => { dbg("import refused: ${truth_clash_text(conflict)}"); fail conflict }
+    }
+    let cuts = blood.store_v2.Cuts {}
+    srv.session.publish(mut cuts)?
+}
+
+/// Records a whole directory as the store's content. The only time source is read from files.
+fn TruthServer.record_tree(mut srv: TruthServer, from_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError, blood_core.Conflict, std.Malformed, std.Overflow } {
+    let found: Vec<(str, std.sys.FileKind)> = []
+    truth_walk(from_dir, "", mut found)?
+    let edits: Vec<blood_core.EditOp> = []
+    let draft: u32 = 0
+    let items: u64 = 0
+    let assets: u64 = 0
+    for i in 0..found.len() {
+        let (rel, kind) = found[i]
+        let path = "$from_dir/$rel"
+        let code = if kind is .File && rel.ends_with(".blood") {
+            let raw = std.sys.Fs.read(path)?
+            let text: Option<str> = try { Option<str>.Some(std.bytes.to_str(raw.view_of())?.clone()) } catch { std.Malformed { .. } => Option<str>.None }
+            text
+        } else { Option<str>.None }
+        if code is .Some(text) {
+            let order: u64 = 0
+            for piece in truth_split(text) {
+                order += TRUTH_ORDER_STEP
+                let name = blood_core.DefName { pkg: TRUTH_PKG.clone(), ns: truth_ns(rel), label: piece.label.clone() }
+                let body = blood_core.DefDraft { form: truth_form(order, piece.text), slots: [] }
+                edits.push(.CreateDef { birth: .Fresh(blood_core.DraftId { index: draft }), name, body })
+                draft += 1u32
+                items += 1u64
+            }
+        } else {
+            let link = kind is .Symlink
+            let bytes: Vec<u8> = if link { std.bytes.of_str(std.sys.Fs.read_link(path)?) } else { std.sys.Fs.read(path)? }
+            let mode: blood_core.FileMode = if link { .Symlink }
+                else if (std.sys.Fs.lstat(path)?.mode & 73u16) != 0u16 { .Executable }
+                else { .Regular }
+            let at = blood_core.WorkspacePath.parse(rel) ?? fail std.Malformed { at: i }
+            let spec = blood_core.AssetSpec { path: at, kind: .Binary, mode, stability: .Sealed }
+            edits.push(.PutAsset { spec, bytes: move bytes })
+            assets += 1u64
+        }
+        if edits.len() >= TRUTH_BATCH_OPS {
+            srv.commit_batch(std.mem.take(mut edits))?
+            draft = 0
+        }
+    }
+    if edits.len() != 0u64 { srv.commit_batch(std.mem.take(mut edits))? }
+    "imported items=$items assets=$assets files=${found.len()}"
+}
+
+priv fn TruthServer.run(mut srv: TruthServer, move words: Vec<str>) -> TruthReply needs { std.os.Libc } {
+    let args: Vec<str> = ["--db", srv.db.clone()]
+    for w in words { args.push(w.clone()) }
+    let disk = blood.drive_core.system_disk()
+    disk.set_tree(std.mem.take(mut srv.tree))
+    let reply = truth_compile(mut disk, mut srv.compiler, srv.root.clone(), args)
+    srv.tree = disk.take_tree()
+    match reply {
+        .Ok(rendered) => TruthReply { ok: rendered.code == 0u8, body: "exit=${rendered.code}\n${rendered.text}" }
+        .Err(message) => TruthReply { ok: false, body: "server: $message" }
+    }
+}
+
+priv fn truth_clash_text(c: blood_core.Conflict) -> str {
+    match c {
+        .UnknownBase(_) => "conflict: unknown base revision"
+        .InvalidBatch => "conflict: invalid batch"
+        .Definition { part, .. } => {
+            let what = match part {
+                .Name => "name"
+                .Body => "body"
+                .DeleteEdit => "delete-edit"
+                .MissingTarget => "missing target"
+            }
+            "conflict: definition $what"
+        }
+        .Unrepresentable(path) => "conflict: the store cannot hold ${path.text()} as an asset"
+        .Asset { .. } => "conflict: asset"
+    }
+}
+
+/// Applies the operations to the files they name and returns the files as they were.
+priv fn TruthServer.apply(mut srv: TruthServer, ops: [TruthOp]) -> Vec<(str, Vec<TruthItem>)> fails { std.Malformed } {
+    let before: Vec<(str, Vec<TruthItem>)> = []
+    let saved = Set.new<str>()
+    for op in ops {
+        let items: Vec<TruthItem> = srv.files.remove(op.file) ?? []
+        if saved.insert(op.file.clone()) {
+            let copy: Vec<TruthItem> = [TruthItem { order: t.order, label: t.label.clone(), text: t.text.clone() } for t in items]
+            before.push((op.file.clone(), move copy))
+        }
+        let at = truth_position(items.view_of(), op.label)
+        if op.kind == "create" {
+            items.push(TruthItem { order: op.order, label: op.label.clone(), text: op.text.clone() })
+        } else if at < items.len() {
+            if op.kind == "delete" {
+                let kept: Vec<TruthItem> = []
+                for t in move items {
+                    if t.label != op.label { kept.push(move t) }
+                }
+                items = move kept
+            } else {
+                let order = items[at].order
+                let label = if op.kind == "rename" { op.after.clone() } else { op.label.clone() }
+                items[at] = TruthItem { order, label, text: op.text.clone() }
+            }
+        }
+        items.sort_by(truth_item_less)
+        srv.files.insert(op.file.clone(), move items)
+    }
+    srv.retree(saved.items_view())
+    before
+}
+
+priv fn TruthServer.retree(mut srv: TruthServer, files: [str]) {
+    for file in files {
+        let _ = srv.tree.remove(file)
+        let items: Vec<TruthItem> = srv.files.remove(file) ?? []
+        if items.len() != 0u64 {
+            if truth_is_code(file) { srv.tree.insert(file.clone(), truth_tree_file(items.view_of())) }
+            srv.files.insert(file.clone(), move items)
+        }
+    }
+}
+
+priv fn TruthServer.restore(mut srv: TruthServer, move before: Vec<(str, Vec<TruthItem>)>) {
+    let names: Vec<str> = []
+    for (file, items) in move before {
+        names.push(file.clone())
+        let _ = srv.files.remove(file)
+        if items.len() != 0u64 { srv.files.insert(move file, move items) }
+    }
+    srv.retree(names.view_of())
+}
+
+priv fn TruthServer.reopen(mut srv: TruthServer) needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    srv.session = blood.store_v2.recover_tip(srv.store_dir)?
+}
+
+/// The label a definition's text declares: the one item in it, or `@head` when it has none.
+priv fn truth_declared(text: str) -> Option<str> {
+    let found: Vec<str> = [p.label.clone() for p in truth_split(text) if p.label != "@head"]
+    if found.len() == 1u64 { .Some(found[0u64].clone()) }
+    else if found.len() == 0u64 { .Some("@head") }
+    else { .None }
+}
+
+/// Checks the edited tree and records it, or leaves store and tree as they were.
+///
+/// The store is asked first, so a stale base is rebased or refused the way the store defines it.
+/// The whole tree is then checked with the edit in place; only a clean verdict is published.
+priv fn TruthServer.edit(mut srv: TruthServer, base_id: str, mut ops: Vec<TruthOp>) -> TruthReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.store_v2.DiskFault, std.sys.IoError, blood_core.Conflict, std.Malformed, std.Overflow } {
+    let t0 = blood.drive_core.clock_now_ns()
+    let .Some(base) = srv.session.find_revision(base_id)? else {
+        return TruthReply { ok: false, body: "conflict: unknown base revision" }
+    }
+    let edits: Vec<blood_core.EditOp> = []
+    let draft: u32 = 0
+    for i in 0..ops.len() {
+        let op = TruthOp { kind: ops[i].kind.clone(), file: ops[i].file.clone(), label: ops[i].label.clone(), after: ops[i].after.clone(), text: ops[i].text.clone() }
+        if !truth_is_code(op.file) {
+            return TruthReply { ok: false, body: "rejected: ${op.file} is not a source file whose definitions can be edited here" }
+        }
+        if op.kind != "delete" {
+            let .Some(label) = truth_declared(op.text) else {
+                return TruthReply { ok: false, body: "rejected: the text of one definition declares more than one item" }
+            }
+            if op.kind == "create" { ops[i].label = label }
+            else if op.kind == "rename" { ops[i].after = label }
+            else if label != op.label { return TruthReply { ok: false, body: "rejected: an update cannot change the name '${op.label}' to '$label'; use rename" } }
+        }
+        let name = blood_core.DefName { pkg: TRUTH_PKG.clone(), ns: truth_ns(op.file), label: ops[i].label.clone() }
+        if op.kind == "create" {
+            let order = srv.order_after(op.file, op.after)
+            // Definitions created after one anchor in one edit keep the order they were given.
+            for j in 0..i {
+                if ops[j].kind == "create" && ops[j].file == op.file && ops[j].order == order { order += 1u64 }
+            }
+            ops[i].order = order
+            let body = blood_core.DefDraft { form: truth_form(order, op.text), slots: [] }
+            edits.push(.CreateDef { birth: .Fresh(blood_core.DraftId { index: draft }), name, body })
+            draft += 1u32
+            continue
+        }
+        let .Some(id) = srv.ids.lookup(truth_key(op.file, op.label)) else {
+            return TruthReply { ok: false, body: "rejected: no definition '${op.label}' in ${op.file}" }
+        }
+        if op.kind == "delete" {
+            edits.push(.DeleteDef(id))
+            continue
+        }
+        let order = srv.order_of(op.file, op.label)
+        if op.kind == "rename" {
+            let renamed = blood_core.DefName { pkg: TRUTH_PKG.clone(), ns: truth_ns(op.file), label: ops[i].after.clone() }
+            edits.push(.RenameDef { id, name: renamed })
+        }
+        edits.push(.UpdateDef { id, body: blood_core.DefDraft { form: truth_form(order, op.text), slots: [] } })
+    }
+    let prepared = srv.session.prepare(base, move edits)?
+    if prepared is .Err(conflict) {
+        srv.reopen()?
+        return TruthReply { ok: false, body: truth_clash_text(conflict) }
+    }
+    let t1 = blood.drive_core.clock_now_ns()
+    let before = srv.apply(ops.view_of())?
+    let verdict = srv.run(["check"])
+    let t2 = blood.drive_core.clock_now_ns()
+    if srv.trial {
+        let ok = verdict.ok
+        let body = verdict.body.clone()
+        if ok && srv.targets.len() != 0u64 {
+            let words: Vec<str> = ["test"]
+            for t in srv.targets { words.push(t.clone()) }
+            let ran = srv.run(move words)
+            ok = ran.ok
+            body.push(ran.body)
+        }
+        let t3 = blood.drive_core.clock_now_ns()
+        srv.restore(move before)
+        srv.reopen()?
+        return TruthReply { ok, body: "tried check_ms=${(t2 - t1) / 1_000_000u64} test_ms=${(t3 - t2) / 1_000_000u64}\n$body" }
+    }
+    if !verdict.ok {
+        srv.restore(move before)
+        srv.reopen()?
+        return TruthReply { ok: false, body: "rejected by check store_ms=${(t1 - t0) / 1_000_000u64} check_ms=${(t2 - t1) / 1_000_000u64}\n${verdict.body}" }
+    }
+    let cuts = blood.store_v2.Cuts {}
+    srv.session.publish(mut cuts)?
+    let created = false
+    for op in ops {
+        if op.kind == "create" { created = true }
+        if op.kind == "rename" {
+            if srv.ids.lookup(truth_key(op.file, op.label)) is .Some(id) { srv.ids.insert(truth_key(op.file, op.after), id) }
+        }
+    }
+    if created {
+        for e in srv.session.admit_catalog()? {
+            if e.name.pkg == TRUTH_PKG { srv.ids.insert(truth_key(truth_file(e.name.ns)?, e.name.label), e.id) }
+        }
+    }
+    let t3 = blood.drive_core.clock_now_ns()
+    let head = blood.store_v2.snapshot_text(srv.session.current())
+    TruthReply { ok: true, body: "accepted rev=$head store_ms=${(t1 - t0 + t3 - t2) / 1_000_000u64} check_ms=${(t2 - t1) / 1_000_000u64}\n${verdict.body}" }
+}
+
+fn TruthServer.order_of(srv: TruthServer, file: str, label: str) -> u64 {
+    if srv.files.get_view(file) is .Some(items) {
+        let at = truth_position(items.view_of(), label)
+        if at < items.len() { return items[at].order }
+    }
+    0u64
+}
+
+priv fn TruthServer.order_after(srv: TruthServer, file: str, after: str) -> u64 {
+    if srv.files.get_view(file) is .Some(items) {
+        let n = items.len()
+        if n == 0u64 { return TRUTH_ORDER_STEP }
+        let anchor = truth_position(items.view_of(), after)
+        if anchor + 1u64 < n { return items[anchor].order + (items[anchor + 1u64].order - items[anchor].order) / 2u64 }
+        return items[n - 1u64].order + TRUTH_ORDER_STEP
+    }
+    TRUTH_ORDER_STEP
+}
+
+/// The definitions whose checked content names `name`, from the compiler's own store.
+priv fn TruthServer.callers(srv: TruthServer, name: str) -> TruthReply needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    let semantic = blood.store_v2.recover_tip("${srv.db}/k2")?
+    let rows = semantic.source_rows()?
+    let targets = Set.new<blood_core.DefId>()
+    for row in rows.view_of() {
+        if blood.declared_join(row.entry.name.ns, row.entry.name.label) == name { let _ = targets.insert(row.entry.id) }
+    }
+    if targets.len() == 0u64 { return TruthReply { ok: false, body: "no definition named $name" } }
+    let out = ""
+    for row in rows.view_of() {
+        for slot in row.content.slots.view_of() {
+            if targets.contains(slot) {
+                out.push(blood.declared_join(row.entry.name.ns, row.entry.name.label))
+                out.push("\n")
+                break
+            }
+        }
+    }
+    TruthReply { ok: true, body: out }
+}
+
+priv fn truth_memory() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = ""
+    for line in std.sys.Fs.read_text("/proc/self/status")?.split("\n") {
+        if line.starts_with("VmRSS") || line.starts_with("VmHWM") || line.starts_with("VmSwap") {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn TruthServer.handle(mut srv: TruthServer, words: [str], mut input: TruthInput) -> TruthReply needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.store_v2.DiskFault, std.sys.IoError, blood_core.Conflict, std.Malformed, std.Overflow } {
+    let verb = words[0u64]
+    if verb == "import" && words.len() == 2u64 {
+        let summary = srv.record_tree(words[1u64])?
+        srv.load()?
+        srv.write_assets(srv.root.clone())?
+        return TruthReply { ok: true, body: summary }
+    }
+    if verb == "head" { return TruthReply { ok: true, body: blood.store_v2.snapshot_text(srv.session.current()) } }
+    if verb == "check" { return srv.run(["check"]) }
+    if verb == "test" || verb == "build" {
+        let args: Vec<str> = [w.clone() for w in words]
+        let wasm = verb == "build" && args.contains("wasm32-wasip1")
+        if wasm { provide { TruthCpu } { let _ = TruthCpu.set(c"BLOOD_CPU", c"-mno-simd128", 1i32) } }
+        let reply = srv.run(move args)
+        if wasm { provide { TruthCpu } { let _ = TruthCpu.unset(c"BLOOD_CPU") } }
+        return move reply
+    }
+    if verb == "callers" && words.len() == 2u64 { return srv.callers(words[1u64])? }
+    if verb == "stats" { return TruthReply { ok: true, body: truth_memory()? } }
+    if verb == "list" && words.len() == 2u64 {
+        let out = ""
+        for file in srv.files.keys_view() {
+            if !file.starts_with(words[1u64]) { continue }
+            if srv.files.get_view(file) is .Some(items) {
+                for item in items.view_of() { out.push("$file\t${item.label}\n") }
+            }
+        }
+        return TruthReply { ok: true, body: out }
+    }
+    if verb == "read" && words.len() == 3u64 {
+        if srv.files.get_view(words[1u64]) is .Some(items) {
+            let at = truth_position(items.view_of(), words[2u64])
+            if at < items.len() { return TruthReply { ok: true, body: items[at].text.clone() } }
+        }
+        return TruthReply { ok: false, body: "no such definition" }
+    }
+    if verb == "export" && words.len() == 2u64 {
+        let dir = words[1u64].clone()
+        for file in srv.tree.keys_view() {
+            let path = "$dir/$file"
+            std.sys.Fs.make_dir_all(truth_parent(path))?
+            let text = srv.tree.get_view_str(file)
+            if text is .Some(held) { std.sys.Fs.write(path, std.bytes.of_str(held.text))? }
+        }
+        let count = srv.tree.len()
+        srv.write_assets(dir)?
+        return TruthReply { ok: true, body: "exported code=$count other=${srv.assets.len()}" }
+    }
+    if (verb == "edit" && words.len() == 3u64) || (verb == "try" && words.len() >= 3u64) {
+        let n = std.text.parse_u64(words[2u64])?
+        let ops: Vec<TruthOp> = []
+        for _ in 0..n {
+            let .Some(head) = input.line()? else { fail std.Malformed { at: 0 } }
+            let parts = head.split("\t")
+            if parts.len() != 5u64 { fail std.Malformed { at: 1 } }
+            let size = std.text.parse_u64(parts[4u64])?
+            let text = input.take(size)?
+            ops.push(TruthOp { kind: parts[0u64].clone(), file: parts[1u64].clone(), label: parts[2u64].clone(), after: parts[3u64].clone(), text })
+        }
+        srv.trial = verb == "try"
+        srv.targets = [words[i].clone() for i in 3u64..words.len()]
+        return srv.edit(words[1u64], mut ops)?
+    }
+    TruthReply { ok: false, body: "unknown request" }
+}
+
+priv fn truth_send(reply: TruthReply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let head = if reply.ok { "OK" } else { "ERR" }
+    std.sys.Stdio.write_out(std.bytes.of_str("$head\t${reply.body.len()}\n").view_of())?
+    std.sys.Stdio.write_out(std.bytes.of_str(reply.body).view_of())?
+}
+
+priv fn truth_serve(mut srv: TruthServer) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood.store_v2.DiskFault, std.sys.IoError, std.Malformed, std.Overflow } {
+    if srv.session.current_on_disk()? { srv.load()? }
+    if srv.files.len() != 0u64 { srv.write_assets(srv.root.clone())? }
+    truth_send(TruthReply { ok: true, body: "ready files=${srv.files.len()}" })?
+    let input = TruthInput {}
+    loop {
+        let .Some(line) = input.line()? else { break }
+        let words = line.split("\t")
+        if words.len() == 0u64 || words[0u64] == "quit" { break }
+        let reply = try { srv.handle(words.view_of(), mut input)? } catch {
+            blood.store_v2.DiskFault.Superseded => TruthReply { ok: false, body: "store: superseded" }
+            blood.store_v2.DiskFault.Corrupt => TruthReply { ok: false, body: "store: corrupt" }
+            blood.store_v2.DiskFault.Unavailable => TruthReply { ok: false, body: "store: unavailable" }
+            std.sys.IoError { kind, path } => TruthReply { ok: false, body: "io error $kind at $path" }
+            blood_core.Conflict.InvalidBatch => TruthReply { ok: false, body: "conflict: invalid batch" }
+            blood_core.Conflict.Unrepresentable(path) => TruthReply { ok: false, body: "conflict: the store cannot hold ${path.text()} as an asset" }
+            blood_core.Conflict.Definition { .. } => TruthReply { ok: false, body: "conflict: definition" }
+            blood_core.Conflict.Asset { .. } => TruthReply { ok: false, body: "conflict: asset" }
+            std.Malformed { at } => TruthReply { ok: false, body: "malformed request or record at $at" }
+            std.Overflow {} => TruthReply { ok: false, body: "number out of range" }
+            _ => TruthReply { ok: false, body: "server fault" }
+        }
+        truth_send(reply)?
+    }
+}
+
+priv fn truth_main(args: Vec<str>) -> u8 {
+    if args.len() != 4u64 { return 2u8 }
+    let store_dir = args[1u64].clone()
+    let root = args[2u64].clone()
+    let db = args[3u64].clone()
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try {
+            std.sys.Fs.make_dir_all(root)?
+            if !std.sys.Fs.exists("$store_dir/HEAD")? {
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize_atomic(store_dir, 1u64, "main", mut cuts)?
+            }
+            let session = blood.store_v2.recover_tip(store_dir)?
+            let identity = blood.emit.resolve_image_identity_cached(.ReadWrite)?
+            let srv = TruthServer { store_dir, root, db, session, compiler: truth_compiler(identity) }
+            defer resident_close(mut srv.compiler.resident)
+            // Builds run in this process and may warn on stderr. A parent may close that pipe
+            // after startup, and the server must go on answering.
+            let pipe = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move pipe)
+            truth_serve(mut srv)?
+            0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("blood truth server: failed to start or lost its pipe")
+                1u8
+            }
+        }
+    }
+}
+
+test "truth: a tiny tree is recorded, loaded and read back" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("bsat")?
+        defer { let _ = try dir.close() }
+        let top = dir.path.clone()
+        std.sys.Fs.make_dir_all("$top/src/a/src")?
+        std.sys.Fs.write("$top/src/workspace.blood", std.bytes.of_str("Workspace { members: [\"a\"] }\n"))?
+        std.sys.Fs.write("$top/src/a/package.blood", std.bytes.of_str("Package {\n    name: \"a\"\n}\n"))?
+        std.sys.Fs.write("$top/src/a/src/lib.blood", std.bytes.of_str("namespace a\n\n// ordinary comment\npub fn one() -> i64 { 1 }\n\npub fn two() -> i64 { one() + one() }\n\ntest \"tiny: one\" {\n    let _ = one()\n}\n"))?
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize_atomic("$top/truth", 1u64, "main", mut cuts)?
+        let session = blood.store_v2.recover_tip("$top/truth")?
+        let srv = TruthServer { store_dir: "$top/truth", root: "$top/root", db: "$top/db", session, compiler: truth_compiler(store_only_identity()?) }
+        defer resident_close(mut srv.compiler.resident)
+        dbg(srv.record_tree("$top/src")?)
+        srv.load()?
+        srv.write_assets("$top/root")?
+        assert srv.files.len() == 3u64
+        assert srv.tree.len() == 1u64
+        assert std.sys.Fs.exists("$top/root/a/package.blood")?
+        let base = blood.store_v2.snapshot_text(srv.session.current())
+        let found = srv.session.find_revision(base)?
+        assert found is .Some(_)
+        assert srv.order_of("a/src/lib.blood", "pub fn one") != 0u64
+        let body = "// ordinary comment\npub fn one() -> i64 { 2 }\n\n"
+        let up_ops: Vec<TruthOp> = [TruthOp { kind: "update", file: "a/src/lib.blood", label: "pub fn one", after: "", text: body, order: 0u64 }]
+        let good = srv.edit(base, mut up_ops)?
+        dbg(good.body)
+        assert good.ok
+        let added = "pub fn three() -> i64 { missing() }\n"
+        let add_ops: Vec<TruthOp> = [TruthOp { kind: "create", file: "a/src/lib.blood", label: "", after: "pub fn two", text: added, order: 0u64 }]
+        let bad = srv.edit(blood.store_v2.snapshot_text(srv.session.current()), mut add_ops)?
+        dbg(bad.body)
+        assert !bad.ok
+        assert !std.sys.Fs.exists("$top/root/a/src/lib.blood")?
+        let input = TruthInput {}
+        let words: Vec<str> = ["test", "a/src/lib.blood", "-k", "tiny"]
+        let ran = srv.handle(words.view_of(), mut input)?
+        dbg(ran.body)
+        assert ran.ok
+    }
+}
