@@ -834,7 +834,7 @@ pub fn push_return(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
     if ret.plan is RetEpilogue.Inline {
         cleanup_slots(mut out, mut fe, c, m, mut memo)?
         if fe.pause_defs.len() != 0 {
-            task_emit_return(mut out, fe, ty, value)
+            task_emit_return(mut out, mut fe, ty, value)
         } else if ty == "" { inst_push(mut out, fe, "  ret void") } else { inst_ir2(mut out, fe, "  ret ~0 ~1", ty, value) }
     } else {
         let arm: str = "ret_arm_$pred"

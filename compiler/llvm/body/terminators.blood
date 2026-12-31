@@ -558,7 +558,7 @@ priv fn push_interrupt(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         if c.abi.ret is RetAbi.Sret { size, .. } && size > 0 {
             zero_value(mut out, fe, c, m, mut memo, c.f.return_type, "%__sret", ValueStorage.Slot)
         }
-        task_emit_return(mut out, fe, task_return_ty(c.abi.ret), "zeroinitializer")
+        task_emit_return(mut out, mut fe, task_return_ty(c.abi.ret), "zeroinitializer")
         return
     }
     match c.abi.ret {
