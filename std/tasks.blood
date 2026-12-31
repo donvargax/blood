@@ -51,6 +51,16 @@ priv fn task_tid() -> u64 {
     if t == 0 { task_os_tid() } else { t | 0x8000_0000_0000_0000u64 }
 }
 
+// EXPERIMENT (task pin), not for adoption.
+/// Runs `body` with the calling task kept on its current thread, for foreign
+/// state that belongs to a thread. Nests. Released when `body` returns or
+/// fails. Tasks forked inside are not pinned.
+pub fn pinned<R: ?Discard>(body: () -> R from { body } fails E) -> R fails E {
+    std.rt.sm_pin()
+    defer std.rt.sm_unpin()
+    body()?
+}
+
 /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
 /// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted on
 /// first call (zero atomics for jobs that never read it).

@@ -96,7 +96,11 @@ priv const T_CLEANUP: u64 = 240
 priv const T_READER_NEXT: u64 = 248
 /// 1 when the wait may end early because its task looks again, 2 once it is in the epoll set.
 priv const T_EPOLL: u64 = 256
-priv const T_BYTES: u64 = 264
+// EXPERIMENT (task pin), not for adoption.
+/// How many [[std.tasks.pinned]] bodies the task is inside. Only the task
+/// writes it, while it runs; a sibling reads it once the task is parked.
+priv const T_PIN: u64 = 264
+priv const T_BYTES: u64 = 272
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
@@ -359,8 +363,24 @@ priv fn sm_set_running(c: u64, t: u64) {
 }
 
 /// Only a wait with no descriptor can leave its carrier: the watch list and
-/// the epoll set belong to the owner. Called with the owner's lock held.
-priv fn sm_movable(t: u64) -> bool { rt_load_u64(t, T_NFDS) == 0 && rt_load_u64(t, T_EPOLL) == 0 }
+/// the epoll set belong to the owner. A pinned task stays too. Called with the
+/// owner's lock held.
+priv fn sm_movable(t: u64) -> bool {
+    rt_load_u64(t, T_NFDS) == 0 && rt_load_u64(t, T_EPOLL) == 0 && rt_load_u64(t, T_PIN) == 0
+}
+
+/// Outside a task a thread never changes, so both do nothing there.
+@overflow(wrap)
+pub fn sm_pin() {
+    let t = tls_get(TLS_SM_TASK)
+    if t != 0 { rt_store_u64(t, T_PIN, rt_load_u64(t, T_PIN) + 1) }
+}
+
+@overflow(wrap)
+pub fn sm_unpin() {
+    let t = tls_get(TLS_SM_TASK)
+    if t != 0 { rt_store_u64(t, T_PIN, rt_load_u64(t, T_PIN) - 1) }
+}
 
 /// The head of a busy sibling's ready queue, or its earliest timer if expired.
 /// Lock order is address line, then carrier, so a timed address wait is
