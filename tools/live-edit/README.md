@@ -64,11 +64,12 @@ a checkout of `c3b7430d` in `build/stock-tree`, and LLVM 23 on `PATH`, then from
 (cd tools/live-edit/ci && ../../../build/stock/blood build --release live.main -o ../../../build/live)
 ./build/live edit
 ./build/live waits
-./build/live suite std   # or check, drive, backend, analysis, rest
+./build/live suite editing   # or std, check, drive, backend, analysis, rest
 docker build --network none --build-arg IMAGE=blood-live-edit tools/live-edit/offline
 ```
 
-`suite` runs the test files under `std/` and `compiler/` with both compilers and fails if this one
+`suite` runs a set of test files with both compilers (`editing` is the live-editing tests, the others
+cover `std/` and `compiler/`) and fails if this one
 fails a test stock passes, or does not run a test stock ran. The tests of `pkg/` and `apps/` are not
 run.
 

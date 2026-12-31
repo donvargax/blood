@@ -46,7 +46,7 @@ jobs:
       - run: build/fork/blood --db "$RUNNER_TEMP/db" check std/ compiler/
 
   tests:
-    name: live-editing tests [blocks]
+    name: live-editing tests against stock [blocks]
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -54,10 +54,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/live-edit-compiler
-      - run: >-
-          build/fork/blood --db "$RUNNER_TEMP/db" test --all-reaching
-          compiler/drive/truth/serve_tests.blood compiler/drive/session/edit_tests.blood
-          compiler/drive/session/execute_tests.blood compiler/ingest/stage_v3_tests.blood
+      - run: ./build/live suite editing
 
   live:
     name: live edit, tasks and waits [blocks]
