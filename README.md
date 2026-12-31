@@ -67,11 +67,9 @@ git clone "$REPO" blood-experiment
 cd blood-experiment
 
 # the stock 0.0.28 release, which builds this tree's compiler and is the comparison
-mkdir -p build/stock
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
-curl -fsSLO --output-dir build https://github.com/anomalyco/blood/releases/download/v0.0.28/SHA256SUMS.txt
-(cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
-tar -xzf build/blood-0.0.28-linux-x86_64.tar.gz -C build/stock
+mkdir -p build
+sh tools/install/install.sh --version 0.0.28 --root "$PWD/build/stock-root" --no-default
+ln -s stock-root/toolchains/v0.0.28 build/stock
 
 # the tool, then the compiler and its std store
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)

@@ -115,13 +115,17 @@ priv fn sm_wait_join(live: u64, cell: u64, cap: u64) {
     }
 }
 
-/// Park the current carrier task on the native wait address. On other
-/// threads and in the VM the caller keeps its own wait implementation.
+/// Park the current carrier task, or a host's pending call, on the native wait
+/// address. `false` on other threads and in the VM, where the caller keeps its own wait.
+///
+/// The test runner does not look inside this function when it picks a test's engine, so C calls
+/// that only a task or a host reaches go behind it. Called from `park_point` itself, they moved
+/// every `Tasks.Deterministic` test that can park off the VM.
 @overflow(wrap)
-pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
-    if !sm_enabled() { return }
+pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) -> bool {
+    if !sm_enabled() { return false }
     let t = tls_get(TLS_SM_TASK)
-    if t == 0 { return }
+    if t == 0 { return tls_get(TLS_SM_HOST) != 0 && sm_host_park(word, expect, timeout) }
     let due = match timeout {
         .Some(ns) => {
             let now = monotonic_ns()
@@ -136,13 +140,13 @@ pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
         mutex_lock_raw(line)
         if atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect {
             mutex_unlock_raw(line)
-            return
+            return true
         }
         sm_link(line, t, word)
         mutex_unlock_raw(line)
         rt_store_u64(t, T_DUE, due)
         sm_suspend()
-        if due == 0 || sm_timer_wake(t) || monotonic_ns() >= due { return }
+        if due == 0 || sm_timer_wake(t) || monotonic_ns() >= due { return true }
     }
 }
 

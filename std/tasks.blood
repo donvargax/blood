@@ -2270,6 +2270,9 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // Every catchable trap boundary (`@export` wrappers and cdylib `run_job`) increments
     // `TLS_EXPORT_DEPTH`; at depth 0 a trap aborts the process so `STATE_ACTIVE_SCOPE` is never unwound.
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
+    // Parallel dispatch packets have a run mask and recovery protocol on the
+    // worker deque. A library installs its unwind boundary for each turn.
+    let carried = frame.on_exit is .Cancel && std.rt.sm_select()
     if tracked {
         let (pending_box, pending_drop) = std.rt.scope_take_pending_box_for(cancel_addr, env, pay)
         if task_tid() == frame.owner {
@@ -2278,6 +2281,7 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
             if std.rt.atomic_load_at<u64>(node, std.sync.Ordering.Relaxed) == SCOPE_UNLINKED {
                 std.rt.pool_scope_link(node, cancel_addr, live_addr)
             }
+            if carried { std.rt.pool_scope_carried(node) }
             if !std.rt.scope_meta_register(scope_meta_addr(frame.hub.inner.meta), live_addr, cancel_addr, hub_a) {
                 if pending_box != 0u64 { std.rt.scope_discard_pending_box(pending_box) }
                 std.rt.scope_oom_trap()
@@ -2298,9 +2302,7 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     } else {
         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
     }
-    // Parallel dispatch packets have a run mask and recovery protocol on the
-    // worker deque. A library installs its unwind boundary for each turn.
-    if frame.on_exit is .Cancel && std.rt.sm_select() {
+    if carried {
         std.rt.sm_fork(code, live_addr, env, pay)
     } else if !std.rt.pool_fork(live_addr, code, env, pay) {
         std.rt.pool_run_inline(live_addr, code, env, pay)

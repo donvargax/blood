@@ -10354,11 +10354,7 @@ pub fn park_point(
     min_last_now: u64 = 0,
 ) {
     if timeout_ns is .Some(0) { return }
-    if tls_get(TLS_SM_TASK) != 0 {
-        sm_wait_park(addr, expect, timeout_ns)
-        return
-    }
-    if tls_get(TLS_SM_HOST) != 0 && sm_host_park(addr, expect, timeout_ns) { return }
+    if (tls_get(TLS_SM_TASK) != 0 || tls_get(TLS_SM_HOST) != 0) && sm_wait_park(addr, expect, timeout_ns) { return }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
@@ -10708,6 +10704,14 @@ pub const SCOPE_BLOCKING_BIT: u64 = 1u64;
 /// An owned cancellation hub, not a live counter. Linked even for serial work so
 /// the export's saved scope head is also the exact token restoration boundary.
 pub const SCOPE_HUB_BIT: u64 = 2
+/// A scope that forked to task carriers ([[pool_scope_carried]]).
+priv const SCOPE_CARRIER_BIT: u64 = 4
+
+/// Records on a linked scope node that its children run on task carriers. No pool page or pool
+/// worker shows them, so an unwinding owner has only the live count to wait for.
+pub fn pool_scope_carried(node: u64) {
+    rt_store_u64(node, 16u64, rt_load_u64(node, 16u64) | SCOPE_CARRIER_BIT)
+}
 /// [[pool_scope_unlink]] at a scope's exit, once its children are done, when a fork linked it.
 @overflow(wrap)
 priv fn scope_unlink_finish_hub_meta_at(page: u64, node: u64) {
@@ -11570,6 +11574,14 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
             scope_chain_abort()
         }
         if !(std.os.target() is .Wasm) { unwind_runs_at(node, page) }
+        // Carrier tasks must end before their owner's frames and result boxes go. A task that
+        // unwinds its own scope cannot wait like this: it would hold the carrier its children need.
+        let linked: u64 = rt_load_u64(node, 16u64)
+        if (linked & SCOPE_CARRIER_BIT) != 0u64 && tls_get(TLS_SM_TASK) == 0 {
+            while (std.rt.atomic_load_at<u64>(linked & 0xFFFF_FFFF_FFFF_FFF8u64, std.sync.Ordering.Acquire) & LIVE_COUNT) != 0u64 {
+                pool_yield()
+            }
+        }
         if !(std.os.target() is .Wasm) && page != 0u64 {
             let live_raw: u64 = rt_load_u64(node, 16u64);
             let live: u64 = live_raw & 0xFFFF_FFFF_FFFF_FFF8u64;

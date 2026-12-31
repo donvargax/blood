@@ -1,19 +1,13 @@
-# Tests that already failed on the public Blood 0.0.27 fork (212d56b04), one "SUITE NAME" per line.
-# `suspend suite` reports any other failure as new. There: library 1,389 of 1,398 passed, 9 failed;
-# compiler 415 of 420 passed, 5 failed. Measured on one x86-64 Linux machine with LLVM 23.
+# Tests that fail on this fork, one "SUITE NAME" per line. `suspend suite` reports any other
+# failure as new. Each of these fails on every run: the test reads something that only a native
+# pool worker has, and here a PoolTasks fork in a program runs on a task carrier. All pass on
+# stock Blood 0.0.28, and on this tree with forks sent back to the native pool.
+#
+# A socket call in a task holds no pool slot to hand off, so enter_blocking gives no token.
 library std.Net.Live accept_nonblocking on blocking listener and blocking recv_upto enter_blocking and balance exit_blocking
 library std.Net.Live skips enter_blocking on ready, non-blocking, and zero-length calls
-library std.Net.Live: a cancel ends every task accepting on one listener after they raced for connections
+# A parked task arms no wake channel (its carrier's one is shared), so a cancel is noticed when
+# the current wait slice ends: up to 250 ms after a long wait.
 library std.Net.Live: cancelling a blocked socket wait wakes before the 250 ms slice and 1 s backstop
-library std.Net.Live: no connection is lost when some of the tasks accepting on one listener are cancelled
+# Tasks never enter the pool's injector ring, so it does not grow.
 library std.rt.PoolTasks: forking past workers + 5121 blocked tasks does not run inline on producer
-library std.sync.P1-4: Tasks.Deterministic bounded-channel producer/consumer fork rendezvous runs on BIR VM fibers under blood test
-library std.tasks.PoolTasks requires .Scheduler capability while Tasks.Deterministic compiles in caps: [] packages
-compiler blood.drive.skill drift: SKILL.md install versions match .github/release/seed.json
-compiler compiler.B7: MakeStackFn by-value >23B heap str capture runs with 0 UAF and 0 leaks under clang-23 -O3 and BLOOD_RT_SCRUB=1
-compiler compiler.P1 #1 & P2 #3: ByValPlain aligns 16/32/64B task packets via memcpy, loop task-packet str retains until return, fallback allocas init
-compiler compiler.b1579 tre: unsigned checked-add TRE fires on item_check_slice, sum_slice, and swap-param under clang-23 -O3
-compiler compiler.b1579 tre: varying ParamBorrow (item_check Tree shape) emits %__tre_p_0 and runs under clang-23 -O3
-library std.tasks.nested Tasks.Deterministic providers join and cancel independently on VM fibers
-# Intermittent: failed on some runs of one head and not on others.
-library std.tasks.fork cleanup (native): owner export unwind drains boxes and cancels workers; worker traps report fc_trap

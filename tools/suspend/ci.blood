@@ -29,7 +29,7 @@ priv struct Report {
 /// Run with the compiler suite, but added after the baseline was measured.
 priv const EXTRA_TESTS: str = "compiler/drive/default_call_reach_tests.blood"
 
-/// The counts on the public 0.0.27 fork, where known-failures.txt comes from.
+/// The counts on the public 0.0.27 fork.
 priv fn baseline(suite: str) -> str {
     if suite == "library" {
         "1389 of 1398 passed, 9 failed, 4 skipped"
