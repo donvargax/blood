@@ -45,7 +45,7 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 /// Run `argv` in `dir` with this program's own output; fail unless it exits 0.
 priv fn must(argv: Vec<str>, dir: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
-    let what = std.text.join(argv.clone(), " ")
+    let what = std.text.join(argv, " ")
     say("+ (cd $dir && $what)")?
     let cmd = command_of(argv)
     std.sys.in_dir(mut cmd, dir)
@@ -56,7 +56,7 @@ priv fn must(argv: Vec<str>, dir: str) needs { std.sys.Process, std.sys.Stdio } 
 
 /// What a command printed, trimmed; fail unless it exits 0.
 priv fn output(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Failed } {
-    let what = std.text.join(argv.clone(), " ")
+    let what = std.text.join(argv, " ")
     let cmd = command_of(argv)
     cmd.stdout = std.sys.Stream.Capture
     let out = std.sys.Process.run_status(cmd)?
@@ -241,7 +241,7 @@ priv fn built_waits(compiler: str, arm: str, tmp: str) -> str needs { std.sys.Pr
     must(["env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", compiler.clone(), "--db", "$tmp/db-$arm", "build", "--release", "waits.main", "-o", "$tmp/waits-$arm"], "tools/live-edit/waits")?
     say("$arm:")?
     let got = output(["$tmp/waits-$arm"])?
-    say(got.clone())?
+    say(got)?
     got
 }
 
@@ -343,7 +343,7 @@ priv fn run_arm(arm: str, compiler: str, tree: str, shard: str, tmp: str) -> Rep
     let out = std.sys.Process.run_status(cmd)?
     let text = out.stdout.trim()
     if !text.starts_with("{") {
-        say(text.clone())?
+        say(text)?
         fail Failed { what: "$arm gave no report" }
     }
     let report = std.json.decode<Report>(text)?

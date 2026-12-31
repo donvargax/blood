@@ -33,7 +33,12 @@ pub fn main() {
                 let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for i: u64 in 0..TASKS { tasks.push_linear(fork { sleeper(total) }) }
                 let _ = try std.tasks.sleep(std.time.millis(50))
-                let seen = try { threads()? } catch { _ => "?" }
+                let seen = try { threads()? } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("no thread count")
+                        "?"
+                    }
+                }
                 std.sys.Stdio.eprintln("round $round threads while tasks sleep: $seen")
                 for task in move tasks { task.join_ok() }
             }
