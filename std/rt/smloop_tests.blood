@@ -460,3 +460,306 @@ test "a runtime wait marked as the thread's own hides the task and puts it back"
         }
     }
 }
+
+// --- every order of one waiter, one notifier and one deadline ---
+//
+// The test is the carrier and both other sides. It calls the runtime's own publish,
+// register, notify, expiry, ready queue, unregister and resume check one at a time,
+// on a private carrier and task. No stack is suspended and no thread is started.
+
+priv const SM_RACE_TIMED: u64 = 0
+priv const SM_RACE_FAR: u64 = 1
+priv const SM_RACE_UNTIMED: u64 = 2
+/// The deadline of a [[SM_RACE_TIMED]] wait, and one no test clock reaches.
+priv const SM_RACE_DUE: u64 = 100
+priv const SM_RACE_NEVER: u64 = std.u64.MAX - 1
+
+priv const SM_RACE_START: u64 = 0
+priv const SM_RACE_PUBLISHED: u64 = 1
+priv const SM_RACE_PARKED: u64 = 2
+priv const SM_RACE_DONE: u64 = 3
+
+// Steps, and their letters in a trace.
+priv const SM_STEP_PUBLISH: u64 = 0
+priv const SM_STEP_PARK: u64 = 1
+priv const SM_STEP_STORE: u64 = 2
+priv const SM_STEP_NOTIFY: u64 = 3
+priv const SM_STEP_DEADLINE: u64 = 4
+priv const SM_STEP_EXPIRE: u64 = 5
+priv const SM_STEP_READY: u64 = 6
+
+// Race windows the exhaustive walk must reach.
+priv const SM_SAW_EARLY_NOTIFY: u64 = 0
+priv const SM_SAW_NO_PARK: u64 = 1
+priv const SM_SAW_EXPIRY_WON: u64 = 2
+priv const SM_SAW_EXPIRY_LOST: u64 = 3
+priv const SM_SAW_NOTIFY_THEN_DUE: u64 = 4
+priv const SM_SAW_RELINK: u64 = 5
+priv const SM_SAW_LATE_NOTIFY: u64 = 6
+priv const SM_SAW: u64 = 7
+
+/// The real carrier, task and word, beside what the rules say they should hold.
+priv struct SmRace {
+    c: u64,
+    t: u64,
+    word: u64,
+    waits: Vec<u64>,
+    notes: Vec<bool>,
+    wait: u64,
+    note: u64,
+    stored: bool,
+    stage: u64,
+    expect: u32,
+    linked: bool,
+    queued: bool,
+    timer: bool,
+    expired: bool,
+    trace: str,
+    saw: Vec<u64>,
+}
+
+priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>) -> SmRace {
+    let _ = sm_wait_state()
+    let c = sm_zeroed(C_STRIDE)
+    let fd = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
+    rt_store_u64(c, C_WAKE, fd.to_u32().to_u64())
+    let t = sm_zeroed(T_BYTES)
+    rt_store_u64(t, T_CARRIER, c)
+    SmRace {
+        c, t, word: sm_zeroed(8), waits, notes, wait: 0, note: 0, stored: false,
+        stage: SM_RACE_START, expect: 0, linked: false, queued: false, timer: false,
+        expired: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
+    }
+}
+
+priv fn sm_race_free(r: SmRace) {
+    let _ = provide { SmSys } { SmSys.close(rt_load_u64(r.c, C_WAKE).to_u32().to_i32()) }
+    let heap = rt_load_u64(r.c, C_TIMERS)
+    if heap != 0 { rt_free(heap) }
+    rt_free(r.c)
+    rt_free(r.t)
+    rt_free(r.word)
+}
+
+priv fn sm_race_word(r: SmRace) -> u32 { atomic_load_at<u32>(r.word, .SeqCst) }
+
+/// Every step some thread could take next.
+priv fn sm_race_steps(r: SmRace) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if r.stage == SM_RACE_START { out.push(SM_STEP_PUBLISH) }
+    if r.stage == SM_RACE_PUBLISHED { out.push(SM_STEP_PARK) }
+    if r.note < r.notes.len() {
+        out.push(if r.notes[r.note] && !r.stored { SM_STEP_STORE } else { SM_STEP_NOTIFY })
+    }
+    if r.stage != SM_RACE_DONE && !r.expired && r.waits[r.wait] == SM_RACE_TIMED { out.push(SM_STEP_DEADLINE) }
+    // A carrier only turns once the frame is saved. It expires timers, then drains
+    // ready work, turn after turn, so either can be the next to find something.
+    if r.stage == SM_RACE_PARKED && r.timer && r.expired { out.push(SM_STEP_EXPIRE) }
+    if r.stage == SM_RACE_PARKED && r.queued { out.push(SM_STEP_READY) }
+    out
+}
+
+priv fn sm_race_finish(mut r: SmRace) {
+    r.wait += 1
+    if r.wait == r.waits.len() {
+        r.stage = SM_RACE_DONE
+        return
+    }
+    r.stage = SM_RACE_START
+    r.expect = sm_race_word(r)
+    r.expired = false
+}
+
+/// The rest of a carrier's wake, as far as the resumed wait's own check.
+priv fn sm_race_resume(mut r: SmRace) -> str {
+    sm_unregister(r.c, r.t)
+    r.timer = false
+    let kind = r.waits[r.wait]
+    // The clock the resumed wait reads: past its deadline, or not there yet.
+    let due = if kind == SM_RACE_UNTIMED { 0u64 } else if r.expired { 1u64 } else { SM_RACE_NEVER }
+    let over = sm_wait_over(r.t, due)
+    if over != (kind == SM_RACE_UNTIMED || r.expired) { return "a wait ends on a wake if it is untimed or past its deadline, and only then" }
+    if over { sm_race_finish(mut r) }
+    else {
+        r.stage = SM_RACE_START
+        r.saw[SM_SAW_RELINK] += 1
+    }
+    ""
+}
+
+/// Takes one step. Returns the rule it broke, or "".
+priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
+    r.trace = "${r.trace}${"PKSNDER"[step..step + 1]}"
+    if step == SM_STEP_PUBLISH {
+        let same = sm_race_word(r) == r.expect
+        if sm_publish(sm_line_for(sm_state(), r.word), r.t, r.word, r.expect) != same { return "a wait is published only while the word is unchanged" }
+        if same {
+            r.stage = SM_RACE_PUBLISHED
+            r.linked = true
+        } else {
+            r.saw[SM_SAW_NO_PARK] += 1
+            sm_race_finish(mut r)
+        }
+    } else if step == SM_STEP_PARK {
+        let kind = r.waits[r.wait]
+        let due = if kind == SM_RACE_TIMED { SM_RACE_DUE } else if kind == SM_RACE_FAR { SM_RACE_NEVER } else { 0u64 }
+        rt_store_u64(r.t, T_DUE, due)
+        sm_register(r.c, r.t)
+        r.stage = SM_RACE_PARKED
+        r.timer = due != 0
+        if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+    } else if step == SM_STEP_STORE {
+        atomic_store_at<u32>(r.word, sm_race_word(r) + 1, .SeqCst)
+        r.stored = true
+    } else if step == SM_STEP_NOTIFY {
+        sm_notify(r.word, .One)
+        // The scratch slot is the carrier's own, as in sm_steal.
+        let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+        let rang = (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) == 8
+        if rang != r.linked || (rang && rt_load_u64(r.c, C_COUNT) != 1) { return "notify rings the carrier once if it claimed the wait, else not at all" }
+        if r.linked {
+            r.linked = false
+            r.queued = true
+            if r.stage == SM_RACE_PUBLISHED { r.saw[SM_SAW_EARLY_NOTIFY] += 1 }
+            if r.wait != 0 { r.saw[SM_SAW_LATE_NOTIFY] += 1 }
+        }
+        r.note += 1
+        r.stored = false
+    } else if step == SM_STEP_DEADLINE {
+        r.expired = true
+    } else if step == SM_STEP_EXPIRE {
+        rt_store_u64(r.c, C_EXPIRING, 1)
+        let got = sm_next_expired(r.c, SM_RACE_DUE)
+        r.timer = false
+        let broke = if r.linked {
+            r.saw[SM_SAW_EXPIRY_WON] += 1
+            r.linked = false
+            if got != r.t { "a deadline claims a wait nothing else has claimed" }
+            else { sm_race_resume(mut r) }
+        } else {
+            r.saw[SM_SAW_EXPIRY_LOST] += 1
+            if got != 0 { "a deadline cannot claim a notified wait" } else { "" }
+        }
+        rt_store_u64(r.c, C_EXPIRING, 0)
+        return broke
+    } else {
+        if sm_take(r.c, C_READY) != r.t { return "a notified task is on its carrier's ready queue" }
+        r.queued = false
+        if r.expired { r.saw[SM_SAW_NOTIFY_THEN_DUE] += 1 }
+        return sm_race_resume(mut r)
+    }
+    ""
+}
+
+/// How often `t` is on the list that starts at `head`.
+priv fn sm_race_count(head: u64, t: u64) -> u64 {
+    let at = rt_load_u64(head, 0)
+    let n = 0u64
+    while at != 0 && n < 2 {
+        if at == t { n += 1 }
+        at = rt_load_u64(at, T_NEXT)
+    }
+    n
+}
+
+/// The rules that hold between any two steps.
+priv fn sm_race_check(r: SmRace) -> str {
+    let line = sm_line_for(sm_state(), r.word)
+    mutex_lock_raw(line)
+    let linked = sm_race_count(line + L_HEAD, r.t)
+    mutex_unlock_raw(line)
+    if linked != (if r.linked { 1u64 } else { 0u64 }) { return "the address list holds exactly the unclaimed wait" }
+    if (rt_load_u64(r.t, T_PREV) != 0) != r.linked { return "T_PREV is set exactly while the wait is unclaimed" }
+    if sm_race_count(r.c + C_READY, r.t) != (if r.queued { 1u64 } else { 0u64 }) { return "a claimed task is queued once, until its carrier takes it" }
+    if rt_load_u64(r.c, C_NTIMERS) != (if r.timer { 1u64 } else { 0u64 }) || (rt_load_u64(r.t, T_HEAP) != 0) != r.timer {
+        return "the timer heap holds only the current wait's deadline"
+    }
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
+    ""
+}
+
+/// With nothing left to happen, a wait still parked must be one nobody has ended.
+/// Nothing stale may wake it, and a fresh store and notify must.
+priv fn sm_race_close(mut r: SmRace) -> str {
+    if r.stage != SM_RACE_PARKED || !r.linked { return "a task with no step left is finished or waiting to be notified" }
+    if sm_next_expired(r.c, SM_RACE_NEVER - 1) != 0 || sm_take(r.c, C_READY) != 0 { return "an earlier wait leaves nothing that wakes a later one" }
+    r.notes.push(true)
+    ""
+}
+
+test "every order of a wait, a notify and a deadline keeps one wake and no stale one" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let saw: Vec<u64> = [0u64 for _ in 0..SM_SAW]
+    let orders = 0u64
+    // A timed wait, then a second wait. The notifier stores then notifies, or only notifies.
+    for second in [SM_RACE_FAR, SM_RACE_UNTIMED] {
+        for store in [true, false] {
+            // A depth-first walk: replay the choices so far, then take the first of each new step.
+            let choices: Vec<u64> = []
+            let widths: Vec<u64> = []
+            loop {
+                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store])
+                let depth = 0u64
+                let broke = ""
+                while broke == "" {
+                    let steps = sm_race_steps(r)
+                    if steps.is_empty() {
+                        if r.stage == SM_RACE_DONE { break }
+                        broke = sm_race_close(mut r)
+                        continue
+                    }
+                    if depth == choices.len() {
+                        choices.push(0)
+                        widths.push(steps.len())
+                    }
+                    broke = sm_race_step(mut r, steps[choices[depth]])
+                    if broke == "" { broke = sm_race_check(r) }
+                    depth += 1
+                }
+                std.test.assert_eq("broke [${broke}] after ${r.trace}, second wait ${second}, store ${store}", broke, "")
+                for i in 0..SM_SAW { saw[i] += r.saw[i] }
+                sm_race_free(r)
+                orders += 1
+                while !choices.is_empty() {
+                    let last = choices.len() - 1
+                    if choices[last] + 1 < widths[last] {
+                        choices[last] += 1
+                        break
+                    }
+                    let _ = choices.pop() catch { NotFound => 0 }
+                    let _ = widths.pop() catch { NotFound => 0 }
+                }
+                if choices.is_empty() { break }
+            }
+        }
+    }
+    for i in 0..SM_SAW { assert saw[i] != 0 }
+}
+
+test "longer seeded runs of waits, notifies and deadlines keep the same rules" (seed: u64, mut t: std.Tape) {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    for _ in 0..32 {
+        let waits: Vec<u64> = [t.pick(3) for _ in 0..6]
+        let notes: Vec<bool> = [t.pick(2) == 0 for _ in 0..8]
+        let r = sm_race_new(move waits, move notes)
+        let broke = ""
+        while broke == "" {
+            let steps = sm_race_steps(r)
+            if steps.is_empty() {
+                if r.stage == SM_RACE_DONE { break }
+                broke = sm_race_close(mut r)
+                continue
+            }
+            broke = sm_race_step(mut r, steps[t.pick(steps.len())])
+            if broke == "" { broke = sm_race_check(r) }
+        }
+        std.test.assert_eq("seed ${seed} broke [${broke}] after ${r.trace}", broke, "")
+        sm_race_free(r)
+    }
+}

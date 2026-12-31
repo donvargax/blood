@@ -404,17 +404,43 @@ priv fn sm_run(c: u64, t: u64) {
         rt_free(t)
         return
     }
+    sm_register(c, t)
+}
+
+/// What a carrier does with a task once its frame is saved.
+@inline
+priv fn sm_register(c: u64, t: u64) {
     if rt_load_u64(t, T_NFDS) != 0 && !sm_arm(c, t) { sm_watch(c, t) }
     if sm_due(t) != 0 { sm_heap_add(c, t) }
 }
 
 priv fn sm_wake(c: u64, t: u64) {
+    sm_unregister(c, t)
+    sm_run(c, t)
+}
+
+/// Drops what [[sm_register]] left, before the task runs again.
+@inline
+priv fn sm_unregister(c: u64, t: u64) {
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
     if rt_load_u64(t, T_EPOLL) != 0 { sm_disarm(c, t) }
     if rt_load_u64(t, T_NFDS) != 0 { sm_unwatch(c, t) }
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
-    sm_run(c, t)
+}
+
+/// Takes timers due at `now` off the heap until one of them also wins its task's
+/// wait, and returns that task. 0 when none is left.
+@inline @overflow(wrap)
+priv fn sm_next_expired(c: u64, now: u64) -> u64 {
+    while rt_load_u64(c, C_NTIMERS) != 0 {
+        let heap = rt_load_u64(c, C_TIMERS)
+        if sm_timer_due(heap, 0) > now { break }
+        let t = sm_timer_task(heap, 0)
+        sm_heap_remove(c, t)
+        if sm_expire(t) { return t }
+    }
+    0
 }
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
@@ -428,12 +454,10 @@ pub fn sm_carrier(c: u64) -> u64 {
         sm_poll_carrier(c, due)
         let now = std.rt.monotonic_ns()
         rt_store_u64(c, C_EXPIRING, 1)
-        while rt_load_u64(c, C_NTIMERS) != 0 {
-            let heap = rt_load_u64(c, C_TIMERS)
-            if sm_timer_due(heap, 0) > now { break }
-            let t = sm_timer_task(heap, 0)
-            sm_heap_remove(c, t)
-            if sm_expire(t) { sm_wake(c, t) }
+        loop {
+            let t = sm_next_expired(c, now)
+            if t == 0 { break }
+            sm_wake(c, t)
         }
         rt_store_u64(c, C_EXPIRING, 0)
         let t = sm_take(c, C_READY)
