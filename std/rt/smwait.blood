@@ -133,17 +133,29 @@ pub fn sm_wait_park(word: u64, expect: u32, timeout: Option<u64>) {
     // Timed park_point callers treat an unchanged word as a timeout. A
     // delivery without a store must recheck and keep the original deadline.
     loop {
-        mutex_lock_raw(line)
-        if atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) != expect {
-            mutex_unlock_raw(line)
-            return
-        }
-        sm_link(line, t, word)
-        mutex_unlock_raw(line)
+        if !sm_publish(line, t, word, expect) { return }
         rt_store_u64(t, T_DUE, due)
         sm_suspend()
-        if due == 0 || sm_timer_wake(t) || monotonic_ns() >= due { return }
+        if sm_wait_over(t, due) { return }
     }
+}
+
+/// Checks the predicate and links `t` under one hold of the address lock. `false`
+/// if the word changed, so there is nothing to wait for. Apart from the suspension
+/// so that the scheduler-order test can notify between the two.
+@inline
+priv fn sm_publish(line: u64, t: u64, word: u64, expect: u32) -> bool {
+    mutex_lock_raw(line)
+    let same = atomic_load_at<u32>(word, std.sync.Ordering.SeqCst) == expect
+    if same { sm_link(line, t, word) }
+    mutex_unlock_raw(line)
+    same
+}
+
+/// Asked by a resumed timed wait: end it, or look at the word again?
+@inline
+priv fn sm_wait_over(t: u64, due: u64) -> bool {
+    due == 0 || sm_timer_wake(t) || monotonic_ns() >= due
 }
 
 /// Borrow one eventfd for a hosted wait. The host watches it just like

@@ -385,13 +385,22 @@ pub fn sm_unpin() {
 /// The head of a busy sibling's ready queue, or its earliest timer if expired.
 /// Lock order is address line, then carrier, so a timed address wait is
 /// claimed after dropping the carrier lock and checked again under both.
-@overflow(wrap)
+/// The two halves are apart so that the scheduler-order test can act between them.
+@inline
 priv fn sm_take_over(v: u64, now: u64) -> u64 {
+    let (t, word) = sm_take_pick(v, now)
+    if word == 0 { t } else { sm_take_claim(v, t, word, now) }
+}
+
+/// Word 0: the task is taken, or nothing is (task 0). Otherwise the task is only
+/// a candidate, waiting on that word, and [[sm_take_claim]] must ask for it.
+@overflow(wrap)
+priv fn sm_take_pick(v: u64, now: u64) -> (u64, u64) {
     mutex_lock_raw(v + C_LOCK)
     let running = rt_load_u64(v, C_RUNNING)
     if running == 0 {
         mutex_unlock_raw(v + C_LOCK)
-        return 0
+        return (0, 0)
     }
     let r = rt_load_u64(v, C_READY)
     if r != 0 && r != running && sm_movable(r) {
@@ -401,20 +410,21 @@ priv fn sm_take_over(v: u64, now: u64) -> u64 {
         rt_store_u64(v, C_NREADY, rt_load_u64(v, C_NREADY) - 1)
         if rt_load_u64(r, T_HEAP) != 0 { sm_heap_remove(v, r) }
         mutex_unlock_raw(v + C_LOCK)
-        return r
+        return (r, 0)
     }
     let t = sm_due_top(v, running, now)
     if t == 0 {
         mutex_unlock_raw(v + C_LOCK)
-        return 0
+        return (0, 0)
     }
     let word = rt_load_u64(t, T_WORD)
-    if word == 0 {
-        sm_heap_remove(v, t)
-        mutex_unlock_raw(v + C_LOCK)
-        return t
-    }
+    if word == 0 { sm_heap_remove(v, t) }
     mutex_unlock_raw(v + C_LOCK)
+    (t, word)
+}
+
+@overflow(wrap)
+priv fn sm_take_claim(v: u64, t: u64, word: u64, now: u64) -> u64 {
     let line = sm_line_for(sm_state(), word)
     mutex_lock_raw(line)
     mutex_lock_raw(v + C_LOCK)
@@ -439,6 +449,27 @@ priv fn sm_due_top(v: u64, running: u64, now: u64) -> u64 {
     t
 }
 
+/// `until`, brought forward to what carrier `c` should wake for on `v`.
+@inline @overflow(wrap)
+priv fn sm_look(c: u64, v: u64, until: u64) -> u64 {
+    let due = until
+    mutex_lock_raw(v + C_LOCK)
+    let running = rt_load_u64(v, C_RUNNING)
+    if rt_load_u64(v, C_NTIMERS) != 0 {
+        let heap = rt_load_u64(v, C_TIMERS)
+        let t = sm_timer_task(heap, 0)
+        // A notified wait is the owner's or the ready queue's to resume.
+        if v == c || (running != 0 && t != running && sm_movable(t)
+            && (rt_load_u64(t, T_WORD) == 0 || rt_load_u64(t, T_PREV) != 0)) {
+            due = std.num.min<u64>(due, sm_timer_due(heap, 0))
+        }
+    }
+    let r = rt_load_u64(v, C_READY)
+    if v != c && running != 0 && r != 0 && r != running && sm_movable(r) { due = 1 }
+    mutex_unlock_raw(v + C_LOCK)
+    due
+}
+
 /// The time by which this carrier must look again: its own first timer, or the
 /// first thing it could take from a busy sibling. 0 means no deadline.
 @overflow(wrap)
@@ -448,23 +479,7 @@ priv fn sm_next_look(c: u64) -> u64 {
     let first = state + SM_FIRST_CARRIER
     let n = rt_load_u64(state, SM_CARRIERS)
     let until = std.u64.MAX
-    for i in 0..n {
-        let v = first + i * C_STRIDE
-        mutex_lock_raw(v + C_LOCK)
-        let running = rt_load_u64(v, C_RUNNING)
-        if rt_load_u64(v, C_NTIMERS) != 0 {
-            let heap = rt_load_u64(v, C_TIMERS)
-            let t = sm_timer_task(heap, 0)
-            // A notified wait is the owner's or the ready queue's to resume.
-            if v == c || (running != 0 && t != running && sm_movable(t)
-                && (rt_load_u64(t, T_WORD) == 0 || rt_load_u64(t, T_PREV) != 0)) {
-                until = std.num.min<u64>(until, sm_timer_due(heap, 0))
-            }
-        }
-        let r = rt_load_u64(v, C_READY)
-        if v != c && running != 0 && r != 0 && r != running && sm_movable(r) { until = 1 }
-        mutex_unlock_raw(v + C_LOCK)
-    }
+    for i in 0..n { until = sm_look(c, first + i * C_STRIDE, until) }
     atomic_store_at<u64>(c + C_UNTIL, until, .SeqCst)
     if until == std.u64.MAX { 0u64 } else { until }
 }
@@ -531,8 +546,7 @@ priv fn sm_switch(t: u64) {
 @overflow(wrap)
 priv fn sm_run(c: u64, t: u64) {
     let handle = rt_load_u64(t, T_HANDLE)
-    rt_store_u64(t, T_CARRIER, c)
-    sm_set_running(c, t)
+    sm_enter(c, t)
     sm_switch(t)
     tls_set(TLS_SM_TASK, t)
     tls_set(TLS_CONT_END, if handle == 0 { rt_load_u64(t, T_START) } else { handle })
@@ -559,6 +573,19 @@ priv fn sm_run(c: u64, t: u64) {
         sm_set_running(c, 0)
         return
     }
+    sm_register(c, t)
+}
+
+/// `c` is about to run `t`.
+@inline
+priv fn sm_enter(c: u64, t: u64) {
+    rt_store_u64(t, T_CARRIER, c)
+    sm_set_running(c, t)
+}
+
+/// What a carrier does with a task once its frame is saved.
+@inline
+priv fn sm_register(c: u64, t: u64) {
     if rt_load_u64(t, T_NFDS) != 0 && !sm_arm(c, t) { sm_watch(c, t) }
     mutex_lock_raw(c + C_LOCK)
     if sm_due(t) != 0 { sm_heap_add(c, t) }
@@ -567,6 +594,13 @@ priv fn sm_run(c: u64, t: u64) {
 }
 
 priv fn sm_wake(c: u64, t: u64) {
+    sm_unregister(c, t)
+    sm_run(c, t)
+}
+
+/// Drops what [[sm_register]] left, before the task runs again.
+@inline
+priv fn sm_unregister(c: u64, t: u64) {
     mutex_lock_raw(c + C_LOCK)
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
     mutex_unlock_raw(c + C_LOCK)
@@ -574,8 +608,30 @@ priv fn sm_wake(c: u64, t: u64) {
     if rt_load_u64(t, T_NFDS) != 0 { sm_unwatch(c, t) }
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
-    sm_run(c, t)
 }
+
+/// Takes timers due at `now` off the heap until one of them also wins its task's
+/// wait, and returns that task. 0 when none is left.
+@inline @overflow(wrap)
+priv fn sm_next_expired(c: u64, now: u64) -> u64 {
+    loop {
+        mutex_lock_raw(c + C_LOCK)
+        if rt_load_u64(c, C_NTIMERS) == 0 || sm_timer_due(rt_load_u64(c, C_TIMERS), 0) > now {
+            mutex_unlock_raw(c + C_LOCK)
+            return 0
+        }
+        let t = sm_timer_task(rt_load_u64(c, C_TIMERS), 0)
+        sm_heap_remove(c, t)
+        mutex_unlock_raw(c + C_LOCK)
+        if sm_expire(t) { return t }
+    }
+    0
+}
+
+/// A timed wait that another carrier takes learns from this that its deadline,
+/// not a notify, woke it.
+@inline
+priv fn sm_expired_by(t: u64, at: u64) -> bool { rt_load_u64(t, T_DUE) != 0 && rt_load_u64(t, T_DUE) <= at }
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
@@ -590,15 +646,9 @@ pub fn sm_carrier(c: u64) -> u64 {
         let now = std.rt.monotonic_ns()
         rt_store_u64(c, C_EXPIRING, 1)
         loop {
-            mutex_lock_raw(c + C_LOCK)
-            if rt_load_u64(c, C_NTIMERS) == 0 || sm_timer_due(rt_load_u64(c, C_TIMERS), 0) > now {
-                mutex_unlock_raw(c + C_LOCK)
-                break
-            }
-            let t = sm_timer_task(rt_load_u64(c, C_TIMERS), 0)
-            sm_heap_remove(c, t)
-            mutex_unlock_raw(c + C_LOCK)
-            if sm_expire(t) { sm_wake(c, t) }
+            let t = sm_next_expired(c, now)
+            if t == 0 { break }
+            sm_wake(c, t)
         }
         rt_store_u64(c, C_EXPIRING, 0)
         // As many as were queued on entry. A sibling may take some of them.
@@ -617,8 +667,7 @@ pub fn sm_carrier(c: u64) -> u64 {
             let t = sm_take_over(v, at)
             if t == 0 { continue }
             if SM_TRACE { sm_line("takeover by carrier ", (c - state - SM_FIRST_CARRIER) / C_STRIDE) }
-            // A timed wait learns from this that its deadline, not a notify, woke it.
-            let expired = rt_load_u64(t, T_DUE) != 0 && rt_load_u64(t, T_DUE) <= at
+            let expired = sm_expired_by(t, at)
             rt_store_u64(c, C_EXPIRING, if expired { 1u64 } else { 0u64 })
             sm_wake(c, t)
             rt_store_u64(c, C_EXPIRING, 0)

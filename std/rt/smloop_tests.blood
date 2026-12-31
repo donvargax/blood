@@ -460,3 +460,1089 @@ test "a runtime wait marked as the thread's own hides the task and puts it back"
         }
     }
 }
+
+// --- every order of one waiter, one notifier and one deadline ---
+//
+// The test is the carrier and both other sides. It calls the runtime's own publish,
+// register, notify, expiry, ready queue, unregister and resume check one at a time,
+// on a private carrier and task. No stack is suspended and no thread is started.
+
+priv const SM_RACE_TIMED: u64 = 0
+priv const SM_RACE_FAR: u64 = 1
+priv const SM_RACE_UNTIMED: u64 = 2
+/// The deadline of a [[SM_RACE_TIMED]] wait, and one no test clock reaches.
+priv const SM_RACE_DUE: u64 = 100
+priv const SM_RACE_NEVER: u64 = std.u64.MAX - 1
+
+priv const SM_RACE_START: u64 = 0
+priv const SM_RACE_PUBLISHED: u64 = 1
+priv const SM_RACE_PARKED: u64 = 2
+priv const SM_RACE_DONE: u64 = 3
+
+// Steps, and their letters in a trace.
+priv const SM_STEP_PUBLISH: u64 = 0
+priv const SM_STEP_PARK: u64 = 1
+priv const SM_STEP_STORE: u64 = 2
+priv const SM_STEP_NOTIFY: u64 = 3
+priv const SM_STEP_DEADLINE: u64 = 4
+priv const SM_STEP_EXPIRE: u64 = 5
+priv const SM_STEP_READY: u64 = 6
+
+// Race windows the exhaustive walk must reach.
+priv const SM_SAW_EARLY_NOTIFY: u64 = 0
+priv const SM_SAW_NO_PARK: u64 = 1
+priv const SM_SAW_EXPIRY_WON: u64 = 2
+priv const SM_SAW_EXPIRY_LOST: u64 = 3
+priv const SM_SAW_NOTIFY_THEN_DUE: u64 = 4
+priv const SM_SAW_RELINK: u64 = 5
+priv const SM_SAW_LATE_NOTIFY: u64 = 6
+priv const SM_SAW: u64 = 7
+
+/// The real carrier, task and word, beside what the rules say they should hold.
+priv struct SmRace {
+    c: u64,
+    t: u64,
+    word: u64,
+    waits: Vec<u64>,
+    notes: Vec<bool>,
+    wait: u64,
+    note: u64,
+    stored: bool,
+    stage: u64,
+    expect: u32,
+    linked: bool,
+    queued: bool,
+    timer: bool,
+    expired: bool,
+    trace: str,
+    saw: Vec<u64>,
+}
+
+priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>) -> SmRace {
+    let _ = sm_wait_state()
+    let c = sm_zeroed(C_STRIDE)
+    let fd = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
+    rt_store_u64(c, C_WAKE, fd.to_u32().to_u64())
+    let t = sm_zeroed(T_BYTES)
+    rt_store_u64(t, T_CARRIER, c)
+    SmRace {
+        c, t, word: sm_zeroed(8), waits, notes, wait: 0, note: 0, stored: false,
+        stage: SM_RACE_START, expect: 0, linked: false, queued: false, timer: false,
+        expired: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
+    }
+}
+
+priv fn sm_race_free(r: SmRace) {
+    let _ = provide { SmSys } { SmSys.close(rt_load_u64(r.c, C_WAKE).to_u32().to_i32()) }
+    let heap = rt_load_u64(r.c, C_TIMERS)
+    if heap != 0 { rt_free(heap) }
+    rt_free(r.c)
+    rt_free(r.t)
+    rt_free(r.word)
+}
+
+priv fn sm_race_word(r: SmRace) -> u32 { atomic_load_at<u32>(r.word, .SeqCst) }
+
+/// Every step some thread could take next.
+priv fn sm_race_steps(r: SmRace) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if r.stage == SM_RACE_START { out.push(SM_STEP_PUBLISH) }
+    if r.stage == SM_RACE_PUBLISHED { out.push(SM_STEP_PARK) }
+    if r.note < r.notes.len() {
+        out.push(if r.notes[r.note] && !r.stored { SM_STEP_STORE } else { SM_STEP_NOTIFY })
+    }
+    if r.stage != SM_RACE_DONE && !r.expired && r.waits[r.wait] == SM_RACE_TIMED { out.push(SM_STEP_DEADLINE) }
+    // A carrier only turns once the frame is saved. It expires timers, then drains
+    // ready work, turn after turn, so either can be the next to find something.
+    if r.stage == SM_RACE_PARKED && r.timer && r.expired { out.push(SM_STEP_EXPIRE) }
+    if r.stage == SM_RACE_PARKED && r.queued { out.push(SM_STEP_READY) }
+    out
+}
+
+priv fn sm_race_finish(mut r: SmRace) {
+    r.wait += 1
+    if r.wait == r.waits.len() {
+        r.stage = SM_RACE_DONE
+        return
+    }
+    r.stage = SM_RACE_START
+    r.expect = sm_race_word(r)
+    r.expired = false
+}
+
+/// The rest of a carrier's wake, as far as the resumed wait's own check.
+priv fn sm_race_resume(mut r: SmRace) -> str {
+    sm_unregister(r.c, r.t)
+    r.timer = false
+    let kind = r.waits[r.wait]
+    // The clock the resumed wait reads: past its deadline, or not there yet.
+    let due = if kind == SM_RACE_UNTIMED { 0u64 } else if r.expired { 1u64 } else { SM_RACE_NEVER }
+    let over = sm_wait_over(r.t, due)
+    if over != (kind == SM_RACE_UNTIMED || r.expired) { return "a wait ends on a wake if it is untimed or past its deadline, and only then" }
+    if over { sm_race_finish(mut r) }
+    else {
+        r.stage = SM_RACE_START
+        r.saw[SM_SAW_RELINK] += 1
+    }
+    ""
+}
+
+/// Takes one step. Returns the rule it broke, or "".
+priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
+    r.trace = "${r.trace}${"PKSNDER"[step..step + 1]}"
+    if step == SM_STEP_PUBLISH {
+        let same = sm_race_word(r) == r.expect
+        if sm_publish(sm_line_for(sm_state(), r.word), r.t, r.word, r.expect) != same { return "a wait is published only while the word is unchanged" }
+        if same {
+            r.stage = SM_RACE_PUBLISHED
+            r.linked = true
+        } else {
+            r.saw[SM_SAW_NO_PARK] += 1
+            sm_race_finish(mut r)
+        }
+    } else if step == SM_STEP_PARK {
+        let kind = r.waits[r.wait]
+        let due = if kind == SM_RACE_TIMED { SM_RACE_DUE } else if kind == SM_RACE_FAR { SM_RACE_NEVER } else { 0u64 }
+        rt_store_u64(r.t, T_DUE, due)
+        sm_register(r.c, r.t)
+        r.stage = SM_RACE_PARKED
+        r.timer = due != 0
+        if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+    } else if step == SM_STEP_STORE {
+        atomic_store_at<u32>(r.word, sm_race_word(r) + 1, .SeqCst)
+        r.stored = true
+    } else if step == SM_STEP_NOTIFY {
+        sm_notify(r.word, .One)
+        // The scratch slot is the carrier's own, as in sm_steal.
+        let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+        let rang = (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) == 8
+        if rang != r.linked || (rang && rt_load_u64(r.c, C_COUNT) != 1) { return "notify rings the carrier once if it claimed the wait, else not at all" }
+        if r.linked {
+            r.linked = false
+            r.queued = true
+            if r.stage == SM_RACE_PUBLISHED { r.saw[SM_SAW_EARLY_NOTIFY] += 1 }
+            if r.wait != 0 { r.saw[SM_SAW_LATE_NOTIFY] += 1 }
+        }
+        r.note += 1
+        r.stored = false
+    } else if step == SM_STEP_DEADLINE {
+        r.expired = true
+    } else if step == SM_STEP_EXPIRE {
+        rt_store_u64(r.c, C_EXPIRING, 1)
+        let got = sm_next_expired(r.c, SM_RACE_DUE)
+        r.timer = false
+        let broke = if r.linked {
+            r.saw[SM_SAW_EXPIRY_WON] += 1
+            r.linked = false
+            if got != r.t { "a deadline claims a wait nothing else has claimed" }
+            else { sm_race_resume(mut r) }
+        } else {
+            r.saw[SM_SAW_EXPIRY_LOST] += 1
+            if got != 0 { "a deadline cannot claim a notified wait" } else { "" }
+        }
+        rt_store_u64(r.c, C_EXPIRING, 0)
+        return broke
+    } else {
+        if sm_take(r.c, C_READY) != r.t { return "a notified task is on its carrier's ready queue" }
+        r.queued = false
+        if r.expired { r.saw[SM_SAW_NOTIFY_THEN_DUE] += 1 }
+        return sm_race_resume(mut r)
+    }
+    ""
+}
+
+/// How often `t` is on the list that starts at `head`.
+priv fn sm_race_count(head: u64, t: u64) -> u64 {
+    let at = rt_load_u64(head, 0)
+    let n = 0u64
+    while at != 0 && n < 2 {
+        if at == t { n += 1 }
+        at = rt_load_u64(at, T_NEXT)
+    }
+    n
+}
+
+/// The rules that hold between any two steps.
+priv fn sm_race_check(r: SmRace) -> str {
+    let line = sm_line_for(sm_state(), r.word)
+    mutex_lock_raw(line)
+    let linked = sm_race_count(line + L_HEAD, r.t)
+    mutex_unlock_raw(line)
+    if linked != (if r.linked { 1u64 } else { 0u64 }) { return "the address list holds exactly the unclaimed wait" }
+    if (rt_load_u64(r.t, T_PREV) != 0) != r.linked { return "T_PREV is set exactly while the wait is unclaimed" }
+    if sm_race_count(r.c + C_READY, r.t) != (if r.queued { 1u64 } else { 0u64 }) { return "a claimed task is queued once, until its carrier takes it" }
+    if rt_load_u64(r.c, C_NTIMERS) != (if r.timer { 1u64 } else { 0u64 }) || (rt_load_u64(r.t, T_HEAP) != 0) != r.timer {
+        return "the timer heap holds only the current wait's deadline"
+    }
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
+    ""
+}
+
+/// With nothing left to happen, a wait still parked must be one nobody has ended.
+/// Nothing stale may wake it, and a fresh store and notify must.
+priv fn sm_race_close(mut r: SmRace) -> str {
+    if r.stage != SM_RACE_PARKED || !r.linked { return "a task with no step left is finished or waiting to be notified" }
+    if sm_next_expired(r.c, SM_RACE_NEVER - 1) != 0 || sm_take(r.c, C_READY) != 0 { return "an earlier wait leaves nothing that wakes a later one" }
+    r.notes.push(true)
+    ""
+}
+
+test "every order of a wait, a notify and a deadline keeps one wake and no stale one" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let saw: Vec<u64> = [0u64 for _ in 0..SM_SAW]
+    let orders = 0u64
+    // A timed wait, then a second wait. The notifier stores then notifies, or only notifies.
+    for second in [SM_RACE_FAR, SM_RACE_UNTIMED] {
+        for store in [true, false] {
+            // A depth-first walk: replay the choices so far, then take the first of each new step.
+            let choices: Vec<u64> = []
+            let widths: Vec<u64> = []
+            loop {
+                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store])
+                let depth = 0u64
+                let broke = ""
+                while broke == "" {
+                    let steps = sm_race_steps(r)
+                    if steps.is_empty() {
+                        if r.stage == SM_RACE_DONE { break }
+                        broke = sm_race_close(mut r)
+                        continue
+                    }
+                    if depth == choices.len() {
+                        choices.push(0)
+                        widths.push(steps.len())
+                    }
+                    broke = sm_race_step(mut r, steps[choices[depth]])
+                    if broke == "" { broke = sm_race_check(r) }
+                    depth += 1
+                }
+                std.test.assert_eq("broke [${broke}] after ${r.trace}, second wait ${second}, store ${store}", broke, "")
+                for i in 0..SM_SAW { saw[i] += r.saw[i] }
+                sm_race_free(r)
+                orders += 1
+                while !choices.is_empty() {
+                    let last = choices.len() - 1
+                    if choices[last] + 1 < widths[last] {
+                        choices[last] += 1
+                        break
+                    }
+                    let _ = choices.pop() catch { NotFound => 0 }
+                    let _ = widths.pop() catch { NotFound => 0 }
+                }
+                if choices.is_empty() { break }
+            }
+        }
+    }
+    for i in 0..SM_SAW { assert saw[i] != 0 }
+}
+
+test "longer seeded runs of waits, notifies and deadlines keep the same rules" (seed: u64, mut t: std.Tape) {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    for _ in 0..32 {
+        let waits: Vec<u64> = [t.pick(3) for _ in 0..6]
+        let notes: Vec<bool> = [t.pick(2) == 0 for _ in 0..8]
+        let r = sm_race_new(move waits, move notes)
+        let broke = ""
+        while broke == "" {
+            let steps = sm_race_steps(r)
+            if steps.is_empty() {
+                if r.stage == SM_RACE_DONE { break }
+                broke = sm_race_close(mut r)
+                continue
+            }
+            broke = sm_race_step(mut r, steps[t.pick(steps.len())])
+            if broke == "" { broke = sm_race_check(r) }
+        }
+        std.test.assert_eq("seed ${seed} broke [${broke}] after ${r.trace}", broke, "")
+        sm_race_free(r)
+    }
+}
+
+// --- a busy owner and one idle sibling ---
+//
+// Two private carriers. The first owns every task and runs something else. The test
+// is both carriers, the notifiers and the clock, and calls the runtime's own publish,
+// register, notify, expiry, ready queue, takeover (pick, then claim), look-around,
+// unregister and resume check. The model below is written from the rules, not read
+// back from the carriers. The takeover and pins are experiments.
+
+priv const SM_PAIR_SLEEP: u64 = 0
+priv const SM_PAIR_TIMED: u64 = 1
+priv const SM_PAIR_UNTIMED: u64 = 2
+/// A descriptor wait in the epoll set, and one in the poll list. Both have a
+/// deadline, as a runtime wait that rechecks its descriptor does.
+priv const SM_PAIR_EPOLL: u64 = 3
+priv const SM_PAIR_WATCH: u64 = 4
+priv const SM_PAIR_PIN_SLEEP: u64 = 5
+priv const SM_PAIR_PIN_TIMED: u64 = 6
+priv const SM_PAIR_PIN_UNTIMED: u64 = 7
+/// Pinned and released again before it parked.
+priv const SM_PAIR_UNPINNED: u64 = 8
+priv const SM_PAIR_KINDS: u64 = 9
+
+/// The owner's other work, in a carrier's `running` slot.
+priv const SM_PAIR_OTHER: u64 = 99
+
+priv const SM_PAIR_SAW_MOVE_TIMER: u64 = 0
+priv const SM_PAIR_SAW_MOVE_HEAD: u64 = 1
+priv const SM_PAIR_SAW_MOVE_CLAIM: u64 = 2
+/// The claim refused: notified, expired or resumed while no lock was held.
+priv const SM_PAIR_SAW_LOST_NOTIFY: u64 = 3
+priv const SM_PAIR_SAW_LOST_OWNER: u64 = 4
+priv const SM_PAIR_SAW_LOST_IDLE: u64 = 5
+priv const SM_PAIR_SAW_REPARK_MOVED: u64 = 6
+priv const SM_PAIR_SAW_NOTIFY_MOVED: u64 = 7
+/// Followers the takeover leaves behind a busy owner, by what is in front.
+priv const SM_PAIR_HID_PINNED_TIMER: u64 = 8
+priv const SM_PAIR_HID_FD_TIMER: u64 = 9
+priv const SM_PAIR_HID_HEAD: u64 = 10
+priv const SM_PAIR_HID_CLAIMED_TIMER: u64 = 11
+priv const SM_PAIR_SAW: u64 = 12
+
+@derive(Copy)
+priv struct SmPairTask {
+    t: u64,
+    word: u64,
+    kind: u64,
+    store: bool,
+    due: u64,
+    expect: u32,
+    home: u64,
+    linked: bool,
+    timer: bool,
+    fd: bool,
+    parking: bool,
+    noted: bool,
+    done: bool,
+}
+
+priv struct SmPair {
+    carrier: [u64; 2],
+    tasks: Vec<SmPairTask>,
+    ready0: Vec<u64>,
+    ready1: Vec<u64>,
+    running: [u64; 2],
+    now: u64,
+    scans: u64,
+    episodes: u64,
+    /// The script has ended with the owner busy for good.
+    stuck: bool,
+    cand: u64,
+    cand_word: u64,
+    cand_at: u64,
+    trace: str,
+    saw: Vec<u64>,
+}
+
+priv fn sm_pair_address(kind: u64) -> bool {
+    kind == SM_PAIR_TIMED || kind == SM_PAIR_UNTIMED || kind == SM_PAIR_PIN_TIMED || kind == SM_PAIR_PIN_UNTIMED
+}
+priv fn sm_pair_fd(kind: u64) -> bool { kind == SM_PAIR_EPOLL || kind == SM_PAIR_WATCH }
+priv fn sm_pair_pinned(kind: u64) -> bool {
+    kind == SM_PAIR_PIN_SLEEP || kind == SM_PAIR_PIN_TIMED || kind == SM_PAIR_PIN_UNTIMED
+}
+priv fn sm_pair_untimed(kind: u64) -> bool { kind == SM_PAIR_UNTIMED || kind == SM_PAIR_PIN_UNTIMED }
+priv fn sm_pair_movable(kind: u64) -> bool { !sm_pair_fd(kind) && !sm_pair_pinned(kind) }
+
+priv fn sm_pair_carrier() -> u64 {
+    let c = sm_zeroed(C_STRIDE)
+    let wake = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
+    rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
+    let ep = provide { SmSys } { SmSys.epoll_create1(std.os.EPOLL_CLOEXEC) }
+    rt_store_u64(c, C_EPOLL, ep.to_u32().to_u64())
+    c
+}
+
+priv fn sm_pair_close(fd: u64) {
+    let _ = provide { SmSys } { SmSys.close(fd.to_u32().to_i32()) }
+}
+
+/// Parks tasks 0.. on the first carrier in order. The last has published but
+/// its frame is not saved, so the owner is still running it.
+priv fn sm_pair_new(carriers: Vec<u64>, kinds: Vec<u64>, stores: Vec<bool>, fds: Vec<u64>) -> SmPair {
+    let _ = sm_wait_state()
+    let r = SmPair {
+        carrier: [carriers[0], carriers[1]], tasks: [], ready0: [], ready1: [],
+        running: [0u64, 0u64], now: 0, scans: 0, episodes: 0, stuck: false, cand: 0, cand_word: 0, cand_at: 0,
+        trace: "", saw: [0u64 for _ in 0..SM_PAIR_SAW],
+    }
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let t = sm_zeroed(T_BYTES)
+        let word = sm_zeroed(8)
+        let due = if sm_pair_untimed(kind) { 0u64 } else { 100 * (i + 1) }
+        let saved = tls_get(TLS_SM_TASK)
+        tls_set(TLS_SM_TASK, t)
+        if sm_pair_pinned(kind) {
+            sm_pin()
+            sm_pin()
+            sm_unpin()
+        }
+        if kind == SM_PAIR_UNPINNED {
+            sm_pin()
+            sm_unpin()
+        }
+        tls_set(TLS_SM_TASK, saved)
+        r.tasks.push(SmPairTask {
+            t, word, kind, store: stores[i], due, expect: 0, home: 0, linked: false,
+            timer: false, fd: false, parking: false, noted: false, done: false,
+        })
+        sm_enter(r.carrier[0], t)
+        r.running[0] = i + 1
+        if sm_pair_fd(kind) {
+            rt_store_u64(t, T_SOCKET, fds[i] | (SM_READ << 32))
+            rt_store_u64(t, T_EPOLL, if kind == SM_PAIR_EPOLL { SM_MAY_ARM } else { 0u64 })
+            sm_set_fds(t, t + T_SOCKET, 1, due)
+        }
+        sm_pair_publish(mut r, i)
+        if i + 1 != kinds.len() { sm_pair_park(mut r, i) }
+    }
+    r
+}
+
+priv fn sm_pair_free(r: SmPair) {
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        // Leave no link behind in the process's address lines.
+        let line = sm_line_for(sm_state(), x.word)
+        mutex_lock_raw(line)
+        if x.linked && rt_load_u64(x.t, T_PREV) != 0 { sm_unlink(line, x.t) }
+        mutex_unlock_raw(line)
+        rt_free(x.t)
+        rt_free(x.word)
+    }
+}
+
+/// Two private carriers. A finished order leaves them empty, so the next reuses them.
+priv fn sm_pair_carriers() -> Vec<u64> {
+    let _ = sm_wait_state()
+    [sm_pair_carrier(), sm_pair_carrier()]
+}
+
+priv fn sm_pair_drop_carriers(carriers: Vec<u64>) {
+    for c in carriers {
+        sm_pair_close(rt_load_u64(c, C_WAKE))
+        sm_pair_close(rt_load_u64(c, C_EPOLL))
+        for off in [C_TIMERS, C_SLOTS] {
+            let p = rt_load_u64(c, off)
+            if p != 0 { rt_free(p) }
+        }
+        rt_free(c)
+    }
+}
+
+/// The wait's own check and link. A sleep or descriptor wait has none.
+priv fn sm_pair_publish(mut r: SmPair, i: u64) {
+    let x = r.tasks[i]
+    if sm_pair_address(x.kind) {
+        if !sm_publish(sm_line_for(sm_state(), x.word), x.t, x.word, x.expect) { return }
+        x.linked = true
+    }
+    if !sm_pair_fd(x.kind) { rt_store_u64(x.t, T_DUE, x.due) }
+    x.parking = true
+    r.tasks[i] = x
+}
+
+/// The frame is saved on the carrier that is running the task.
+priv fn sm_pair_park(mut r: SmPair, i: u64) {
+    let x = r.tasks[i]
+    sm_register(r.carrier[x.home], x.t)
+    x.parking = false
+    x.timer = x.due != 0
+    x.fd = sm_pair_fd(x.kind)
+    let home = x.home
+    r.tasks[i] = x
+    r.running[home] = 0
+}
+
+priv fn sm_pair_queue(r: SmPair, k: u64) -> Vec<u64> { if k == 0 { r.ready0.clone() } else { r.ready1.clone() } }
+
+priv fn sm_pair_queued(r: SmPair, i: u64) -> bool {
+    for x in r.ready0 { if x == i { return true } }
+    for x in r.ready1 { if x == i { return true } }
+    false
+}
+
+priv fn sm_pair_drop(q: Vec<u64>, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in q { if x != i { out.push(x) } }
+    out
+}
+
+priv fn sm_pair_dequeue(mut r: SmPair, k: u64, i: u64) {
+    if k == 0 { r.ready0 = sm_pair_drop(r.ready0, i) }
+    else { r.ready1 = sm_pair_drop(r.ready1, i) }
+}
+
+/// The earliest timer on carrier `k` as a task number plus one, 0 for none.
+priv fn sm_pair_top(r: SmPair, k: u64) -> u64 {
+    let top = 0u64
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        if x.timer && x.home == k && (top == 0 || x.due < r.tasks[top - 1].due) { top = i + 1 }
+    }
+    top
+}
+
+/// The ready head of the owner, if the policy lets the sibling have it.
+priv fn sm_pair_head(r: SmPair) -> u64 {
+    if r.running[0] == 0 || r.ready0.is_empty() { return 0 }
+    let i = r.ready0[0]
+    if i + 1 == r.running[0] || !sm_pair_movable(r.tasks[i].kind) { return 0 }
+    i + 1
+}
+
+/// The owner's earliest timer, if expired at `at` and the policy lets the sibling
+/// look at it. A notified wait is still refused at the claim.
+priv fn sm_pair_due_top(r: SmPair, at: u64) -> u64 {
+    if r.running[0] == 0 { return 0 }
+    let top = sm_pair_top(r, 0)
+    if top == 0 || r.tasks[top - 1].due > at || top == r.running[0] || !sm_pair_movable(r.tasks[top - 1].kind) { return 0 }
+    top
+}
+
+/// What the sibling should wake for on the owner.
+priv fn sm_pair_until(r: SmPair) -> u64 {
+    if sm_pair_head(r) != 0 { return 1 }
+    let top = sm_pair_due_top(r, std.u64.MAX)
+    if top == 0 || (sm_pair_address(r.tasks[top - 1].kind) && !r.tasks[top - 1].linked) { return std.u64.MAX }
+    r.tasks[top - 1].due
+}
+
+/// A carrier runs task `i` again, as far as the resumed wait's own check.
+priv fn sm_pair_resume(mut r: SmPair, k: u64, i: u64, expired: bool) -> str {
+    let x = r.tasks[i]
+    let c = r.carrier[k]
+    let moved = k != x.home
+    if moved && !sm_pair_movable(x.kind) { return "a pinned task and a registered descriptor never leave their carrier" }
+    sm_enter(c, x.t)
+    sm_unregister(c, x.t)
+    x.home = k
+    x.timer = false
+    x.fd = false
+    r.running[k] = i + 1
+    let past = x.due != 0 && r.now >= x.due
+    let over = true
+    if sm_pair_address(x.kind) {
+        // The deadline the resumed wait reads: past, or not there yet.
+        let due = if sm_pair_untimed(x.kind) { 0u64 } else if past { 1u64 } else { std.u64.MAX - 1 }
+        over = sm_wait_over(x.t, due)
+        if over != (sm_pair_untimed(x.kind) || past) { return "a wait ends on a wake if it is untimed or past its deadline, and only then" }
+        if expired && !past { return "no timer expires before its deadline" }
+    } else if !past { return "a sleep resumes only past its deadline" }
+    r.tasks[i] = x
+    if !over {
+        sm_pair_publish(mut r, i)
+        if r.tasks[i].parking {
+            if moved {
+                r.saw[SM_PAIR_SAW_REPARK_MOVED] += 1
+                // The new wait on the new owner may be notified too.
+                let again = r.tasks[i]
+                again.noted = false
+                r.tasks[i] = again
+            }
+            return ""
+        }
+    }
+    x = r.tasks[i]
+    x.done = true
+    r.tasks[i] = x
+    sm_set_running(c, 0)
+    r.running[k] = 0
+    ""
+}
+
+/// The sibling got task `i` from the owner at time `at`.
+priv fn sm_pair_move(mut r: SmPair, i: u64, at: u64) -> str {
+    let x = r.tasks[i]
+    sm_pair_dequeue(mut r, 0, i)
+    x.linked = false
+    x.timer = false
+    let t = x.t
+    r.tasks[i] = x
+    let expired = sm_expired_by(t, at)
+    rt_store_u64(r.carrier[1], C_EXPIRING, if expired { 1u64 } else { 0u64 })
+    let broke = sm_pair_resume(mut r, 1, i, expired)
+    rt_store_u64(r.carrier[1], C_EXPIRING, 0)
+    broke
+}
+
+priv fn sm_pair_steps(r: SmPair) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.stuck { return out }
+    let timed = false
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        if x.due != 0 && !x.done { timed = true }
+        if x.parking { out.push("K${i}") }
+        if sm_pair_address(x.kind) && !x.noted { out.push("N${i}") }
+    }
+    if timed && r.now < 100 * r.tasks.len() { out.push("T") }
+    if r.running[0] == 0 && r.episodes != 0 { out.push("W") }
+    if r.running[0] == SM_PAIR_OTHER {
+        out.push("I")
+        // The owner gets no further turn: from here only the sibling can help.
+        out.push("B")
+    }
+    if r.cand != 0 { out.push("C") } else if r.running[1] == 0 && r.scans != 0 { out.push("S") }
+    for k in 0..2u64 {
+        // A carrier holding a candidate is between the two halves, not at a turn.
+        if r.running[k] != 0 || (k == 1 && r.cand != 0) { continue }
+        let top = sm_pair_top(r, k)
+        if top != 0 && r.tasks[top - 1].due <= r.now { out.push(if k == 0 { "E" } else { "e" }) }
+        if !sm_pair_queue(r, k).is_empty() { out.push(if k == 0 { "R" } else { "r" }) }
+    }
+    out
+}
+
+priv fn sm_pair_notify(mut r: SmPair, i: u64) -> str {
+    let x = r.tasks[i]
+    if x.store { atomic_store_at<u32>(x.word, atomic_load_at<u32>(x.word, .SeqCst) + 1, .SeqCst) }
+    sm_notify(x.word, .One)
+    x.noted = true
+    let rang: [bool; 2] = [false, false]
+    for k in 0..2u64 {
+        let c = r.carrier[k]
+        let fd = rt_load_u64(c, C_WAKE).to_u32().to_i32()
+        rang[k] = (provide { SmSys } { SmSys.read(fd, c + C_COUNT, 8) }) == 8
+    }
+    if rang[x.home] != x.linked || rang[1 - x.home] { return "notify rings only the carrier that owns a claimed wait" }
+    if x.linked {
+        x.linked = false
+        if x.home == 0 { r.ready0.push(i) } else {
+            r.ready1.push(i)
+            r.saw[SM_PAIR_SAW_NOTIFY_MOVED] += 1
+        }
+    }
+    r.tasks[i] = x
+    ""
+}
+
+/// Takes one step. Returns the rule it broke, or "".
+priv fn sm_pair_step(mut r: SmPair, step: str) -> str {
+    r.trace = "${r.trace}${step} "
+    let op = step[0..1]
+    let i = 0u64
+    for k in 1..r.tasks.len() { if step.len == 2 && step[1..2] == "012"[k..k + 1] { i = k } }
+    if op == "K" { sm_pair_park(mut r, i) }
+    else if op == "N" { return sm_pair_notify(mut r, i) }
+    else if op == "T" { r.now += 100 }
+    else if op == "B" { r.stuck = true }
+    else if op == "W" {
+        sm_set_running(r.carrier[0], SM_PAIR_OTHER)
+        r.running[0] = SM_PAIR_OTHER
+        r.episodes -= 1
+    } else if op == "I" {
+        sm_set_running(r.carrier[0], 0)
+        r.running[0] = 0
+    } else if op == "S" {
+        r.scans -= 1
+        let head = sm_pair_head(r)
+        let top = if head != 0 { 0u64 } else { sm_pair_due_top(r, r.now) }
+        let candidate = top != 0 && sm_pair_address(r.tasks[top - 1].kind)
+        let want = if head != 0 { r.tasks[head - 1].t } else if top != 0 { r.tasks[top - 1].t } else { 0u64 }
+        let (got, word) = sm_take_pick(r.carrier[0], r.now)
+        if got != want || word != (if candidate { r.tasks[top - 1].word } else { 0u64 }) { return "the pick takes the ready head, else the expired timer, of a busy owner, and only a movable one" }
+        if candidate {
+            r.cand = top
+            r.cand_word = word
+            r.cand_at = r.now
+        } else if head != 0 {
+            r.saw[SM_PAIR_SAW_MOVE_HEAD] += 1
+            return sm_pair_move(mut r, head - 1, r.now)
+        } else if top != 0 {
+            r.saw[SM_PAIR_SAW_MOVE_TIMER] += 1
+            return sm_pair_move(mut r, top - 1, r.now)
+        }
+    } else if op == "C" {
+        let n = r.cand - 1
+        r.cand = 0
+        let x = r.tasks[n]
+        let want = sm_pair_due_top(r, r.cand_at) == n + 1 && x.linked
+        let got = sm_take_claim(r.carrier[0], x.t, r.cand_word, r.cand_at)
+        if got != (if want { x.t } else { 0u64 }) { return "the claim wins only a wait still parked, unclaimed, first and due on a busy owner" }
+        if want {
+            r.saw[SM_PAIR_SAW_MOVE_CLAIM] += 1
+            return sm_pair_move(mut r, n, r.cand_at)
+        }
+        if r.running[0] == 0 { r.saw[SM_PAIR_SAW_LOST_IDLE] += 1 }
+        if !x.linked && sm_pair_queued(r, n) { r.saw[SM_PAIR_SAW_LOST_NOTIFY] += 1 }
+        if x.done { r.saw[SM_PAIR_SAW_LOST_OWNER] += 1 }
+    } else if op == "E" || op == "e" {
+        let k = if op == "E" { 0u64 } else { 1u64 }
+        let c = r.carrier[k]
+        // The carrier drops notified timers until one deadline wins its wait.
+        let want = 0u64
+        loop {
+            let top = sm_pair_top(r, k)
+            if top == 0 || r.tasks[top - 1].due > r.now { break }
+            let x = r.tasks[top - 1]
+            x.timer = false
+            let claims = x.linked || !sm_pair_address(x.kind)
+            x.linked = false
+            r.tasks[top - 1] = x
+            if claims {
+                want = top
+                break
+            }
+        }
+        rt_store_u64(c, C_EXPIRING, 1)
+        let got = sm_next_expired(c, r.now)
+        let broke = if got != (if want != 0 { r.tasks[want - 1].t } else { 0u64 }) { "a deadline claims exactly the first due wait nothing else has claimed" }
+            else if want != 0 { sm_pair_resume(mut r, k, want - 1, true) }
+            else { "" }
+        rt_store_u64(c, C_EXPIRING, 0)
+        return broke
+    } else {
+        let k = if op == "R" { 0u64 } else { 1u64 }
+        let n = sm_pair_queue(r, k)[0]
+        if sm_take(r.carrier[k], C_READY) != r.tasks[n].t { return "a carrier takes its ready tasks in notify order" }
+        sm_pair_dequeue(mut r, k, n)
+        return sm_pair_resume(mut r, k, n, false)
+    }
+    ""
+}
+
+/// The rules that hold between any two steps.
+priv fn sm_pair_check(r: SmPair) -> str {
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        let line = sm_line_for(sm_state(), x.word)
+        mutex_lock_raw(line)
+        let linked = sm_race_count(line + L_HEAD, x.t)
+        mutex_unlock_raw(line)
+        if linked != (if x.linked { 1u64 } else { 0u64 }) { return "the address list holds exactly the unclaimed wait" }
+        if x.done { continue }
+        if !sm_pair_fd(x.kind) && (rt_load_u64(x.t, T_PREV) != 0) != x.linked { return "T_PREV is set exactly while the wait is unclaimed" }
+        if rt_load_u64(x.t, T_CARRIER) != r.carrier[x.home] { return "a task has the one owner the policy gave it" }
+        if !sm_pair_movable(x.kind) && x.home != 0 { return "a pinned task and a registered descriptor never leave their carrier" }
+        for k in 0..2u64 {
+            let c = r.carrier[k]
+            let here = if k == x.home && x.timer { 1u64 } else { 0u64 }
+            let entries = 0u64
+            for n in 0..rt_load_u64(c, C_NTIMERS) {
+                if sm_timer_task(rt_load_u64(c, C_TIMERS), n) == x.t { entries += 1 }
+            }
+            if entries != here { return "a deadline is in its owner's heap once, and in no other" }
+        }
+        if (rt_load_u64(x.t, T_HEAP) != 0) != x.timer { return "T_HEAP is set exactly while a deadline is in a heap" }
+        if x.kind == SM_PAIR_EPOLL && x.fd {
+            if rt_load_u64(sm_slot(r.carrier[0], rt_load_u64(x.t, T_SOCKET)), 0) != x.t || rt_load_u64(x.t, T_EPOLL) != SM_ARMED {
+                return "an armed descriptor stays in its owner's table"
+            }
+        }
+        let watched = if x.kind == SM_PAIR_WATCH && x.fd { 1u64 } else { 0u64 }
+        if x.kind == SM_PAIR_WATCH && (sm_race_count(r.carrier[0] + C_WATCH, x.t) != watched || sm_race_count(r.carrier[1] + C_WATCH, x.t) != 0) {
+            return "a watched descriptor stays in its owner's poll list"
+        }
+        if !x.parking && r.running[x.home] != i + 1 && !x.linked && !sm_pair_queued(r, i) && !x.timer && !x.fd {
+            return "a waiting task can still be woken"
+        }
+    }
+    for k in 0..2u64 {
+        let c = r.carrier[k]
+        let q = sm_pair_queue(r, k)
+        let at = rt_load_u64(c, C_READY)
+        for n in q {
+            if at != r.tasks[n].t { return "a claimed task is queued once, on its owner, in notify order" }
+            at = rt_load_u64(at, T_NEXT)
+        }
+        if at != 0 || rt_load_u64(c, C_NREADY) != q.len() { return "the ready queue holds only claimed tasks, and counts them" }
+        let due = rt_load_u64(c, C_RUNNING)
+        let want = if r.running[k] == 0 { 0u64 } else if r.running[k] == SM_PAIR_OTHER { SM_PAIR_OTHER } else { r.tasks[r.running[k] - 1].t }
+        if due != want { return "a carrier names what it runs" }
+    }
+    if sm_look(r.carrier[1], r.carrier[0], std.u64.MAX) != sm_pair_until(r) { return "the sibling wakes for what it may take, and for nothing else" }
+    ""
+}
+
+priv fn sm_pair_do(mut r: SmPair, step: str) -> str {
+    let broke = sm_pair_step(mut r, step)
+    if broke == "" { sm_pair_check(r) } else { broke }
+}
+
+/// Finish every saved frame still pending.
+priv fn sm_pair_settle(mut r: SmPair) -> str {
+    for i in 0..r.tasks.len() {
+        if r.tasks[i].parking {
+            let broke = sm_pair_do(mut r, "K${i}")
+            if broke != "" { return broke }
+        }
+    }
+    ""
+}
+
+/// The script is over. First the owner stays busy for good while the sibling keeps
+/// taking all it can; what is left must be behind something the policy names. Then
+/// the owner goes idle and must deliver the rest by itself.
+priv fn sm_pair_finish(mut r: SmPair) -> str {
+    r.stuck = false
+    let broke = ""
+    if r.cand != 0 { broke = sm_pair_do(mut r, "C") }
+    if broke == "" { broke = sm_pair_settle(mut r) }
+    while broke == "" && r.now < 100 * r.tasks.len() { broke = sm_pair_do(mut r, "T") }
+    if broke == "" && r.running[0] == 0 {
+        r.episodes += 1
+        broke = sm_pair_do(mut r, "W")
+    }
+    loop {
+        if broke != "" { return broke }
+        if sm_pair_head(r) == 0 && sm_pair_due_top(r, r.now) == 0 { break }
+        let before = r.saw[SM_PAIR_SAW_MOVE_TIMER] + r.saw[SM_PAIR_SAW_MOVE_HEAD] + r.saw[SM_PAIR_SAW_MOVE_CLAIM]
+        r.scans += 1
+        broke = sm_pair_do(mut r, "S")
+        if broke == "" && r.cand != 0 {
+            // A notified first timer is picked and refused for as long as it is there.
+            let n = r.cand - 1
+            broke = sm_pair_do(mut r, "C")
+            if !r.tasks[n].linked && before == r.saw[SM_PAIR_SAW_MOVE_TIMER] + r.saw[SM_PAIR_SAW_MOVE_HEAD] + r.saw[SM_PAIR_SAW_MOVE_CLAIM] { break }
+        }
+        // A moved task that parked again finishes on the sibling.
+        if broke == "" { broke = sm_pair_settle(mut r) }
+    }
+    // Progress: what the sibling could not reach.
+    let top = sm_pair_top(r, 0)
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        if x.done || x.home != 0 || !sm_pair_movable(x.kind) { continue }
+        if sm_pair_queued(r, i) {
+            if r.ready0[0] == i || sm_pair_movable(r.tasks[r.ready0[0]].kind) { return "the sibling takes every ready task it can reach" }
+            r.saw[SM_PAIR_HID_HEAD] += 1
+        } else if x.timer && (x.linked || !sm_pair_address(x.kind)) {
+            if top == i + 1 { return "the sibling takes the first due wait" }
+            let front = r.tasks[top - 1]
+            if sm_pair_fd(front.kind) { r.saw[SM_PAIR_HID_FD_TIMER] += 1 }
+            else if sm_pair_pinned(front.kind) { r.saw[SM_PAIR_HID_PINNED_TIMER] += 1 }
+            else if sm_pair_address(front.kind) && !front.linked { r.saw[SM_PAIR_HID_CLAIMED_TIMER] += 1 }
+            else { return "only a first timer the sibling cannot take hides later ones" }
+        }
+    }
+    // The owner alone.
+    if r.running[0] == SM_PAIR_OTHER { broke = sm_pair_do(mut r, "I") }
+    loop {
+        if broke != "" { return broke }
+        broke = sm_pair_settle(mut r)
+        if broke != "" { return broke }
+        let next = ""
+        for s in sm_pair_steps(r) {
+            if next == "" && (s == "E" || s == "R" || s == "e" || s == "r") { next = s.clone() }
+        }
+        if next == "" { break }
+        broke = sm_pair_do(mut r, next)
+    }
+    for i in 0..r.tasks.len() {
+        let x = r.tasks[i]
+        if x.done { continue }
+        if !sm_pair_untimed(x.kind) || !x.linked { return "an owner with turns finishes every wait that was notified or is due" }
+        // Nothing stale woke it; a fresh store and notify must.
+        x.store = true
+        x.noted = false
+        let home = x.home
+        r.tasks[i] = x
+        broke = sm_pair_do(mut r, "N${i}")
+        if broke == "" { broke = sm_pair_do(mut r, if home == 0 { "R" } else { "r" }) }
+        if broke != "" { return broke }
+        if !r.tasks[i].done { return "a notify after a store ends an untimed wait" }
+    }
+    ""
+}
+
+/// An eventfd for each task's descriptor waits.
+priv fn sm_pair_fds(n: u64) -> Vec<u64> {
+    let fds: Vec<u64> = []
+    for _ in 0..n { fds.push(provide { SmSys } { SmSys.eventfd(0, 0o2004000) }.to_u32().to_u64()) }
+    fds
+}
+
+/// Every order for one pair. The first task is parked, the second is about to be.
+/// The owner then has one spell of other work, which may never end, the sibling one
+/// scan while it lasts, and each address wait one notify (two after a move).
+priv fn sm_pair_walk(carriers: Vec<u64>, fds: Vec<u64>, first: u64, second: u64, store: bool, mut saw: Vec<u64>) -> u64 needs { std.test.Asserts } {
+    let orders = 0u64
+    // A depth-first walk: replay the choices so far, then take the first of each new step.
+    let choices: Vec<u64> = []
+    let widths: Vec<u64> = []
+    loop {
+        let r = sm_pair_new(carriers, [first, second], [store, store], fds)
+        r.scans = 1
+        r.episodes = 1
+        let depth = 0u64
+        let broke = sm_pair_check(r)
+        while broke == "" {
+            let steps = sm_pair_steps(r)
+            if steps.is_empty() { break }
+            if depth == choices.len() {
+                choices.push(0)
+                widths.push(steps.len())
+            }
+            broke = sm_pair_do(mut r, steps[choices[depth]].clone())
+            depth += 1
+        }
+        if broke == "" { broke = sm_pair_finish(mut r) }
+        std.test.assert_eq("broke [${broke}] after ${r.trace}, kinds ${first} ${second}, store ${store}", broke, "")
+        for i in 0..SM_PAIR_SAW { saw[i] += r.saw[i] }
+        sm_pair_free(r)
+        orders += 1
+        while !choices.is_empty() {
+            let last = choices.len() - 1
+            if choices[last] + 1 < widths[last] {
+                choices[last] += 1
+                break
+            }
+            let _ = choices.pop() catch { NotFound => 0 }
+            let _ = widths.pop() catch { NotFound => 0 }
+        }
+        if choices.is_empty() { break }
+    }
+    orders
+}
+
+/// Walks each first kind beside every second kind, with and without a store where a
+/// wait has a word, then asks that each of `must` happened somewhere. Together the
+/// tests below take millions of orders, minutes past the runner's default timeout:
+/// run them with `-k 'every order with' --show-output --timeout 900`.
+priv fn sm_pair_walks(firsts: Vec<u64>, must: Vec<u64>) needs { std.test.Asserts } {
+    let saw: Vec<u64> = [0u64 for _ in 0..SM_PAIR_SAW]
+    let carriers = sm_pair_carriers()
+    defer sm_pair_drop_carriers(carriers)
+    let fds = sm_pair_fds(2)
+    defer { for fd in fds { sm_pair_close(fd) } }
+    let orders = 0u64
+    for first in firsts {
+        for second in 0..SM_PAIR_KINDS {
+            for store in [true, false] {
+                if !store && !sm_pair_address(first) && !sm_pair_address(second) { continue }
+                orders += sm_pair_walk(carriers, fds, first, second, store, mut saw)
+            }
+        }
+    }
+    sm_line("orders ", orders)
+    for i in 0..SM_PAIR_SAW {
+        sm_line("window ", i)
+        sm_line("  times reached: ", saw[i])
+    }
+    for i in must { std.test.assert_eq("window ${i} reached", saw[i] != 0, true) }
+}
+
+test "every order with a sleeping first task keeps one owner, pins and descriptors" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    sm_pair_walks([SM_PAIR_SLEEP, SM_PAIR_UNPINNED], [
+        SM_PAIR_SAW_MOVE_TIMER, SM_PAIR_SAW_MOVE_HEAD, SM_PAIR_SAW_MOVE_CLAIM, SM_PAIR_SAW_REPARK_MOVED, SM_PAIR_SAW_NOTIFY_MOVED,
+    ])
+}
+
+test "every order with a timed address wait first keeps one owner, pins and descriptors" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    sm_pair_walks([SM_PAIR_TIMED], [
+        SM_PAIR_SAW_MOVE_TIMER, SM_PAIR_SAW_MOVE_HEAD, SM_PAIR_SAW_MOVE_CLAIM, SM_PAIR_SAW_LOST_NOTIFY, SM_PAIR_SAW_LOST_OWNER, SM_PAIR_SAW_LOST_IDLE, SM_PAIR_SAW_REPARK_MOVED, SM_PAIR_SAW_NOTIFY_MOVED, SM_PAIR_HID_HEAD,
+    ])
+}
+
+test "every order with an untimed address wait first keeps one owner, pins and descriptors" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    sm_pair_walks([SM_PAIR_UNTIMED], [
+        SM_PAIR_SAW_MOVE_HEAD, SM_PAIR_SAW_LOST_NOTIFY, SM_PAIR_SAW_LOST_OWNER, SM_PAIR_SAW_LOST_IDLE, SM_PAIR_HID_HEAD,
+    ])
+}
+
+test "every order with a descriptor wait first keeps one owner, pins and descriptors" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    sm_pair_walks([SM_PAIR_EPOLL, SM_PAIR_WATCH], [
+        SM_PAIR_SAW_MOVE_HEAD, SM_PAIR_HID_FD_TIMER,
+    ])
+}
+
+test "every order with a pinned task first keeps one owner, pins and descriptors" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    sm_pair_walks([SM_PAIR_PIN_SLEEP, SM_PAIR_PIN_TIMED, SM_PAIR_PIN_UNTIMED], [
+        SM_PAIR_SAW_MOVE_HEAD, SM_PAIR_HID_PINNED_TIMER, SM_PAIR_HID_HEAD,
+    ])
+}
+
+/// Plays a named order, then the finish. Returns the rule it broke, or "".
+priv fn sm_pair_play(mut r: SmPair, order: Vec<str>) -> str {
+    for step in order {
+        let enabled = false
+        for s in sm_pair_steps(r) { if s == step { enabled = true } }
+        if !enabled { return "step ${step} is not enabled after ${r.trace}" }
+        let broke = sm_pair_do(mut r, step)
+        if broke != "" { return broke }
+    }
+    sm_pair_finish(mut r)
+}
+
+test "a pinned or notified first wait hides a due one from a sibling, until the owner gets a turn" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let carriers = sm_pair_carriers()
+    defer sm_pair_drop_carriers(carriers)
+    let fds = sm_pair_fds(3)
+    defer { for fd in fds { sm_pair_close(fd) } }
+    // A limit of the experiment's policy, kept in view: it promises only the first.
+    let r = sm_pair_new(carriers, [SM_PAIR_PIN_SLEEP, SM_PAIR_SLEEP], [true, true], fds)
+    r.episodes = 1
+    std.test.assert_eq("pinned", sm_pair_play(mut r, ["K1", "W", "T", "T"]), "")
+    assert r.saw[SM_PAIR_HID_PINNED_TIMER] == 1
+    sm_pair_free(r)
+    let d = sm_pair_new(carriers, [SM_PAIR_EPOLL, SM_PAIR_SLEEP], [true, true], fds)
+    d.episodes = 1
+    std.test.assert_eq("descriptor", sm_pair_play(mut d, ["K1", "W", "T", "T"]), "")
+    assert d.saw[SM_PAIR_HID_FD_TIMER] == 1
+    sm_pair_free(d)
+    // The notified wait is movable, but sits behind a pinned ready task.
+    let q = sm_pair_new(carriers, [SM_PAIR_TIMED, SM_PAIR_PIN_UNTIMED, SM_PAIR_SLEEP], [true, true, true], fds)
+    q.episodes = 1
+    std.test.assert_eq("claimed", sm_pair_play(mut q, ["K2", "W", "N1", "N0", "T", "T", "T"]), "")
+    assert q.saw[SM_PAIR_HID_CLAIMED_TIMER] == 1
+    sm_pair_free(q)
+}
+
+test "longer seeded runs of a busy owner and one idle sibling keep the same rules" (seed: u64, mut t: std.Tape) {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let carriers = sm_pair_carriers()
+    defer sm_pair_drop_carriers(carriers)
+    let fds = sm_pair_fds(3)
+    defer { for fd in fds { sm_pair_close(fd) } }
+    for _ in 0..64 {
+        let kinds: Vec<u64> = [t.pick(SM_PAIR_KINDS) for _ in 0..3]
+        let stores: Vec<bool> = [t.pick(2) == 0 for _ in 0..3]
+        let r = sm_pair_new(carriers, kinds, stores, fds)
+        r.scans = 4
+        r.episodes = 3
+        let broke = sm_pair_check(r)
+        while broke == "" {
+            let steps = sm_pair_steps(r)
+            if steps.is_empty() { break }
+            broke = sm_pair_do(mut r, steps[t.pick(steps.len())].clone())
+        }
+        if broke == "" { broke = sm_pair_finish(mut r) }
+        std.test.assert_eq("seed ${seed} broke [${broke}] after ${r.trace}, kinds ${kinds[0]} ${kinds[1]} ${kinds[2]}", broke, "")
+        sm_pair_free(r)
+    }
+}
