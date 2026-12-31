@@ -232,6 +232,20 @@ priv fn sm_wait_events(c: u64, left: Option<u64>) -> bool {
     true
 }
 
+/// Takes a fired wait off the queue's descriptors and timers and queues its task.
+/// Running it here could hand the queue to another thread in the middle of the scan.
+@overflow(wrap)
+priv fn sm_hold(c: u64, t: u64) {
+    sm_detach(c, t)
+    rt_store_u64(t, T_NEXT, 0)
+    mutex_lock_raw(c + C_LOCK)
+    let tail = rt_load_u64(c, C_READY + Q_TAIL)
+    if tail == 0 { rt_store_u64(c, C_READY, t) } else { rt_store_u64(tail, T_NEXT, t) }
+    rt_store_u64(c, C_READY + Q_TAIL, t)
+    rt_store_u64(c, C_NREADY, rt_load_u64(c, C_NREADY) + 1)
+    mutex_unlock_raw(c + C_LOCK)
+}
+
 /// Resumes the tasks named by the first `got` events of the carrier's buffer.
 @overflow(wrap)
 priv fn sm_deliver(c: u64, got: i64) {
@@ -247,7 +261,7 @@ priv fn sm_deliver(c: u64, got: i64) {
             continue
         }
         let t = rt_load_u64(sm_slot(c, fd), 0)
-        if t != 0 { sm_wake(c, t) }
+        if t != 0 { sm_hold(c, t) }
     }
 }
 
@@ -329,7 +343,7 @@ priv fn sm_poll_carrier(c: u64, due: u64) {
         let fired = if ready < 0 {
             (provide { SmSys } { SmSys.poll(fds + at, count, 0) }) != 0
         } else { sm_any_event(fds, at, count) }
-        if fired { sm_wake(c, t) }
+        if fired { sm_hold(c, t) }
         at += count * 8
         t = next
     }

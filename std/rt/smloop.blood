@@ -25,7 +25,14 @@ priv const SM_TURN: u64 = 8u64;
 priv const SM_IO_JOB: u64 = 16u64
 priv const SM_JOBS: u64 = 24u64
 priv const SM_QUEUED: u64 = 32u64
-priv const SM_FIRST_LINE: u64 = 40u64
+// EXPERIMENT (thread reservation), not for adoption.
+/// Lock of the two lists below.
+priv const SM_POOL_LOCK: u64 = 40u64
+/// Threads with no queue to run, linked by M_NEXT.
+priv const SM_SPARES: u64 = 48u64
+/// Private queues no reserved task is using, linked by C_NEXT.
+priv const SM_PRIVATES: u64 = 56u64
+priv const SM_FIRST_LINE: u64 = 64u64
 priv const SM_FIRST_CARRIER: u64 = SM_FIRST_LINE + SM_LINES * SM_LINE_BYTES
 // carrier
 priv const C_STRIDE: u64 = 256u64;
@@ -38,6 +45,12 @@ priv const C_RUNNING: u64 = 176u64
 priv const C_UNTIL: u64 = 184u64
 /// Length of the ready queue.
 priv const C_NREADY: u64 = 192u64
+priv const C_NEXT: u64 = 200u64
+// a spare thread's record
+priv const M_WORD: u64 = 0u64
+priv const M_CARRIER: u64 = 8u64
+priv const M_NEXT: u64 = 16u64
+priv const M_BYTES: u64 = 24u64
 /// Print one line per takeover. A trace build turns this on.
 priv const SM_TRACE: bool = false
 priv const C_WATCH: u64 = 0u64
@@ -100,7 +113,9 @@ priv const T_EPOLL: u64 = 256
 /// How many [[std.tasks.pinned]] bodies the task is inside. Only the task
 /// writes it, while it runs; a sibling reads it once the task is parked.
 priv const T_PIN: u64 = 264
-priv const T_BYTES: u64 = 272
+/// The private queue of the thread reserved for this task, 0 when it has none.
+priv const T_HOME: u64 = 272
+priv const T_BYTES: u64 = 280
 
 priv shareable extern service SmSys {
     fn create(mut tid: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
@@ -528,8 +543,10 @@ priv fn sm_switch(t: u64) {
     sm_swap_tls(t, T_EXPORT_DEPTH, std.sync.TLS_EXPORT_DEPTH)
 }
 
+/// One slice of the task on this thread. True when it parked: its wait is then
+/// not published yet and C_RUNNING still names it.
 @overflow(wrap)
-priv fn sm_run(c: u64, t: u64) {
+priv fn sm_resume(c: u64, t: u64) -> bool {
     let handle = rt_load_u64(t, T_HANDLE)
     rt_store_u64(t, T_CARRIER, c)
     sm_set_running(c, t)
@@ -557,8 +574,12 @@ priv fn sm_run(c: u64, t: u64) {
         rt_free(rt_load_u64(t, T_ENV))
         rt_free(t)
         sm_set_running(c, 0)
-        return
+        return false
     }
+    true
+}
+
+priv fn sm_publish(c: u64, t: u64) {
     if rt_load_u64(t, T_NFDS) != 0 && !sm_arm(c, t) { sm_watch(c, t) }
     mutex_lock_raw(c + C_LOCK)
     if sm_due(t) != 0 { sm_heap_add(c, t) }
@@ -566,7 +587,18 @@ priv fn sm_run(c: u64, t: u64) {
     mutex_unlock_raw(c + C_LOCK)
 }
 
-priv fn sm_wake(c: u64, t: u64) {
+/// True when this thread no longer runs the queue `c`: the caller must not touch it again.
+priv fn sm_run(c: u64, t: u64) -> bool {
+    if !sm_resume(c, t) { return false }
+    if rt_load_u64(t, T_PIN) == 0 {
+        sm_publish(c, t)
+        return false
+    }
+    sm_reserved(c, t)
+    true
+}
+
+priv fn sm_detach(c: u64, t: u64) {
     mutex_lock_raw(c + C_LOCK)
     if rt_load_u64(t, T_HEAP) != 0 { sm_heap_remove(c, t) }
     mutex_unlock_raw(c + C_LOCK)
@@ -574,7 +606,202 @@ priv fn sm_wake(c: u64, t: u64) {
     if rt_load_u64(t, T_NFDS) != 0 { sm_unwatch(c, t) }
     rt_store_u64(t, T_DUE, 0)
     rt_store_u64(t, T_WORD, 0)
+}
+
+priv fn sm_wake(c: u64, t: u64) -> bool {
+    let home = rt_load_u64(t, T_HOME)
+    if home != 0 && home != c {
+        // Notified before its own thread took it: pass it on, unopened.
+        sm_enqueue(home, t, C_READY)
+        return false
+    }
+    sm_detach(c, t)
     sm_run(c, t)
+}
+
+// --- thread reservation (experiment) ---
+
+/// A pinned task parked: hand the queue `c` to another thread, and serve only
+/// this task from a private queue until it ends or parks unpinned.
+@overflow(wrap)
+priv fn sm_reserved(c: u64, t: u64) {
+    let p = sm_private()
+    rt_store_u64(t, T_HOME, p)
+    rt_store_u64(t, T_CARRIER, p)
+    sm_set_running(c, 0)
+    rt_store_u64(c, C_EXPIRING, 0)
+    sm_give(c)
+    loop {
+        sm_publish(p, t)
+        let expired = sm_await(p)
+        if rt_load_u64(t, T_PIN) == 0 {
+            // No longer pinned: back to the queue it came from.
+            rt_store_u64(t, T_HOME, 0)
+            rt_store_u64(t, T_CARRIER, c)
+            sm_enqueue(c, t, C_READY)
+            break
+        }
+        rt_store_u64(p, C_EXPIRING, expired)
+        let parked = sm_resume(p, t)
+        rt_store_u64(p, C_EXPIRING, 0)
+        if !parked { break }
+    }
+    let state = sm_state()
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    rt_store_u64(p, C_NEXT, rt_load_u64(state, SM_PRIVATES))
+    rt_store_u64(state, SM_PRIVATES, p)
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+}
+
+/// Waits until the private queue's one task may resume; 1 when its deadline woke it.
+@overflow(wrap)
+priv fn sm_await(p: u64) -> u64 {
+    loop {
+        if atomic_load_at<u64>(p + C_NREADY, .Acquire) == 0 {
+            let due = if rt_load_u64(p, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(p, C_TIMERS), 0) } else { 0u64 }
+            sm_poll_carrier(p, due)
+        }
+        let t = sm_take(p, C_READY)
+        if t != 0 {
+            sm_detach(p, t)
+            return 0
+        }
+        if rt_load_u64(p, C_NTIMERS) != 0 && sm_timer_due(rt_load_u64(p, C_TIMERS), 0) <= std.rt.monotonic_ns() {
+            let due = sm_timer_task(rt_load_u64(p, C_TIMERS), 0)
+            mutex_lock_raw(p + C_LOCK)
+            sm_heap_remove(p, due)
+            mutex_unlock_raw(p + C_LOCK)
+            if sm_expire(due) {
+                sm_detach(p, due)
+                return 1
+            }
+        }
+    }
+    0
+}
+
+/// Opens a queue's wake descriptor and epoll set.
+@overflow(wrap)
+priv fn sm_open(c: u64) {
+    provide { SmSys } {
+        let wake = SmSys.eventfd(0u32, 0o2004000i32)
+        if wake < 0i32 { sm_fail(7u64) }
+        rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
+        let ep = SmSys.epoll_create1(std.os.EPOLL_CLOEXEC)
+        if ep < 0i32 { sm_fail(8u64) }
+        rt_store_u64(c, C_EPOLL, ep.to_u32().to_u64())
+        rt_store_u64(c, C_EVENTS, sm_zeroed(SM_EVENTS * std.mem.size_of<std.os.EpollEntry>()))
+    }
+    if !sm_add_eventfd(c, rt_load_u64(c, C_WAKE)) { sm_fail(9u64) }
+}
+
+@overflow(wrap)
+priv fn sm_private() -> u64 {
+    let state = sm_state()
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    let p = rt_load_u64(state, SM_PRIVATES)
+    if p != 0 { rt_store_u64(state, SM_PRIVATES, rt_load_u64(p, C_NEXT)) }
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+    if p != 0 { return p }
+    let fresh = sm_zeroed(C_STRIDE)
+    sm_open(fresh)
+    fresh
+}
+
+priv fn sm_start(c: u64) {
+    let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
+    provide { SmSys } {
+        let tid: u64 = 0u64
+        if SmSys.create(mut tid, 0u64, entry, c) != 0i32 { sm_fail(10u64) }
+    }
+}
+
+/// Another thread runs `c` from here on: a spare one, or a new one.
+@overflow(wrap)
+priv fn sm_give(c: u64) {
+    let state = sm_state()
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    let m = rt_load_u64(state, SM_SPARES)
+    if m != 0 { rt_store_u64(state, SM_SPARES, rt_load_u64(m, M_NEXT)) }
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+    if m == 0 {
+        sm_start(c)
+        return
+    }
+    rt_store_u64(m, M_CARRIER, c)
+    atomic_store_at<u32>(m + M_WORD, 1, .Release)
+    std.rt.wake_one_u32_raw(m + M_WORD)
+}
+
+/// Sleeps as a spare until given a queue.
+@overflow(wrap)
+priv fn sm_idle(m: u64) -> u64 {
+    let state = sm_state()
+    atomic_store_at<u32>(m + M_WORD, 0, .Release)
+    mutex_lock_raw(state + SM_POOL_LOCK)
+    rt_store_u64(m, M_NEXT, rt_load_u64(state, SM_SPARES))
+    rt_store_u64(state, SM_SPARES, m)
+    mutex_unlock_raw(state + SM_POOL_LOCK)
+    while atomic_load_at<u32>(m + M_WORD, .Acquire) == 0 { std.rt.park_u32_raw(m + M_WORD, 0) }
+    rt_load_u64(m, M_CARRIER)
+}
+
+/// One turn of the queue `c`. False once this thread has handed `c` over.
+@overflow(wrap)
+priv fn sm_turn(c: u64) -> bool {
+    let state = sm_state()
+    let due = sm_next_look(c)
+    sm_poll_carrier(c, due)
+    atomic_store_at<u64>(c + C_UNTIL, 0, .SeqCst)
+    let now = std.rt.monotonic_ns()
+    rt_store_u64(c, C_EXPIRING, 1)
+    loop {
+        mutex_lock_raw(c + C_LOCK)
+        if rt_load_u64(c, C_NTIMERS) == 0 || sm_timer_due(rt_load_u64(c, C_TIMERS), 0) > now {
+            mutex_unlock_raw(c + C_LOCK)
+            break
+        }
+        let t = sm_timer_task(rt_load_u64(c, C_TIMERS), 0)
+        sm_heap_remove(c, t)
+        mutex_unlock_raw(c + C_LOCK)
+        if sm_expire(t) {
+            rt_store_u64(c, C_EXPIRING, 1)
+            if sm_wake(c, t) { return false }
+        }
+    }
+    rt_store_u64(c, C_EXPIRING, 0)
+    // As many as were queued on entry. A sibling may take some of them.
+    let ready = atomic_load_at<u64>(c + C_NREADY, .Acquire)
+    for _ in 0..ready {
+        let t = sm_take(c, C_READY)
+        if t == 0 { break }
+        if sm_wake(c, t) { return false }
+    }
+    // At most one from each sibling per turn.
+    let n = rt_load_u64(state, SM_CARRIERS)
+    for i in 0..n {
+        let v = state + SM_FIRST_CARRIER + i * C_STRIDE
+        if v == c { continue }
+        let at = std.rt.monotonic_ns()
+        let t = sm_take_over(v, at)
+        if t == 0 { continue }
+        if SM_TRACE { sm_line("takeover by carrier ", (c - state - SM_FIRST_CARRIER) / C_STRIDE) }
+        // A timed wait learns from this that its deadline, not a notify, woke it.
+        let expired = rt_load_u64(t, T_DUE) != 0 && rt_load_u64(t, T_DUE) <= at
+        rt_store_u64(c, C_EXPIRING, if expired { 1u64 } else { 0u64 })
+        if sm_wake(c, t) { return false }
+        rt_store_u64(c, C_EXPIRING, 0)
+    }
+    // Admit a snapshot of the backlog per turn. Polling the entire
+    // watch list once per arrival starves new clients under load.
+    // A stream of new forks cannot extend the turn indefinitely.
+    let queued = atomic_load_at<u64>(state + SM_QUEUED, .Acquire)
+    for _ in 0..queued {
+        let job = sm_steal(state, c)
+        if job == 0 { break }
+        if sm_run(c, job) { return false }
+    }
+    true
 }
 
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
@@ -583,55 +810,10 @@ pub fn sm_carrier(c: u64) -> u64 {
     if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
-    while c != 0u64 { // a carrier has no end
-        let due = sm_next_look(c)
-        sm_poll_carrier(c, due)
-        atomic_store_at<u64>(c + C_UNTIL, 0, .SeqCst)
-        let now = std.rt.monotonic_ns()
-        rt_store_u64(c, C_EXPIRING, 1)
-        loop {
-            mutex_lock_raw(c + C_LOCK)
-            if rt_load_u64(c, C_NTIMERS) == 0 || sm_timer_due(rt_load_u64(c, C_TIMERS), 0) > now {
-                mutex_unlock_raw(c + C_LOCK)
-                break
-            }
-            let t = sm_timer_task(rt_load_u64(c, C_TIMERS), 0)
-            sm_heap_remove(c, t)
-            mutex_unlock_raw(c + C_LOCK)
-            if sm_expire(t) { sm_wake(c, t) }
-        }
-        rt_store_u64(c, C_EXPIRING, 0)
-        // As many as were queued on entry. A sibling may take some of them.
-        let ready = atomic_load_at<u64>(c + C_NREADY, .Acquire)
-        for _ in 0..ready {
-            let t = sm_take(c, C_READY)
-            if t == 0 { break }
-            sm_wake(c, t)
-        }
-        // At most one from each sibling per turn.
-        let n = rt_load_u64(state, SM_CARRIERS)
-        for i in 0..n {
-            let v = state + SM_FIRST_CARRIER + i * C_STRIDE
-            if v == c { continue }
-            let at = std.rt.monotonic_ns()
-            let t = sm_take_over(v, at)
-            if t == 0 { continue }
-            if SM_TRACE { sm_line("takeover by carrier ", (c - state - SM_FIRST_CARRIER) / C_STRIDE) }
-            // A timed wait learns from this that its deadline, not a notify, woke it.
-            let expired = rt_load_u64(t, T_DUE) != 0 && rt_load_u64(t, T_DUE) <= at
-            rt_store_u64(c, C_EXPIRING, if expired { 1u64 } else { 0u64 })
-            sm_wake(c, t)
-            rt_store_u64(c, C_EXPIRING, 0)
-        }
-        // Admit a snapshot of the backlog per turn. Polling the entire
-        // watch list once per arrival starves new clients under load.
-        // A stream of new forks cannot extend the turn indefinitely.
-        let queued = atomic_load_at<u64>(state + SM_QUEUED, .Acquire)
-        for _ in 0..queued {
-            let job = sm_steal(state, c)
-            if job == 0 { break }
-            sm_run(c, job)
-        }
+    let me = sm_zeroed(M_BYTES)
+    let queue = c
+    while queue != 0u64 { // a thread has no end
+        if !sm_turn(queue) { queue = sm_idle(me) }
     }
     0u64
 }
@@ -676,24 +858,12 @@ priv fn sm_boot(state: u64) -> u64 {
         rt_store_u64(state, SM_JOBS, jobs.to_u32().to_u64())
         for i: u64 in 0u64..n {
             let c = state + SM_FIRST_CARRIER + i * C_STRIDE
-            let wake = SmSys.eventfd(0u32, 0o2004000i32)
-            if wake < 0i32 { sm_fail(7u64) }
-            rt_store_u64(c, C_WAKE, wake.to_u32().to_u64())
-            let ep = SmSys.epoll_create1(std.os.EPOLL_CLOEXEC)
-            if ep < 0i32 { sm_fail(8u64) }
-            rt_store_u64(c, C_EPOLL, ep.to_u32().to_u64())
-            rt_store_u64(c, C_EVENTS, sm_zeroed(SM_EVENTS * std.mem.size_of<std.os.EpollEntry>()))
-            if !sm_add_eventfd(c, rt_load_u64(c, C_WAKE)) || !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
+            sm_open(c)
+            if !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
         }
     }
-    let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
     rt_latch_slow_free()
-    provide { SmSys } {
-        for i: u64 in 0u64..n {
-            let tid: u64 = 0u64
-            if SmSys.create(mut tid, 0u64, entry, state + SM_FIRST_CARRIER + i * C_STRIDE) != 0i32 { sm_fail(10u64) }
-        }
-    }
+    for i: u64 in 0u64..n { sm_start(state + SM_FIRST_CARRIER + i * C_STRIDE) }
     let (job, _, _) = rt_job_parts_fn({ => sm_io_job() })
     atomic_store_at<u64>(slot, job, .Release)
     job

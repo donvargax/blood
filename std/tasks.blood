@@ -55,6 +55,9 @@ priv fn task_tid() -> u64 {
 /// Runs `body` with the calling task kept on its current thread, for foreign
 /// state that belongs to a thread. Nests. Released when `body` returns or
 /// fails. Tasks forked inside are not pinned.
+///
+/// While the task waits, its thread runs nothing else and another thread
+/// takes over the rest of that thread's queue.
 pub fn pinned<R: ?Discard>(body: () -> R from { body } fails E) -> R fails E {
     std.rt.sm_pin()
     defer std.rt.sm_unpin()
