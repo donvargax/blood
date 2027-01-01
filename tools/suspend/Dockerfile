@@ -30,8 +30,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && mkdir /
 FROM stock AS build
 WORKDIR /src
 COPY . .
+# Stock Blood rejects std's own definitions of the two pthread mutex calls (std/rt/smlock.blood);
+# this tree's compiler accepts them. So stock first builds that compiler from a temporary copy with
+# every pthread_ export annotation in that file removed (the function bodies stay).
+RUN cp -R /src /tmp/boot-src && sed -i '/^@c_fn("pthread_/d' /tmp/boot-src/std/rt/smlock.blood && \
+    mkdir /tmp/boot && cp -R /opt/stock/share /tmp/boot/share && \
+    cd /tmp/boot-src && BLOOD_CACHE_DIR=/tmp/cache-boot /opt/stock/blood --db /tmp/db-boot build -o /tmp/boot/blood && \
+    rm -rf /tmp/boot-src /tmp/cache-boot /tmp/db-boot
 RUN out=/opt/blood-suspend && mkdir -p $out/src && \
-    BLOOD_CACHE_DIR=/tmp/cache /opt/stock/blood --db /tmp/db build -o $out/blood && \
+    BLOOD_CACHE_DIR=/tmp/cache /tmp/boot/blood --db /tmp/db build -o $out/blood && \
     cp -R /opt/stock/share $out/share && \
     BLOOD_CACHE_DIR=/tmp/cache-std $out/blood build --std-store $out/std-store && \
     cp -R std pkg package.blood $out/src/ && \

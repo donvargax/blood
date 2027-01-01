@@ -103,7 +103,10 @@ priv fn scratch() -> str needs { std.sys.Process } fails { std.sys.IoError, Fail
 
 // ---------------------------------------------------------------- setup
 
-/// Build this tree's compiler and std store from the stock release in build/stock.
+/// Build this tree's compiler and std store from the stock release in build/stock. Stock rejects
+/// std's own definitions of the two pthread mutex calls (std/rt/smlock.blood), so it first builds a
+/// compiler that accepts them, from a temporary copy of the tree with every pthread_ export
+/// annotation in that file removed (the function bodies stay).
 priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
     let b = "$here/build"
@@ -115,7 +118,14 @@ priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std
     }
     std.sys.Fs.make_dir_all("$b/fork")?
     let tmp = scratch()?
-    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$b/stock/blood", "--db", "$tmp/db", "build", "-o", "$b/fork/blood"], here)?
+    std.sys.Fs.make_dir_all("$tmp/boot-src")?
+    std.sys.Fs.make_dir_all("$tmp/boot")?
+    must(["tar", "--exclude=./build", "--exclude=./.git", "-cf", "$tmp/tree.tar", "."], here)?
+    must(["tar", "-xf", "$tmp/tree.tar", "-C", "$tmp/boot-src"], here)?
+    must(["sed", "-i", "/^@c_fn(\"pthread_/d", "$tmp/boot-src/std/rt/smlock.blood"], here)?
+    must(["cp", "-r", "$b/stock/share", "$tmp/boot/share"], here)?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache-boot", "$b/stock/blood", "--db", "$tmp/db-boot", "build", "-o", "$tmp/boot/blood"], "$tmp/boot-src")?
+    must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$tmp/boot/blood", "--db", "$tmp/db", "build", "-o", "$b/fork/blood"], here)?
     must(["cp", "-r", "$b/stock/share", "$b/fork/share"], here)?
     must(["env", "BLOOD_CACHE_DIR=$tmp/cache-std", "$b/fork/blood", "build", "--std-store", "$b/fork/std-store"], here)?
     must(["rm", "-rf", tmp.clone()], here)?

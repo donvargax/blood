@@ -79,6 +79,11 @@ every one of 10,000 demo clients pinned it served 9,624 of them at 19,226 reques
   loaded with `dlopen` were not tried.
 - **Cost.** Every contended recursive lock by a task goes through one loan lock and list, not tried
   beyond 8 tasks, and the threads, memory and speed above.
+- **A clean build compiles the compiler twice.** Stock rejects the `pthread_mutex_lock` and
+  `pthread_mutex_unlock` exports, so it builds a bootstrap compiler first, from a temporary copy of
+  the tree. In the copy every `pthread_` export annotation in `std/rt/smlock.blood` is removed, not
+  only those two, and the function bodies stay. The sources are not changed. This adds an estimated
+  ten minutes to each clean build.
 - **Per-thread state of C libraries** can change across a wait unless the task holds a counted lock or
   runs in `std.tasks.pinned`.
 

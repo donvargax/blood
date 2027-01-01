@@ -74,7 +74,9 @@ mkdir -p build
 sh tools/install/install.sh --version 0.0.28 --root "$PWD/build/stock-root" --no-default
 ln -s stock-root/toolchains/v0.0.28 build/stock
 
-# the tool, then the compiler and its std store
+# the tool, then the compiler and its std store. The compiler is built twice: stock rejects std's
+# own pthread mutex exports, so it first builds one that accepts them, from a temporary copy with
+# every pthread_ export annotation in std/rt/smlock.blood removed
 (cd tools/suspend && ../../build/stock/blood build --release suspend.main -o ../../build/suspend)
 ./build/suspend setup
 
