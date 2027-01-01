@@ -43,7 +43,25 @@ priv fn cell_swap(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @in
 priv fn cell_or(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @intrinsic("atomic_fetch_or");
 priv fn cell_cas(c: ScopeCell, expect: u64, want: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) = @intrinsic("atomic_compare_exchange");
 /// This thread's id (the VM: the running fiber's), unique while it runs.
-priv fn task_tid() -> u64 = @intrinsic("current_tid");
+priv fn task_os_tid() -> u64 = @intrinsic("current_tid");
+// A scope opened in a task belongs to the task, which may resume on another
+// thread.
+priv fn task_tid() -> u64 {
+    let t = std.rt.tls_get(std.rt.TLS_SM_TASK)
+    if t == 0 { task_os_tid() } else { t | 0x8000_0000_0000_0000u64 }
+}
+
+/// Runs `body` with the calling task kept on its current thread, for foreign
+/// state that belongs to a thread. Nests. Released when `body` returns or
+/// fails. Tasks forked inside are not pinned.
+///
+/// While the task waits, its thread runs nothing else and another thread
+/// runs the rest of that thread's queue.
+pub fn pinned<R: ?Discard>(body: () -> R from { body } fails E) -> R fails E {
+    std.rt.sm_pin()
+    defer std.rt.sm_unpin()
+    body()?
+}
 
 /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
 /// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted on

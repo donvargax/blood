@@ -198,6 +198,8 @@ pub fn is_reserved_global_sym(raw: str) -> bool {
             || raw.starts_with("@.blame_") || raw.starts_with("@.arg_") || raw.starts_with("@.fail_head")
     }
     if (b1 == 101 && raw == "@environ") || (b1 == 109 && raw == "@main") || (b1 == 108 && raw.starts_with("@llvm.")) { return true }
+    // std defines these two (std/rt/smlock.blood).
+    if raw == "@pthread_mutex_lock" || raw == "@pthread_mutex_unlock" { return false }
     c_rt_first_byte_ok(b1) && is_c_runtime_sym(raw[1..raw.len()])
 }
 

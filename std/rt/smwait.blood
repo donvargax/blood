@@ -109,10 +109,32 @@ priv fn sm_wait_join(live: u64, cell: u64, cap: u64) {
             mutex_unlock_raw(line)
             return
         }
+        // Read by [[sm_joiner]] under the line lock.
+        rt_store_u64(t, T_JOIN_LIVE, live)
+        rt_store_u64(t, T_JOIN_CELL, cell)
         sm_link(line, t, live)
         mutex_unlock_raw(line)
         sm_suspend()
+        mutex_lock_raw(line)
+        rt_store_u64(t, T_JOIN_LIVE, 0)
+        mutex_unlock_raw(line)
     }
+}
+
+/// The task parked joining `t`, or 0.
+@overflow(wrap)
+priv fn sm_joiner(state: u64, t: u64) -> u64 {
+    let live = rt_load_u64(t, T_LIVE)
+    let cell = rt_load_u64(t, T_CELL)
+    let line = sm_line_for(state, live)
+    sm_grab(line)
+    let w = rt_load_u64(line, L_HEAD)
+    while w != 0 && !(rt_load_u64(w, T_WORD) == live && rt_load_u64(w, T_JOIN_LIVE) == live
+        && (rt_load_u64(w, T_JOIN_CELL) == 0 || rt_load_u64(w, T_JOIN_CELL) == cell)) {
+        w = rt_load_u64(w, T_NEXT)
+    }
+    mutex_unlock_raw(line)
+    w
 }
 
 /// Park the current carrier task, or a host's pending call, on the native wait

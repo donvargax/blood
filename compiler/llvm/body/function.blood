@@ -792,7 +792,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     push_coerced_merge_epilogue(mut e.out, mut run.state, cm)
     push_return_epilogue(mut e.out, mut run.state, run.ctx, m, mut e.memo, ret)?
-    if run.ctx.pause_defs.len() != 0 { task_emit_exit(mut e.out, run.state, run.ctx.abi.ret) }
+    if run.ctx.pause_defs.len() != 0 { task_emit_exit(mut e.out, mut run.state, run.ctx.abi.ret) }
 }
 
 priv fn place_step_pure(place: BirPlace, slots: Vec<BirSlot>) -> bool {

@@ -91,7 +91,7 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
         rt_store_u64(result, SM_BLOCK_ARGS + i * 8, tls_get(TLS_SM_ARGS + i * 8))
     }
     if op == SM_IO_BLOCK {
-        if !sm_submit(live, (code, live + 8, 8)) { return -1 }
+        sm_stay((code, live + 8, 8))
     } else {
         // fstat can itself block. Classify the file on a worker and perform
         // the original call there when no descriptor wait is needed.
@@ -104,7 +104,7 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
                 rt_store_u64(live, 8, line)
             }
         })
-        if !sm_submit(live, first) { return -1 }
+        sm_stay(first)
         let line = rt_load_u64(live, 8)
         if line != result {
             let t = tls_get(TLS_SM_TASK)
@@ -120,6 +120,21 @@ priv fn sm_block(code: u64, op: u64) -> i64 {
     if value < 0 { sm_set_errno(rt_load_u64(result, SM_BLOCK_ERRNO).to_u32()) }
     let _ = std.u64.black_box(live)
     value
+}
+
+/// Runs a blocking job on the task's own thread. If the stuck-thread monitor
+/// gave the queue to another thread meanwhile, this task parks and resumes
+/// there, so that this thread stops running tasks.
+@overflow(wrap)
+priv fn sm_stay(job: (u64, u64, u64)) {
+    let t = tls_get(TLS_SM_TASK)
+    provide { JobSys } { JobSys.run(job.0, job.1) }
+    // A pinned task stays; its thread takes a private queue when it next parks.
+    if sm_lost(t) && !sm_pinned(t) {
+        let _ = sm_count(sm_state(), SM_LOST_N, 1)
+        rt_store_u64(t, T_LOST, 1)
+        sm_suspend()
+    }
 }
 
 priv fn sm_submit(live: u64, job: (u64, u64, u64)) -> bool {

@@ -88,9 +88,22 @@ priv fn task_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) {
     inst_push(mut out, fe, "  %task_tls = $tls")
     inst_push(mut out, fe, "  %task_mem = call ptr $TASK_FRAME_TAKE(ptr %task_tls, i64 %task_size, i64 %task_align)")
     inst_push(mut out, fe, "  %task_handle = call ptr @llvm.coro.begin(token %task_id, ptr %task_mem)")
-    inst_push(mut out, fe, "  %task_state = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_STATE_OFF")
-    inst_push(mut out, fe, "  %task_top = getelementptr inbounds i8, ptr %task_tls, i64 $CONT_TLS_END_OFF")
-    inst_push(mut out, fe, "  %task_result = getelementptr inbounds i8, ptr %task_tls, i64 ${std.rt.TLS_CONT_RESULT}")
+    // A task may resume on another thread, so no
+    // thread-local address is kept. Each use asks again through a function
+    // LLVM cannot merge across a suspend.
+    let body = "define internal ptr $TASK_TLS_NOW() noinline {\n  call void asm sideeffect \"\", \"~{memory}\"()\n"
+    body.push("  %tls = $tls\n  ret ptr %tls\n}\n")
+    cont_push_decl_once(mut fe, text_def_row(TASK_TLS_NOW, move body, true))
+}
+
+priv const TASK_TLS_NOW: str = "@__blood_task_tls_now"
+
+/// The address of runtime word `off` of the thread running the task now.
+priv fn task_addr(mut out: str, mut fe: FnEmitter, off: u64) -> str {
+    let n = fresh_tmp(mut fe)
+    inst_push(mut out, fe, "  %now_$n = call ptr $TASK_TLS_NOW()")
+    inst_push(mut out, fe, "  %at_$n = getelementptr inbounds i8, ptr %now_$n, i64 $off")
+    "%at_$n"
 }
 
 /// A normal call returns through the existing fastcc ABI. A parking call publishes
@@ -112,16 +125,19 @@ priv fn task_emit_after_call(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirMod
 }
 
 priv fn task_emit_site(mut out: str, mut fe: FnEmitter, n: u64, ty: str, value: str, result: str) {
-    inst_push(mut out, fe, "  %wait_state_$n = load i64, ptr %task_state, align 8")
+    let state = task_addr(mut out, mut fe, CONT_TLS_STATE_OFF)
+    inst_push(mut out, fe, "  %wait_state_$n = load i64, ptr $state, align 8")
     inst_push(mut out, fe, "  %pending_$n = icmp eq i64 %wait_state_$n, $CONT_STATE_PARKING_IR")
     inst_push(mut out, fe, "  br i1 %pending_$n, label %wait_$n, label %sync_$n")
     push_ir_label_id(mut out, "sync_", n)
     push_ir_br(mut out, fe, "continue_$n")
     push_ir_label_id(mut out, "wait_", n)
-    inst_push(mut out, fe, "  %child_$n = load ptr, ptr %task_top, align 8")
+    let top = task_addr(mut out, mut fe, CONT_TLS_END_OFF)
+    inst_push(mut out, fe, "  %child_$n = load ptr, ptr $top, align 8")
     push_ir_br(mut out, fe, "park_$n")
     push_ir_label_id(mut out, "park_", n)
-    inst_push(mut out, fe, "  store ptr %task_handle, ptr %task_top, align 8")
+    let parked = task_addr(mut out, mut fe, CONT_TLS_END_OFF)
+    inst_push(mut out, fe, "  store ptr %task_handle, ptr $parked, align 8")
     inst_push(mut out, fe, "  %pause_$n = call i8 @llvm.coro.suspend(token none, i1 false)")
     inst_push(mut out, fe, "  switch i8 %pause_$n, label %task_parked [i8 0, label %resume_$n i8 1, label %task_free]")
     push_ir_label_id(mut out, "resume_", n)
@@ -129,11 +145,15 @@ priv fn task_emit_site(mut out: str, mut fe: FnEmitter, n: u64, ty: str, value: 
     inst_push(mut out, fe, "  br i1 %leaf_$n, label %continue_$n, label %descend_$n")
     push_ir_label_id(mut out, "descend_", n)
     inst_push(mut out, fe, "  call void @llvm.coro.resume(ptr %child_$n)")
-    inst_push(mut out, fe, "  %after_$n = load i64, ptr %task_state, align 8")
+    let after = task_addr(mut out, mut fe, CONT_TLS_STATE_OFF)
+    inst_push(mut out, fe, "  %after_$n = load i64, ptr $after, align 8")
     inst_push(mut out, fe, "  %again_$n = icmp eq i64 %after_$n, $CONT_STATE_PARKING_IR")
     inst_push(mut out, fe, "  br i1 %again_$n, label %park_$n, label %received_$n")
     push_ir_label_id(mut out, "received_", n)
-    if ty != "" { inst_push(mut out, fe, "  %received_value_$n = load $ty, ptr %task_result, align 1") }
+    if ty != "" {
+        let got = task_addr(mut out, mut fe, std.rt.TLS_CONT_RESULT)
+        inst_push(mut out, fe, "  %received_value_$n = load $ty, ptr $got, align 1")
+    }
     push_ir_br(mut out, fe, "continue_$n")
     push_ir_label_id(mut out, "continue_", n)
     if ty == "" { return }
@@ -148,19 +168,26 @@ priv fn task_return_ty(ret: RetAbi) -> str {
     }
 }
 
-priv fn task_emit_return(mut out: str, fe: FnEmitter, ty: str, value: str) {
-    if ty != "" { inst_push(mut out, fe, "  store $ty $value, ptr %task_result, align 1") }
+priv fn task_emit_return(mut out: str, mut fe: FnEmitter, ty: str, value: str) {
+    if ty != "" {
+        let to = task_addr(mut out, mut fe, std.rt.TLS_CONT_RESULT)
+        inst_push(mut out, fe, "  store $ty $value, ptr $to, align 1")
+    }
     push_ir_br(mut out, fe, "task_free")
 }
 
-priv fn task_emit_exit(mut out: str, fe: FnEmitter, ret: RetAbi) {
+priv fn task_emit_exit(mut out: str, mut fe: FnEmitter, ret: RetAbi) {
     let ty = task_return_ty(ret)
     push_ir_label(mut out, "task_free")
-    if ty != "" { inst_push(mut out, fe, "  %task_value = load $ty, ptr %task_result, align 1") }
+    if ty != "" {
+        let from = task_addr(mut out, mut fe, std.rt.TLS_CONT_RESULT)
+        inst_push(mut out, fe, "  %task_value = load $ty, ptr $from, align 1")
+    }
     inst_push(mut out, fe, "  %task_storage = call ptr @llvm.coro.free(token %task_id, ptr %task_handle)")
     inst_push(mut out, fe, "  %task_bytes = call i64 @llvm.coro.size.i64()")
     inst_push(mut out, fe, "  %task_edge = call i64 @llvm.coro.align.i64()")
-    inst_push(mut out, fe, "  call void $TASK_FRAME_GIVE(ptr %task_tls, ptr %task_storage, i64 %task_bytes, i64 %task_edge)")
+    inst_push(mut out, fe, "  %give_tls = call ptr $TASK_TLS_NOW()")
+    inst_push(mut out, fe, "  call void $TASK_FRAME_GIVE(ptr %give_tls, ptr %task_storage, i64 %task_bytes, i64 %task_edge)")
     push_ir_br(mut out, fe, "task_exit")
     push_ir_label(mut out, "task_parked")
     push_ir_br(mut out, fe, "task_exit")

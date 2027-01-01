@@ -62,7 +62,10 @@ pub fn internal_runtime_symbol(name: str) -> bool {
 /// runtime hooks checked separately via `is_internal_export_hook`). Kept separate from
 /// `export_name_ok` so codec and runtime-bridge identifier checks keep their grammar.
 pub fn is_reserved_runtime_export(name: str) -> bool {
-    !is_internal_export_hook(name) && compiler.is_c_runtime_sym(name)
+    // std defines these two lock calls to count the locks a task holds
+    // (std/rt/smlock.blood), so a program that defines them too is not reported here.
+    let lock_hook = name == "pthread_mutex_lock" || name == "pthread_mutex_unlock"
+    !is_internal_export_hook(name) && !lock_hook && compiler.is_c_runtime_sym(name)
 }
 
 /// Whether `name` is a legal non-reserved ASCII C identifier for `@export("...")` / `@c_fn("...")`.

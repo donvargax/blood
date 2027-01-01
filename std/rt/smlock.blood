@@ -1,0 +1,176 @@
+/// Automatic pinning of tasks that hold C locks. The program's pthread mutex
+/// and rwlock calls land here, so the runtime knows which task holds what and
+/// keeps a holder on its thread ([[sm_pinned]]). Each call runs glibc's own
+/// function, the next one of that name in the dynamic linker's order. A child
+/// that needs a recursive mutex its joining parent holds borrows it
+/// ([[sm_borrow]]). Only calls resolved against these symbols are seen: not C11
+/// `mtx_*`, spin locks, `flockfile`, the `clock*` forms, or locks glibc takes
+/// for itself. Linux and glibc only: it reads `pthread_mutex_t`'s owner and
+/// kind words.
+namespace std.rt;
+
+priv shareable extern service SmLibc {
+    @indirect fn one(fp: u64, m: u64) -> i32;
+    @indirect fn until(fp: u64, m: u64, until: u64) -> i32;
+    @indirect fn clocked(fp: u64, m: u64, clock: i32, until: u64) -> i32;
+    fn clock_gettime(clock: i32, at: u64) -> i32 = "clock_gettime"
+}
+
+priv fn sm_one(n: u64, name: str, m: u64) -> i32 {
+    let fp = sm_real_lock(n, name)
+    provide { SmLibc } { SmLibc.one(fp, m) }
+}
+
+priv fn sm_until(n: u64, name: str, m: u64, until: u64) -> i32 {
+    let fp = sm_real_lock(n, name)
+    provide { SmLibc } { SmLibc.until(fp, m, until) }
+}
+
+priv const SM_EPERM: i32 = 1
+priv const SM_EBUSY: i32 = 16
+priv const SM_EDEADLK: i32 = 35
+priv const SM_ETIMEDOUT: i32 = 110
+/// The result of a robust mutex whose owner died: the caller holds it.
+priv const SM_OWNER_DEAD: i32 = 130
+// Neither number limits work: how long a task
+// waits in C on a taken recursive mutex before it asks again whether it may
+// borrow it, doubling from the first to the second.
+priv const SM_SLICE_NS: u64 = 20_000
+priv const SM_SLICE_MAX_NS: u64 = 1_000_000
+
+/// glibc's mutex kind, without its process-shared bit: 1 recursive, 2 error-checking.
+priv fn sm_kind(m: u64) -> u32 { std.rt.atomic_load_at<u32>(m + 16u64, std.sync.Ordering.Relaxed) & 127u32 }
+
+/// Counts the lock when the call took it.
+priv fn sm_took(m: u64, recursive: bool, rc: i32) -> i32 {
+    if rc == 0 || rc == SM_OWNER_DEAD { sm_lock_held(m, recursive) }
+    rc
+}
+
+priv fn sm_gave(rc: i32) -> i32 {
+    if rc == 0 { sm_lock_released() }
+    rc
+}
+
+/// A task's blocking lock of a recursive or error-checking mutex, until `until`
+/// on `clock` (no end when it is null). Waits in C a slice at a time, since the
+/// holder may come to join this task after it started waiting.
+@overflow(wrap)
+priv fn sm_wait_owned(m: u64, recursive: bool, clock: i32, until: u64) -> i32 {
+    let rc = sm_one(1u64, "pthread_mutex_trylock", m)
+    if rc != SM_EBUSY { return sm_took(m, recursive, rc) }
+    let at = rt_alloc(16u64)
+    if at == 0 { return SM_EBUSY }
+    let slice = SM_SLICE_NS
+    let result = SM_EBUSY
+    while result == SM_EBUSY {
+        if sm_may_borrow(m, recursive, mut result) { break }
+        provide { SmLibc } { let _ = SmLibc.clock_gettime(clock, at) }
+        let sec = rt_load_u64(at, 0)
+        let ns = rt_load_u64(at, 8u64) + slice
+        sec += ns / 1_000_000_000
+        ns %= 1_000_000_000
+        let last = false
+        if until != 0 {
+            let us = rt_load_u64(until, 0)
+            let un = rt_load_u64(until, 8u64)
+            if sec > us || (sec == us && ns >= un) {
+                sec = us
+                ns = un
+                last = true
+            }
+        }
+        rt_store_u64(at, 0, sec)
+        rt_store_u64(at, 8u64, ns)
+        let fp = sm_real_lock(11u64, "pthread_mutex_clocklock")
+        let got = provide { SmLibc } { SmLibc.clocked(fp, m, clock, at) }
+        if got != SM_ETIMEDOUT { result = sm_took(m, recursive, got) }
+        else if last { result = SM_ETIMEDOUT }
+        slice = std.num.min<u64>(slice * 2u64, SM_SLICE_MAX_NS)
+    }
+    rt_free(at)
+    result
+}
+
+/// Sets `result` when this task may have the mutex because its holder is joining
+/// it: the lock, or the error its own thread would have got.
+priv fn sm_may_borrow(m: u64, recursive: bool, mut result: i32) -> bool {
+    if !sm_borrow(m) { return false }
+    if recursive { result = 0i32 }
+    else {
+        let _ = sm_return(m)
+        result = SM_EDEADLK
+    }
+    true
+}
+
+/// Whether this call is a task's on a mutex that knows its owner.
+priv fn sm_owned(m: u64, kind: u32) -> bool { (kind == 1u32 || kind == 2u32) && tls_get(TLS_SM_TASK) != 0 }
+
+@c_fn("pthread_mutex_lock")
+pub fn sm_mutex_lock(m: u64) -> i32 {
+    let kind = sm_kind(m)
+    if sm_owned(m, kind) { return sm_wait_owned(m, kind == 1u32, 1i32, 0u64) }
+    sm_took(m, kind == 1u32, sm_one(0u64, "pthread_mutex_lock", m))
+}
+
+@c_fn("pthread_mutex_trylock")
+pub fn sm_mutex_trylock(m: u64) -> i32 {
+    let kind = sm_kind(m)
+    let rc = sm_one(1u64, "pthread_mutex_trylock", m)
+    if rc == SM_EBUSY && kind == 1u32 && sm_borrow(m) { return 0i32 }
+    sm_took(m, kind == 1u32, rc)
+}
+
+/// Deadlines of the timed forms are on the real-time clock, 0.
+@c_fn("pthread_mutex_timedlock")
+pub fn sm_mutex_timedlock(m: u64, until: u64) -> i32 {
+    let kind = sm_kind(m)
+    if sm_owned(m, kind) { return sm_wait_owned(m, kind == 1u32, 0i32, until) }
+    sm_took(m, kind == 1u32, sm_until(2u64, "pthread_mutex_timedlock", m, until))
+}
+
+@c_fn("pthread_mutex_unlock")
+pub fn sm_mutex_unlock(m: u64) -> i32 {
+    if sm_return(m) { return 0i32 }
+    sm_gave(sm_one(3u64, "pthread_mutex_unlock", m))
+}
+
+@c_fn("pthread_rwlock_rdlock")
+pub fn sm_rwlock_rdlock(m: u64) -> i32 { sm_took(m, false, sm_one(4u64, "pthread_rwlock_rdlock", m)) }
+
+@c_fn("pthread_rwlock_tryrdlock")
+pub fn sm_rwlock_tryrdlock(m: u64) -> i32 { sm_took(m, false, sm_one(5u64, "pthread_rwlock_tryrdlock", m)) }
+
+@c_fn("pthread_rwlock_timedrdlock")
+pub fn sm_rwlock_timedrdlock(m: u64, until: u64) -> i32 { sm_took(m, false, sm_until(6u64, "pthread_rwlock_timedrdlock", m, until)) }
+
+@c_fn("pthread_rwlock_wrlock")
+pub fn sm_rwlock_wrlock(m: u64) -> i32 { sm_took(m, false, sm_one(7u64, "pthread_rwlock_wrlock", m)) }
+
+@c_fn("pthread_rwlock_trywrlock")
+pub fn sm_rwlock_trywrlock(m: u64) -> i32 { sm_took(m, false, sm_one(8u64, "pthread_rwlock_trywrlock", m)) }
+
+@c_fn("pthread_rwlock_timedwrlock")
+pub fn sm_rwlock_timedwrlock(m: u64, until: u64) -> i32 { sm_took(m, false, sm_until(9u64, "pthread_rwlock_timedwrlock", m, until)) }
+
+@c_fn("pthread_rwlock_unlock")
+pub fn sm_rwlock_unlock(m: u64) -> i32 { sm_gave(sm_one(10u64, "pthread_rwlock_unlock", m)) }
+
+/// Nothing in Blood calls the functions above, so without a use here they are
+/// not emitted and the program's calls go straight to glibc. Never runs.
+pub fn sm_keep_lock_hooks() {
+    if std.u64.black_box(0u64) == 0 { return }
+    let m = std.u64.black_box(0u64)
+    let _ = sm_mutex_lock(m)
+    let _ = sm_mutex_trylock(m)
+    let _ = sm_mutex_timedlock(m, m)
+    let _ = sm_mutex_unlock(m)
+    let _ = sm_rwlock_rdlock(m)
+    let _ = sm_rwlock_tryrdlock(m)
+    let _ = sm_rwlock_timedrdlock(m, m)
+    let _ = sm_rwlock_wrlock(m)
+    let _ = sm_rwlock_trywrlock(m)
+    let _ = sm_rwlock_timedwrlock(m, m)
+    let _ = sm_rwlock_unlock(m)
+}

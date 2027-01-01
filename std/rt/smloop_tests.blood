@@ -223,6 +223,13 @@ priv shareable extern service SmTestSys {
     fn send(fd: i32, mut value: u64, n: u64, flags: i32) -> i64 = "send"
     fn recv(fd: i32, mut value: u64, n: u64, flags: i32) -> i64 = "recv"
     fn poll(mut fds: std.os.PollBatch, n: u64, ms: i32) -> i32 = "poll"
+    fn pthread_self() -> u64 = "pthread_self"
+    fn lock(m: u64) -> i32 = "pthread_mutex_lock"
+    fn unlock(m: u64) -> i32 = "pthread_mutex_unlock"
+    fn trylock(m: u64) -> i32 = "pthread_mutex_trylock"
+    fn mutex_init(m: u64, attr: u64) -> i32 = "pthread_mutex_init"
+    fn attr_init(attr: u64) -> i32 = "pthread_mutexattr_init"
+    fn attr_type(attr: u64, kind: i32) -> i32 = "pthread_mutexattr_settype"
 }
 
 priv fn sm_test_readable(fd: i32, ms: i32) -> bool needs { SmTestSys } {
@@ -464,8 +471,10 @@ test "a runtime wait marked as the thread's own hides the task and puts it back"
 // --- every order of one waiter, one notifier and one deadline ---
 //
 // The test is the carrier and both other sides. It calls the runtime's own publish,
-// register, notify, expiry, ready queue, unregister and resume check one at a time,
-// on a private carrier and task. No stack is suspended and no thread is started.
+// settle, take back, notify, expiry, ready queue, unregister and resume check one at
+// a time, on a private carrier and task. No stack is suspended and no thread is
+// started. A wait marked lost had its queue handed to another thread during the turn:
+// the old thread hands the task back, and only the new owner registers or resumes it.
 
 priv const SM_RACE_TIMED: u64 = 0
 priv const SM_RACE_FAR: u64 = 1
@@ -478,6 +487,8 @@ priv const SM_RACE_START: u64 = 0
 priv const SM_RACE_PUBLISHED: u64 = 1
 priv const SM_RACE_PARKED: u64 = 2
 priv const SM_RACE_DONE: u64 = 3
+/// Handed back by a thread that lost the queue, not yet taken back.
+priv const SM_RACE_BACK: u64 = 4
 
 // Steps, and their letters in a trace.
 priv const SM_STEP_PUBLISH: u64 = 0
@@ -487,6 +498,8 @@ priv const SM_STEP_NOTIFY: u64 = 3
 priv const SM_STEP_DEADLINE: u64 = 4
 priv const SM_STEP_EXPIRE: u64 = 5
 priv const SM_STEP_READY: u64 = 6
+priv const SM_STEP_TAKE_BACK: u64 = 7
+priv const SM_STEP_FORWARD: u64 = 8
 
 // Race windows the exhaustive walk must reach.
 priv const SM_SAW_EARLY_NOTIFY: u64 = 0
@@ -496,7 +509,11 @@ priv const SM_SAW_EXPIRY_LOST: u64 = 3
 priv const SM_SAW_NOTIFY_THEN_DUE: u64 = 4
 priv const SM_SAW_RELINK: u64 = 5
 priv const SM_SAW_LATE_NOTIFY: u64 = 6
-priv const SM_SAW: u64 = 7
+priv const SM_SAW_WOKEN_UNSAVED: u64 = 7
+priv const SM_SAW_HANDED_BACK: u64 = 8
+/// A pinned task notified before it left its queue was passed to its own.
+priv const SM_SAW_FORWARDED: u64 = 9
+priv const SM_SAW: u64 = 10
 
 /// The real carrier, task and word, beside what the rules say they should hold.
 priv struct SmRace {
@@ -514,21 +531,34 @@ priv struct SmRace {
     queued: bool,
     timer: bool,
     expired: bool,
+    lost: Vec<bool>,
+    /// The task is pinned: it parks on its own queue `p`, not on `c`.
+    pinned: bool,
+    p: u64,
+    /// The queue that owns the task now: `c`, or `p` once it has moved there.
+    at: u64,
+    /// The queue that holds the ready entry, when there is one.
+    entry: u64,
+    /// The new owner already met this wait's wake before its frame was saved.
+    peeked: bool,
     trace: str,
     saw: Vec<u64>,
 }
 
-priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>) -> SmRace {
+priv fn sm_race_new(move waits: Vec<u64>, move notes: Vec<bool>, move lost: Vec<bool>) -> SmRace {
     let _ = sm_wait_state()
     let c = sm_zeroed(C_STRIDE)
     let fd = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
     rt_store_u64(c, C_WAKE, fd.to_u32().to_u64())
     let t = sm_zeroed(T_BYTES)
     rt_store_u64(t, T_CARRIER, c)
+    let p = sm_zeroed(C_STRIDE)
+    let own = provide { SmSys } { SmSys.eventfd(0, 0o2004000) }
+    rt_store_u64(p, C_WAKE, own.to_u32().to_u64())
     SmRace {
         c, t, word: sm_zeroed(8), waits, notes, wait: 0, note: 0, stored: false,
         stage: SM_RACE_START, expect: 0, linked: false, queued: false, timer: false,
-        expired: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
+        expired: false, lost, pinned: false, p, at: c, entry: c, peeked: false, trace: "", saw: [0u64 for _ in 0..SM_SAW],
     }
 }
 
@@ -536,6 +566,10 @@ priv fn sm_race_free(r: SmRace) {
     let _ = provide { SmSys } { SmSys.close(rt_load_u64(r.c, C_WAKE).to_u32().to_i32()) }
     let heap = rt_load_u64(r.c, C_TIMERS)
     if heap != 0 { rt_free(heap) }
+    let _ = provide { SmSys } { SmSys.close(rt_load_u64(r.p, C_WAKE).to_u32().to_i32()) }
+    let own_heap = rt_load_u64(r.p, C_TIMERS)
+    if own_heap != 0 { rt_free(own_heap) }
+    rt_free(r.p)
     rt_free(r.c)
     rt_free(r.t)
     rt_free(r.word)
@@ -555,7 +589,13 @@ priv fn sm_race_steps(r: SmRace) -> Vec<u64> {
     // A carrier only turns once the frame is saved. It expires timers, then drains
     // ready work, turn after turn, so either can be the next to find something.
     if r.stage == SM_RACE_PARKED && r.timer && r.expired { out.push(SM_STEP_EXPIRE) }
-    if r.stage == SM_RACE_PARKED && r.queued { out.push(SM_STEP_READY) }
+    if r.stage == SM_RACE_PARKED && r.queued && r.entry == r.at { out.push(SM_STEP_READY) }
+    // A new owner may find the wake while the old thread is still saving the frame.
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_BACK) && r.queued && r.lost[r.wait] && !r.peeked {
+        out.push(SM_STEP_READY)
+    }
+    if r.stage == SM_RACE_BACK { out.push(SM_STEP_TAKE_BACK) }
+    if r.stage == SM_RACE_PARKED && r.queued && r.entry != r.at { out.push(SM_STEP_FORWARD) }
     out
 }
 
@@ -568,11 +608,12 @@ priv fn sm_race_finish(mut r: SmRace) {
     r.stage = SM_RACE_START
     r.expect = sm_race_word(r)
     r.expired = false
+    r.peeked = false
 }
 
 /// The rest of a carrier's wake, as far as the resumed wait's own check.
 priv fn sm_race_resume(mut r: SmRace) -> str {
-    sm_unregister(r.c, r.t)
+    sm_unregister(r.at, r.t)
     r.timer = false
     let kind = r.waits[r.wait]
     // The clock the resumed wait reads: past its deadline, or not there yet.
@@ -582,6 +623,7 @@ priv fn sm_race_resume(mut r: SmRace) -> str {
     if over { sm_race_finish(mut r) }
     else {
         r.stage = SM_RACE_START
+        r.peeked = false
         r.saw[SM_SAW_RELINK] += 1
     }
     ""
@@ -589,9 +631,11 @@ priv fn sm_race_resume(mut r: SmRace) -> str {
 
 /// Takes one step. Returns the rule it broke, or "".
 priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
-    r.trace = "${r.trace}${"PKSNDER"[step..step + 1]}"
+    r.trace = "${r.trace}${"PKSNDERTF"[step..step + 1]}"
     if step == SM_STEP_PUBLISH {
         let same = sm_race_word(r) == r.expect
+        // As sm_run does before the turn that makes the wait.
+        atomic_store_at<u64>(r.t + T_RUNNING, 1, .Release)
         if sm_publish(sm_line_for(sm_state(), r.word), r.t, r.word, r.expect) != same { return "a wait is published only while the word is unchanged" }
         if same {
             r.stage = SM_RACE_PUBLISHED
@@ -604,32 +648,64 @@ priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
         let kind = r.waits[r.wait]
         let due = if kind == SM_RACE_TIMED { SM_RACE_DUE } else if kind == SM_RACE_FAR { SM_RACE_NEVER } else { 0u64 }
         rt_store_u64(r.t, T_DUE, due)
-        sm_register(r.c, r.t)
+        if r.pinned {
+            // As sm_reserved: move home on the first park, then register there.
+            if r.at != r.p {
+                sm_home(r.t, r.p)
+                r.at = r.p
+            }
+            sm_settle(r.p, r.t, true)
+            r.stage = SM_RACE_PARKED
+            r.timer = due != 0
+            if due != 0 && sm_next_expired(r.p, due - 1) != 0 { return "no timer expires before its deadline" }
+        } else if r.lost[r.wait] {
+            sm_settle(r.c, r.t, false)
+            r.stage = SM_RACE_BACK
+            r.saw[SM_SAW_HANDED_BACK] += 1
+            let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+            if (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) != 8 { return "handing a task back rings the queue" }
+        } else {
+            sm_settle(r.c, r.t, true)
+            r.stage = SM_RACE_PARKED
+            r.timer = due != 0
+            if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+        }
+    } else if step == SM_STEP_TAKE_BACK {
+        sm_take_back(r.c)
         r.stage = SM_RACE_PARKED
-        r.timer = due != 0
-        if due != 0 && sm_next_expired(r.c, due - 1) != 0 { return "no timer expires before its deadline" }
+        r.timer = rt_load_u64(r.t, T_DUE) != 0
     } else if step == SM_STEP_STORE {
         atomic_store_at<u32>(r.word, sm_race_word(r) + 1, .SeqCst)
         r.stored = true
     } else if step == SM_STEP_NOTIFY {
+        let to = rt_load_u64(r.t, T_CARRIER)
         sm_notify(r.word, .One)
         // The scratch slot is the carrier's own, as in sm_steal.
-        let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+        let fd = rt_load_u64(to, C_WAKE).to_u32().to_i32()
         let rang = (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) == 8
         if rang != r.linked || (rang && rt_load_u64(r.c, C_COUNT) != 1) { return "notify rings the carrier once if it claimed the wait, else not at all" }
         if r.linked {
             r.linked = false
             r.queued = true
+            r.entry = to
             if r.stage == SM_RACE_PUBLISHED { r.saw[SM_SAW_EARLY_NOTIFY] += 1 }
             if r.wait != 0 { r.saw[SM_SAW_LATE_NOTIFY] += 1 }
         }
         r.note += 1
         r.stored = false
+    } else if step == SM_STEP_FORWARD {
+        if sm_take_ready(r.c) != r.t { return "an early notify is queued where the task ran" }
+        if !sm_forward(r.c, r.t) { return "a queue passes on a task that has its own" }
+        r.entry = r.p
+        r.saw[SM_SAW_FORWARDED] += 1
+        let fd = rt_load_u64(r.p, C_WAKE).to_u32().to_i32()
+        if (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) != 8 { return "passing a task on rings its queue" }
     } else if step == SM_STEP_DEADLINE {
         r.expired = true
     } else if step == SM_STEP_EXPIRE {
-        rt_store_u64(r.c, C_EXPIRING, 1)
-        let got = sm_next_expired(r.c, SM_RACE_DUE)
+        let at = r.at
+        rt_store_u64(at, C_EXPIRING, 1)
+        let got = sm_next_expired(at, SM_RACE_DUE)
         r.timer = false
         let broke = if r.linked {
             r.saw[SM_SAW_EXPIRY_WON] += 1
@@ -640,10 +716,16 @@ priv fn sm_race_step(mut r: SmRace, step: u64) -> str {
             r.saw[SM_SAW_EXPIRY_LOST] += 1
             if got != 0 { "a deadline cannot claim a notified wait" } else { "" }
         }
-        rt_store_u64(r.c, C_EXPIRING, 0)
+        rt_store_u64(at, C_EXPIRING, 0)
         return broke
     } else {
-        if sm_take(r.c, C_READY) != r.t { return "a notified task is on its carrier's ready queue" }
+        if r.stage != SM_RACE_PARKED {
+            if sm_take_ready(r.c) != 0 { return "a task is not resumed before its frame is saved" }
+            r.peeked = true
+            r.saw[SM_SAW_WOKEN_UNSAVED] += 1
+            return ""
+        }
+        if sm_take_ready(r.at) != r.t { return "a notified task is on its carrier's ready queue" }
         r.queued = false
         if r.expired { r.saw[SM_SAW_NOTIFY_THEN_DUE] += 1 }
         return sm_race_resume(mut r)
@@ -670,11 +752,13 @@ priv fn sm_race_check(r: SmRace) -> str {
     mutex_unlock_raw(line)
     if linked != (if r.linked { 1u64 } else { 0u64 }) { return "the address list holds exactly the unclaimed wait" }
     if (rt_load_u64(r.t, T_PREV) != 0) != r.linked { return "T_PREV is set exactly while the wait is unclaimed" }
-    if sm_race_count(r.c + C_READY, r.t) != (if r.queued { 1u64 } else { 0u64 }) { return "a claimed task is queued once, until its carrier takes it" }
-    if rt_load_u64(r.c, C_NTIMERS) != (if r.timer { 1u64 } else { 0u64 }) || (rt_load_u64(r.t, T_HEAP) != 0) != r.timer {
+    let on_c = sm_race_count(r.c + C_READY, r.t)
+    let on_p = sm_race_count(r.p + C_READY, r.t)
+    if on_c != (if r.queued && r.entry == r.c { 1u64 } else { 0u64 }) || on_p != (if r.queued && r.entry == r.p { 1u64 } else { 0u64 }) { return "a claimed task is queued once, until its carrier takes it" }
+    if rt_load_u64(r.c, C_NTIMERS) + rt_load_u64(r.p, C_NTIMERS) != (if r.timer { 1u64 } else { 0u64 }) || (rt_load_u64(r.t, T_HEAP) != 0) != r.timer {
         return "the timer heap holds only the current wait's deadline"
     }
-    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
+    if (r.stage == SM_RACE_PUBLISHED || r.stage == SM_RACE_PARKED || r.stage == SM_RACE_BACK) && r.linked == r.queued { return "a waiting task has exactly one way to wake" }
     ""
 }
 
@@ -682,7 +766,7 @@ priv fn sm_race_check(r: SmRace) -> str {
 /// Nothing stale may wake it, and a fresh store and notify must.
 priv fn sm_race_close(mut r: SmRace) -> str {
     if r.stage != SM_RACE_PARKED || !r.linked { return "a task with no step left is finished or waiting to be notified" }
-    if sm_next_expired(r.c, SM_RACE_NEVER - 1) != 0 || sm_take(r.c, C_READY) != 0 { return "an earlier wait leaves nothing that wakes a later one" }
+    if sm_next_expired(r.at, SM_RACE_NEVER - 1) != 0 || sm_take(r.at, C_READY) != 0 { return "an earlier wait leaves nothing that wakes a later one" }
     r.notes.push(true)
     ""
 }
@@ -695,13 +779,15 @@ test "every order of a wait, a notify and a deadline keeps one wake and no stale
     let saw: Vec<u64> = [0u64 for _ in 0..SM_SAW]
     let orders = 0u64
     // A timed wait, then a second wait. The notifier stores then notifies, or only notifies.
+    // Either wait's turn may have lost the queue.
     for second in [SM_RACE_FAR, SM_RACE_UNTIMED] {
-        for store in [true, false] {
+        for (store, lose_first, lose_second, pinned) in [(true, false, false, false), (false, false, false, false), (true, true, false, false), (false, true, false, false), (true, false, true, false), (false, false, true, false), (true, true, true, false), (false, true, true, false), (true, false, false, true), (false, false, false, true)] {
             // A depth-first walk: replay the choices so far, then take the first of each new step.
             let choices: Vec<u64> = []
             let widths: Vec<u64> = []
             loop {
-                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store])
+                let r = sm_race_new(move [SM_RACE_TIMED, second], move [store], move [lose_first, lose_second])
+                r.pinned = pinned
                 let depth = 0u64
                 let broke = ""
                 while broke == "" {
@@ -719,7 +805,7 @@ test "every order of a wait, a notify and a deadline keeps one wake and no stale
                     if broke == "" { broke = sm_race_check(r) }
                     depth += 1
                 }
-                std.test.assert_eq("broke [${broke}] after ${r.trace}, second wait ${second}, store ${store}", broke, "")
+                std.test.assert_eq("broke [${broke}] after ${r.trace}, second wait ${second}, store ${store}, pinned ${pinned}", broke, "")
                 for i in 0..SM_SAW { saw[i] += r.saw[i] }
                 sm_race_free(r)
                 orders += 1
@@ -747,7 +833,9 @@ test "longer seeded runs of waits, notifies and deadlines keep the same rules" (
     for _ in 0..32 {
         let waits: Vec<u64> = [t.pick(3) for _ in 0..6]
         let notes: Vec<bool> = [t.pick(2) == 0 for _ in 0..8]
-        let r = sm_race_new(move waits, move notes)
+        let lost: Vec<bool> = [t.pick(2) == 0 for _ in 0..6]
+        let r = sm_race_new(move waits, move notes, move lost)
+        r.pinned = t.pick(2) == 0
         let broke = ""
         while broke == "" {
             let steps = sm_race_steps(r)
@@ -762,4 +850,330 @@ test "longer seeded runs of waits, notifies and deadlines keep the same rules" (
         std.test.assert_eq("seed ${seed} broke [${broke}] after ${r.trace}", broke, "")
         sm_race_free(r)
     }
+}
+
+test "a file call that lost its queue is run again by the new owner, after its frame is saved" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let r = sm_race_new(move [SM_RACE_UNTIMED], move [], move [true])
+    atomic_store_at<u64>(r.t + T_RUNNING, 1, .Release)
+    rt_store_u64(r.t, T_LOST, 1)
+    assert sm_take_ready(r.c) == 0
+    sm_settle(r.c, r.t, false)
+    assert sm_take_ready(r.c) == 0
+    sm_take_back(r.c)
+    assert sm_take_ready(r.c) == r.t
+    assert rt_load_u64(r.t, T_LOST) == 0 && rt_load_u64(r.t, T_RUNNING) == 0
+    sm_race_free(r)
+}
+
+/// Computes without ever parking until `flag` opens, for at most 10 s.
+priv fn sm_test_spin(flag: std.sync.Latch) -> bool needs { std.sys.Clock } {
+    let start = monotonic_ns()
+    while !flag.try_wait() {
+        if monotonic_ns() - start > 10_000_000_000 { return false }
+    }
+    true
+}
+
+test "tasks that never park do not keep a later task and its timer from running" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let flag = std.sync.Latch.new(1)
+    let saw = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let width = std.tasks.Tasks.width()
+        scope {
+            // One for each queue.
+            let spinners = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0..width { spinners.push_linear(fork { sm_test_spin(flag) }) }
+            let sleeper = fork {
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                flag.count_down()
+            }
+            sleeper.join_ok()
+            let all = true
+            for t in move spinners { if !t.join_ok() { all = false } }
+            all
+        }
+    }
+    assert saw
+}
+
+priv fn sm_test_pinned_spin(flag: std.sync.Latch) -> (bool, bool) needs { std.sys.Clock, std.tasks.Tasks, SmTestSys } {
+    std.tasks.pinned { =>
+        let before = SmTestSys.pthread_self()
+        // Long enough for the monitor to give this queue away, then a wait.
+        let ran = sm_test_spin(flag)
+        let _ = try std.tasks.sleep(std.time.millis(1))
+        let _ = try std.tasks.sleep(std.time.millis(1))
+        (ran, SmTestSys.pthread_self() == before)
+    }
+}
+
+test "a pinned task that lost its queue, or parks on it, stays on its thread" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let flag = std.sync.Latch.new(1)
+    let saw = provide { std.tasks.PoolTasks, std.sys.Clock.Live, SmTestSys } {
+        let width = std.tasks.Tasks.width()
+        scope {
+            // One for each queue, so the sleeper needs a queue handed over.
+            let spinners = Vec.new_linear<std.tasks.Task<(bool, bool), std.tasks.NoError>>()
+            for _ in 0..width { spinners.push_linear(fork { sm_test_pinned_spin(flag) }) }
+            let sleeper = fork {
+                let _ = try std.tasks.sleep(std.time.millis(1))
+                flag.count_down()
+            }
+            sleeper.join_ok()
+            let all = true
+            for t in move spinners {
+                let (ran, stayed) = t.join_ok()
+                if !ran || !stayed { all = false }
+            }
+            all
+        }
+    }
+    assert saw
+}
+
+/// A recursive C mutex, never freed.
+priv fn sm_test_recursive() -> u64 needs { SmTestSys } {
+    let attr = sm_zeroed(64)
+    let m = sm_zeroed(64)
+    let _ = SmTestSys.attr_init(attr)
+    let _ = SmTestSys.attr_type(attr, 1i32)
+    let _ = SmTestSys.mutex_init(m, attr)
+    rt_free(attr)
+    m
+}
+
+/// Marks nothing: only the lock says it must keep its thread.
+priv fn sm_test_holder(flag: std.sync.Latch) -> (bool, bool, i32) needs { std.sys.Clock, std.tasks.Tasks, SmTestSys } {
+    let m = sm_test_recursive()
+    let _ = SmTestSys.lock(m)
+    let before = SmTestSys.pthread_self()
+    // Long enough for the monitor to give this queue away, then a wait.
+    let ran = sm_test_spin(flag)
+    let _ = try std.tasks.sleep(std.time.millis(1))
+    let _ = try std.tasks.sleep(std.time.millis(1))
+    let stayed = SmTestSys.pthread_self() == before
+    (ran, stayed, SmTestSys.unlock(m))
+}
+
+test "an unmarked task holding a C lock stays on its thread until it unlocks" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let flag = std.sync.Latch.new(1)
+    let saw = provide { std.tasks.PoolTasks, std.sys.Clock.Live, SmTestSys } {
+        let width = std.tasks.Tasks.width()
+        scope {
+            // One for each queue, so the opener needs a queue handed over.
+            let holders = Vec.new_linear<std.tasks.Task<(bool, bool, i32), std.tasks.NoError>>()
+            for _ in 0..width { holders.push_linear(fork { sm_test_holder(flag) }) }
+            let opener = fork { flag.count_down() }
+            opener.join_ok()
+            let all = true
+            for t in move holders {
+                let (ran, stayed, unlocked) = t.join_ok()
+                if !ran || !stayed || unlocked != 0i32 { all = false }
+            }
+            all
+        }
+    }
+    assert saw
+}
+
+/// Takes the lock again, twice over, and writes a count no other may write
+/// meanwhile. `true` when every call succeeded and the count was its own.
+priv fn sm_test_take(m: u64, count: u64) -> bool needs { std.tasks.Tasks, SmTestSys } {
+    let a = SmTestSys.lock(m)
+    let b = SmTestSys.trylock(m)
+    let saw = rt_load_u64(count, 0)
+    let _ = try std.tasks.sleep(std.time.millis(2))
+    rt_store_u64(count, 0, saw + 1)
+    let c = SmTestSys.unlock(m)
+    let d = SmTestSys.unlock(m)
+    a == 0i32 && b == 0i32 && c == 0i32 && d == 0i32
+}
+
+/// Holds the lock and joins a child of a child that takes it too.
+priv fn sm_test_nested(m: u64, count: u64) -> bool needs { std.tasks.Tasks, SmTestSys } {
+    let took = SmTestSys.lock(m) == 0i32
+    let below = scope {
+        let g = fork { sm_test_take(m, count) }
+        let h = fork { sm_test_take(m, count) }
+        let first = g.join_ok()
+        let second = h.join_ok()
+        first && second
+    }
+    took && below && SmTestSys.unlock(m) == 0i32
+}
+
+/// Holds a recursive lock and joins children that take it again, one of them
+/// through children of its own. No two may hold it at once.
+priv fn sm_test_relock(count: u64) -> bool needs { std.tasks.Tasks, SmTestSys } {
+    let m = sm_test_recursive()
+    let _ = SmTestSys.lock(m)
+    let all = scope {
+        let first = fork { sm_test_take(m, count) }
+        let second = fork { sm_test_nested(m, count) }
+        let third = fork { sm_test_take(m, count) }
+        let a = first.join_ok()
+        let b = second.join_ok()
+        let c = third.join_ok()
+        a && b && c
+    }
+    all && SmTestSys.unlock(m) == 0i32
+}
+
+test "a task holding a recursive C lock joins children that take it again" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let count = sm_zeroed(8u64)
+    let ok = provide { std.tasks.PoolTasks, SmTestSys } {
+        scope {
+            let parent = fork { sm_test_relock(count) }
+            parent.join_ok()
+        }
+    }
+    assert ok
+    assert rt_load_u64(count, 0) == 4
+    rt_free(count)
+}
+
+/// Holds the lock and computes, never parking, until its child has run.
+priv fn sm_test_computing() -> (bool, i32) needs { std.sys.Clock, std.tasks.Tasks, SmTestSys } {
+    let m = sm_test_recursive()
+    let _ = SmTestSys.lock(m)
+    let flag = std.sync.Latch.new(1)
+    let ran = scope {
+        let child = fork { flag.count_down() }
+        let ran = sm_test_spin(flag)
+        child.join_ok()
+        ran
+    }
+    (ran, SmTestSys.unlock(m))
+}
+
+test "a lock holder's child runs while the holder computes" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let (ran, unlocked) = provide { std.tasks.PoolTasks, std.sys.Clock.Live, SmTestSys } {
+        scope {
+            let parent = fork { sm_test_computing() }
+            parent.join_ok()
+        }
+    }
+    assert ran && unlocked == 0i32
+}
+
+/// A recursive lock held while its holder waits for something other than the
+/// task that wants it stays the holder's.
+priv fn sm_test_keeps() -> (i32, i32) needs { std.tasks.Tasks, SmTestSys } {
+    let m = sm_test_recursive()
+    let _ = SmTestSys.lock(m)
+    let tried = std.sync.Latch.new(1)
+    let rc = scope {
+        let other = fork {
+            let rc = SmTestSys.trylock(m)
+            tried.count_down()
+            rc
+        }
+        tried.wait()
+        other.join_ok()
+    }
+    (rc, SmTestSys.unlock(m))
+}
+
+test "a lock holder waiting on something else does not lend its lock" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let (rc, unlocked) = provide { std.tasks.PoolTasks, SmTestSys } {
+        scope {
+            let parent = fork { sm_test_keeps() }
+            parent.join_ok()
+        }
+    }
+    assert rc == 16i32 && unlocked == 0i32
+}
+
+/// The child the holder joins first waits for its sibling.
+priv fn sm_test_sibling() -> bool needs { std.tasks.Tasks, SmTestSys } {
+    let m = sm_test_recursive()
+    let _ = SmTestSys.lock(m)
+    let gate = std.sync.Latch.new(1)
+    scope {
+        let waiter = fork { gate.wait() }
+        let opener = fork { gate.count_down() }
+        waiter.join_ok()
+        opener.join_ok()
+    }
+    SmTestSys.unlock(m) == 0i32
+}
+
+test "a lock holder's joined child can wait for a sibling forked after it" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let ok = provide { std.tasks.PoolTasks, SmTestSys } {
+        scope {
+            let parent = fork { sm_test_sibling() }
+            parent.join_ok()
+        }
+    }
+    assert ok
+}
+
+/// Asks to borrow a free recursive mutex once its parent is parked joining it.
+priv fn sm_test_ask(m: u64) -> bool needs { std.tasks.Tasks } {
+    while sm_joiner(sm_state(), tls_get(TLS_SM_TASK)) == 0 {
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    sm_borrow(m)
+}
+
+/// Holds only a normal lock, whose joiner records no owner thread.
+priv fn sm_test_plain_holder() -> bool needs { std.tasks.Tasks, SmTestSys } {
+    let normal = sm_zeroed(64)
+    let free = sm_test_recursive()
+    let _ = SmTestSys.lock(normal)
+    let lent = scope {
+        let child = fork { sm_test_ask(free) }
+        child.join_ok()
+    }
+    let _ = SmTestSys.unlock(normal)
+    rt_free(normal)
+    rt_free(free)
+    lent
+}
+
+// The state a child meets when the holder of a recursive mutex gives it up
+// between the child's failed try and its reading of the owner.
+test "a mutex with no owner is not lent" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let lent = provide { std.tasks.PoolTasks, SmTestSys } {
+        scope {
+            let parent = fork { sm_test_plain_holder() }
+            parent.join_ok()
+        }
+    }
+    assert !lent
 }
