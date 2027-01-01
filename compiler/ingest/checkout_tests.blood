@@ -640,7 +640,7 @@ test "checkout: admit_added accepts plain struct/const and keeps admit_pending f
         "namespace shape\npub struct Outer.Inner { a: u64 }\n",
         "namespace shape\npub const Outer.K: u64 = 1\n",
         "namespace shape\n@export(\"shape_k\") pub const K: u64 = 1\n",
-        "namespace shape\npub enum E { A }\n",
+        "namespace shape\n@derive(Copy) pub enum E { A }\n",
     ]
     for src in refused {
         let d = ck_delta([ck_unit("src/shape.blood", src)])
@@ -650,7 +650,8 @@ test "checkout: admit_added accepts plain struct/const and keeps admit_pending f
         assert checkout_bind_admit_added_indexed(mut ri, added, frozen) is .None
     }
 
-    // Pending struct/const inside an edited existing file stay rejected by admit_pending.
+    // A derived struct or a const inside an edited existing file stays rejected by admit_pending (a
+    // plain struct or enum is admitted).
     let keep_k = BindKey.Item { scope: .Public, ns: "shape", name: "keep" }
     let keep_lin = BindKey.lineage(keep_k, 0)
     let keep_entry = CheckoutEntry {
@@ -659,7 +660,7 @@ test "checkout: admit_added accepts plain struct/const and keeps admit_pending f
     }
     let .Some(keep_ix) = checkout_index_build([keep_entry]) else { assert false; return }
     let keep_frozen = checkout_index_freeze(keep_ix)
-    for extra in ["pub struct Added { x: u64 }\n", "pub const ADDED: u64 = 1\n"] {
+    for extra in ["@derive(Copy) pub struct Added { x: u64 }\n", "pub const ADDED: u64 = 1\n"] {
         let src = "namespace shape\npub fn keep() -> u64 { 1 }\n$extra"
         let d = ck_delta([ck_unit("src/lib.blood", src)])
         let .Ready(ps) = checkout_bind(d, 1) else { assert false; return }

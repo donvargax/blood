@@ -2037,12 +2037,13 @@ priv fn checkout_edit_finish(
         return .Fallback
     }
     // Born names that the catalog-only check below would send to a full stage: bind the files that
-    // could look them up beside the edit, as a full stage binds them.
+    // could look them up beside the edit, as a full stage binds them. Only on the default head: a
+    // package head advances on that full stage, as stock's does.
     let has_mounted = frame_base is .Some(_)
         || std_backing.dir() is .Some(_)
         || lib.paths.len() != 0 || lib.packages.len() != 0
     let born_reached = false
-    if draft_out is .Draft(d) && d.born_decls.len() != 0 && has_full_decls {
+    if draft_out is .Draft(d) && d.born_decls.len() != 0 && has_full_decls && owner.head_id() is .Default {
         let refused = match qv2_born_fresh_check(decls, d.born_decls, delta_files.pkgs, qv2_edited_paths(delta_files)) {
             .Fresh => false
             .NeedsRefs => !has_frozen || saw_corrupt_index || has_mounted
