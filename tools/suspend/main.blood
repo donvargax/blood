@@ -111,7 +111,7 @@ priv fn setup() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std
     let here = root()?
     let b = "$here/build"
     if !std.sys.Fs.exists("$b/stock/blood")? {
-        fail Failed { what: "no $b/stock/blood: unpack the Blood v0.0.28 release there (see README)" }
+        fail Failed { what: "no $b/stock/blood: unpack the Blood v0.0.30 release there (see README)" }
     }
     if std.sys.Fs.exists("$b/fork")? {
         fail Failed { what: "$b/fork exists: setup starts from nothing; remove it first" }

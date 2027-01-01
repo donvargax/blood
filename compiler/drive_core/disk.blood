@@ -20,6 +20,7 @@ pub enum DiskBackend {
 }
 
 pub struct Disk {
+<<<<<<< 1e442ec592b8469c3c60d2108ec097125adf9e81
     backend: DiskBackend,
     calls: u64 = 0,
     write_fails: bool = false,
@@ -27,6 +28,12 @@ pub struct Disk {
     /// Checkout source served from memory instead of the files under the root, keyed by
     /// checkout-relative path. Discovery lists these paths and capture reads them.
     tree: Map<str, TreeFile> = [],
+=======
+    pub backend: DiskBackend,
+    pub calls: u64 = 0,
+    pub write_fails: bool = false,
+    pub list_fails: bool = false,
+>>>>>>> c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
 }
 
 /// One in-memory source file and the digest of its text, computed once when it changes.
