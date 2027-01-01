@@ -54,7 +54,12 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
     match tok {
         "--slot" => true
         "--db" | "--store-branch" | "--color" | "--format" | "--self-profile-trace" => true
+<<<<<<< d54c9c0e6c9fab9cc95ad6b6b7cf2fd9af8a2efe
         "--emit" | "--opt" | "--lto" | "--pgo" | "--emit-header" | "--rt-prefix" | "--state-type" | "-o" | "--wasm-stack-size" | "--std-store" | "--filter-dir" => verb == "build"
+=======
+        "--emit" | "--opt" | "--lto" | "--pgo" | "--emit-header" | "--rt-prefix" | "--state-type" | "--wasm-stack-size" | "--std-store" => verb == "build"
+        "-o" => verb == "build" || verb == "rewrite"
+>>>>>>> e81cbcb1b714fe58b5f7105029795fb684385674
         "--timeout" | "--skip-tag" | "--seed" | "--seeds" | "--fuzz" | "--engine" | "--replay" | "--slowest" | "--trials" | "--shrink-probes" => verb == "test"
         "--tag" => verb == "test" || verb == "pkg"
         "--name" => verb == "pkg" || verb == "new"
@@ -64,7 +69,7 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
         "--kind" => verb == "show" || verb == "map"
         "--in" => verb == "map" || verb == "rewrite"
         "--file" => verb == "map"
-        "--pass" | "--to" | "--from" => verb == "rewrite"
+        "--pass" | "--to" | "--from" | "--fold-migration" => verb == "rewrite"
         "-k" => verb == "test" || verb == "bench"
         "--target" => verb == "build" || verb == "run" || verb == "profile"
         "--samples" | "--warmup-ms" | "--min-ms" | "--twin" => verb == "bench"

@@ -1,6 +1,6 @@
 # Experiment with forked tasks as state machines
 
-This fork of Blood v0.0.28 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
+This fork of Blood v0.0.29 targets x86-64 Linux. **Blood's compiler makes the state machines**: it
 determines which calls can park a pool task and emits LLVM switched-resume coroutine states for
 them, and the run loop in `std/rt/smloop.blood` schedules the tasks and resumes their frames. An
 earlier version did this with C++ LLVM passes; both are removed. The source of the program stays the
@@ -67,7 +67,7 @@ and Go 1.27 for the demo's load tool. Set `REPO` to where you got this repositor
 git clone "$REPO" blood-experiment
 cd blood-experiment
 
-# the stock 0.0.28 release, which builds this tree's compiler and is the comparison
+# the stock 0.0.29 release, which builds this tree's compiler and is the comparison
 mkdir -p build
 sh tools/install/install.sh --version 0.0.28 --root "$PWD/build/stock-root" --no-default
 ln -s stock-root/toolchains/v0.0.28 build/stock
@@ -566,7 +566,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
-> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
+> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). For cryptography and TLS, see [Cryptography and TLS](#cryptography-and-tls).
 
 Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
@@ -760,6 +760,7 @@ test "get a user" {
 | Apps and terminals | [`ui`](pkg/ui/), [`tui`](pkg/tui/), [`terminal`](pkg/terminal/), [`vt`](pkg/vt/), [`motion`](pkg/motion/) |
 | Databases | [`sql`](pkg/sql/), [`bsqlite`](pkg/bsqlite/), [`pg`](pkg/pg/), [`redis`](pkg/redis/), [`kv`](pkg/kv/) |
 | Networking and monitoring | [`http`](pkg/http/), [`grpc`](pkg/grpc/), [`jsonrpc`](pkg/jsonrpc/), [`otel`](pkg/otel/), [`metrics`](pkg/metrics/) |
+| Cryptography and TLS | [`crypto`](pkg/crypto/), [`crypto.awslc`](pkg/crypto/awslc/), [`tls`](pkg/tls/), [`tls.awslc`](pkg/tls/awslc/), [`jwt`](pkg/jwt/) |
 | Data formats | [`toml`](pkg/toml/), [`yaml`](pkg/yaml/), [`csv`](pkg/csv/), [`cbor`](pkg/cbor/), [`msgpack`](pkg/msgpack/), [`proto`](pkg/proto/), [`md`](pkg/md/) |
 | Compression and archives | [`std.compress`](std/compress/) (deflate, gzip, zstd), [`lz4`](pkg/lz4/), [`xz`](pkg/xz/), [`snappy`](pkg/snappy/), [`zip`](pkg/zip/), [`tar`](pkg/tar/) |
 | Text | [`regex`](pkg/regex/), [`diff`](pkg/diff/), [`fuzzy`](pkg/fuzzy/), [`syntax`](pkg/syntax/) |
@@ -768,6 +769,20 @@ test "get a user" {
 ### Tools
 
 The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
+
+## Cryptography and TLS
+
+Blood doesn't pick a crypto or TLS library for you. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` ask for `crypto.Crypto` or `tls.Tls`, and you provide one in `main`:
+
+- **AWS-LC (use this for real apps):** [`crypto.awslc`](pkg/crypto/awslc/) and [`tls.awslc`](pkg/tls/awslc/) wrap [AWS-LC](https://github.com/aws/aws-lc), an audited, production-proven fork of BoringSSL, plus the reference Argon2 library. Blood downloads it automatically and links it into your single binary, with nothing extra to install. Add them with `allow_ffi: true` in `package.blood`. (Our thin wrapper around them is new and hasn't been audited separately.)
+- **Native Blood (in progress, unaudited):** `crypto.Unaudited` and `tls.Unaudited` are our own pure-Blood versions, with no C code. They're still in progress and haven't been audited yet, so use them for tests and experiments only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle` and `secp256k1`).
+- **No TLS:** `tls.Disabled` turns TLS off and rejects any TLS connection, for apps that only talk plain local `http://` or to an unencrypted database.
+
+```rust
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+    // http, grpc, pg, redis and jwt all use AWS-LC here
+}
+```
 
 ## Repository
 
