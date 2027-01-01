@@ -79,11 +79,15 @@ every one of 10,000 demo clients pinned it served 9,624 of them at 19,226 reques
   loaded with `dlopen` were not tried.
 - **Cost.** Every contended recursive lock by a task goes through one loan lock and list, not tried
   beyond 8 tasks, and the threads, memory and speed above.
-- **A clean build compiles the compiler twice.** Stock rejects the `pthread_mutex_lock` and
-  `pthread_mutex_unlock` exports, so it builds a bootstrap compiler first, from a temporary copy of
-  the tree. In the copy every `pthread_` export annotation in `std/rt/smlock.blood` is removed, not
-  only those two, and the function bodies stay. The sources are not changed. This adds an estimated
-  ten minutes to each clean build.
+- **The compiler cannot build itself.** Unresolved. A compiler built from this tree aborted while
+  building the tree, with `LLVM ERROR: Cannot select: intrinsic %llvm.coro.begin` (SIGABRT). The cause
+  is not known, nor whether the fork before this change does the same, nor whether another program can
+  meet it.
+- **How the compiler is built instead.** Stock Blood rejects the `pthread_mutex_lock` and
+  `pthread_mutex_unlock` exports. So it builds the compiler from a temporary copy of the tree in which
+  every `pthread_` export annotation in `std/rt/smlock.blood` is removed, not only those two; the
+  function bodies stay. The compiler itself therefore counts no locks. The std store and `src` that
+  programs build against come from the tree as it is, with every hook.
 - **Per-thread state of C libraries** can change across a wait unless the task holds a counted lock or
   runs in `std.tasks.pinned`.
 
