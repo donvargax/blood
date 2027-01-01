@@ -7,7 +7,8 @@
 ///     suspend compare CLIENTS SECONDS RUNS load the two demo servers in turn
 ///     suspend libdemo                      build a library whose wait pauses, with and without
 ///                                          --loop-checks, and run its host
-/// ci.blood adds `suite` and `live`, apps.blood adds `apps`, release.blood adds `release`.
+/// ci.blood adds `suite` and `live`, apps.blood adds `apps`, lockcheck.blood adds `locks`,
+/// release.blood adds `release`.
 namespace suspend
 
 priv const MYAKU_URL: str = "https://github.com/NathanFlurry/myaku"
@@ -244,6 +245,15 @@ priv fn status_field(pid: u32, name: str) -> str needs { std.sys.Fs } fails { st
     "unknown"
 }
 
+/// The user and system time `pid` has used, in the kernel's clock ticks.
+priv fn cpu_ticks(pid: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat")?
+    // The program's name may hold spaces; the fields counted here follow its closing bracket.
+    let after = text.split(") ")
+    let f = words(after[after.len() - 1].clone())
+    std.num.parse_u64(f[11])? + std.num.parse_u64(f[12])?
+}
+
 priv fn load1() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     words(std.sys.Fs.read_text("/proc/loadavg")?)[0].clone()
 }
@@ -278,15 +288,18 @@ priv fn loaded(pid: u32, clients: str, seconds: str) -> (bool, str) needs { std.
             let result = output([tool.clone(), "http", "127.0.0.1:$PORT", clients.clone(), seconds.clone()])?
             let rss = status_field(pid, "VmRSS:")?
             let threads = status_field(pid, "Threads:")?
+            let peak = status_field(pid, "VmHWM:")?
+            let cpu = cpu_ticks(pid)?
             if status_field(pid, "State:")? == "Z" {
                 (false, "the server exited during the load")
             } else {
-                (true, "\"server_rss_kb\":$rss,\"server_threads\":$threads,\"load\":$result")
+                (true, "\"server_rss_kb\":$rss,\"server_peak_rss_kb\":$peak,\"server_threads\":$threads,\"server_cpu_ticks\":$cpu,\"load\":$result")
             }
         }
     } catch {
         std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
         std.Malformed { .. } => (false, "unreadable /proc file"),
+        std.Overflow { .. } => (false, "unreadable /proc file"),
         Failed { what } => (false, "failed: $what"),
     }
 }
@@ -350,7 +363,7 @@ priv fn compare(clients: str, seconds: str, runs: u64) needs { std.sys.Clock, st
 // ----------------------------------------------------------------
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live | apps test|profile NAME | apps compare NAME RUNS | release BASE [TAG]")
+    std.sys.Stdio.eprintln("usage: suspend setup | build DIR ENTRY OUT | cases SECONDS | libdemo | demo | compare CLIENTS SECONDS RUNS | suite NAME | live | apps test|profile NAME | apps compare NAME RUNS | locks check SECONDS [ARM] | locks report RUNS | release BASE [TAG]")
     2
 }
 
@@ -380,6 +393,10 @@ priv fn dispatch() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys
         app_profile(app_of(args[2])?)?
     } else if verb == "apps" && args.len() == 4 && args[1] == "compare" {
         app_compare(app_of(args[2])?, std.num.parse_u64(args[3])?)?
+    } else if verb == "locks" && (args.len() == 3 || args.len() == 4) && args[1] == "check" {
+        locks_check(args[2].clone(), if args.len() == 4 { args[3].clone() } else { "fork" })?
+    } else if verb == "locks" && args.len() == 3 && args[1] == "report" {
+        locks_report(std.num.parse_u64(args[2])?)?
     } else if verb == "release" && (args.len() == 2 || args.len() == 3) {
         release(args[1].clone(), if args.len() == 3 { args[2].clone() } else { "" })?
     } else {

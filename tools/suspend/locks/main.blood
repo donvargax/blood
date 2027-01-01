@@ -1,0 +1,399 @@
+/// Tasks that hold C locks or never pause. It uses `std.tasks` and libc's locks and nothing of the
+/// fork's own, so that stock Blood and an earlier fork build the same file. Run one case in a fresh
+/// process: `suspend locks check` (locks.blood) runs the ones with one right answer, which print
+/// `right` and exit 0; one that cannot go on never exits. The others print `key=value` numbers.
+namespace locks
+
+priv shareable extern service C {
+    fn lock(m: u64) -> i32 = "pthread_mutex_lock"
+    fn trylock(m: u64) -> i32 = "pthread_mutex_trylock"
+    fn unlock(m: u64) -> i32 = "pthread_mutex_unlock"
+    fn init(m: u64, attr: u64) -> i32 = "pthread_mutex_init"
+    fn attr_init(attr: u64) -> i32 = "pthread_mutexattr_init"
+    fn attr_type(attr: u64, kind: i32) -> i32 = "pthread_mutexattr_settype"
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn sleep(seconds: u32) -> u32 = "sleep"
+}
+
+priv const NORMAL: i32 = 0
+priv const RECURSIVE: i32 = 1
+
+/// A C mutex, never freed.
+priv fn mutex(kind: i32) -> u64 needs { C } {
+    let attr = C.malloc(64)
+    let m = C.malloc(64)
+    let _ = C.attr_init(attr)
+    let _ = C.attr_type(attr, kind)
+    let _ = C.init(m, attr)
+    m
+}
+
+/// Lock and unlock once: the calls that failed.
+priv fn take(m: u64) -> u64 needs { C } {
+    let bad = 0u64
+    if C.lock(m) != 0i32 { bad += 1 }
+    if C.unlock(m) != 0i32 { bad += 1 }
+    bad
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn work(ms: u64) needs { std.sys.Clock } {
+    let start = now()
+    while now() - start < ms * 1_000_000 {}
+}
+
+// ---------------------------------------------------------------- cases with one right answer
+
+/// The holder computes, never pausing, until its child has run.
+priv fn spin() -> bool needs { std.tasks.Tasks, C } {
+    let m = mutex(RECURSIVE)
+    let took = C.lock(m)
+    let flag = std.sync.Latch.new(1)
+    scope {
+        let child = fork { flag.count_down() }
+        while !flag.try_wait() {}
+        child.join_ok()
+    }
+    took == 0i32 && C.unlock(m) == 0i32
+}
+
+/// Each of eight children of a lock holder computes until all eight have started: they end only if
+/// they run side by side.
+priv fn meet(all: std.sync.Latch) {
+    all.count_down()
+    while !all.try_wait() {}
+}
+
+priv fn parallel() -> bool needs { std.tasks.Tasks, C } {
+    let m = mutex(RECURSIVE)
+    let took = C.lock(m)
+    let all = std.sync.Latch.new(8)
+    scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8u64 { jobs.push_linear(fork { meet(all) }) }
+        for job in move jobs { job.join_ok() }
+    }
+    took == 0i32 && C.unlock(m) == 0i32
+}
+
+priv fn below(m: u64) -> u64 needs { std.tasks.Tasks, C } {
+    let bad = take(m)
+    bad + scope {
+        let g = fork { take(m) }
+        g.join_ok()
+    }
+}
+
+/// A holder of a recursive lock joins a child that takes it again, and one whose own child does.
+priv fn relock() -> bool needs { std.tasks.Tasks, C } {
+    let m = mutex(RECURSIVE)
+    let took = C.lock(m)
+    let bad = scope {
+        let a = fork { take(m) }
+        let b = fork { below(m) }
+        let first = a.join_ok()
+        let second = b.join_ok()
+        first + second
+    }
+    took == 0i32 && bad == 0 && C.unlock(m) == 0i32
+}
+
+/// A holder of a normal lock needs a third task to run while a second one blocks in C for the lock.
+priv fn behind() -> bool needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(NORMAL)
+    let took = C.lock(m)
+    scope {
+        let waiter = fork { take(m) }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let third = fork {}
+        third.join_ok()
+        let released = C.unlock(m)
+        let bad = waiter.join_ok()
+        took == 0i32 && released == 0i32 && bad == 0
+    }
+}
+
+/// Holds the lock until the other task has tried it.
+priv fn hold(m: u64, ready: std.sync.Latch, tried: std.sync.Latch) -> bool needs { std.tasks.Tasks, C } {
+    let took = C.lock(m)
+    ready.count_down()
+    tried.wait()
+    took == 0i32 && C.unlock(m) == 0i32
+}
+
+/// A task that the holder is not joining never gets the held lock.
+priv fn intrude() -> bool needs { std.tasks.Tasks, C } {
+    let right = true
+    for _ in 0..20 {
+        let m = mutex(RECURSIVE)
+        let ready = std.sync.Latch.new(1)
+        let tried = std.sync.Latch.new(1)
+        scope {
+            let holder = fork { hold(m, ready, tried) }
+            ready.wait()
+            let other = fork {
+                let rc = C.trylock(m)
+                if rc == 0i32 { let _ = C.unlock(m) }
+                tried.count_down()
+                rc
+            }
+            let rc = other.join_ok()
+            let held = holder.join_ok()
+            // 16 is EBUSY.
+            if rc != 16i32 || !held { right = false }
+        }
+    }
+    right
+}
+
+/// Adds to a count in two steps under the lock, now and then pausing between them: a second task
+/// inside the lock at the same time loses an addition.
+priv fn add(m: u64, count: std.sync.Atomic<u64>, rounds: u64) -> u64 needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let bad = 0u64
+    for i in 0..rounds {
+        if C.lock(m) != 0i32 { bad += 1 }
+        if C.lock(m) != 0i32 { bad += 1 }
+        let seen = count.load(.Relaxed)
+        if i % 500 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        count.store(seen + 1, .Relaxed)
+        if C.unlock(m) != 0i32 { bad += 1 }
+        if C.unlock(m) != 0i32 { bad += 1 }
+    }
+    bad
+}
+
+priv fn contend() -> bool needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(RECURSIVE)
+    let count = std.sync.Atomic.new(0u64)
+    let bad = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..8u64 { jobs.push_linear(fork { add(m, count, 5000) }) }
+        let sum = 0u64
+        for job in move jobs { sum += job.join_ok() }
+        sum
+    }
+    bad == 0 && count.load(.Relaxed) == 40_000
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// Uncontended lock and unlock pairs in one task.
+priv fn pairs() -> str needs { std.sys.Clock, C } {
+    let m = mutex(NORMAL)
+    let n = 20_000_000u64
+    let start = now()
+    let bad = 0u64
+    for _ in 0..n { bad += take(m) }
+    "ps_per_pair=${(now() - start) * 1000 / n} errors=$bad"
+}
+
+priv fn hit(m: u64, n: u64) -> u64 needs { C } {
+    let bad = 0u64
+    for _ in 0..n { bad += take(m) }
+    bad
+}
+
+/// Eight tasks share eight million pairs on one recursive mutex.
+priv fn hammer() -> str needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(RECURSIVE)
+    let start = now()
+    let bad = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for _ in 0..8u64 { jobs.push_linear(fork { hit(m, 1_000_000) }) }
+        let sum = 0u64
+        for job in move jobs { sum += job.join_ok() }
+        sum
+    }
+    "ms=${(now() - start) / 1_000_000} errors=$bad"
+}
+
+/// A fork and join of a child that takes the held lock, 2,000 times.
+priv fn join() -> str needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(RECURSIVE)
+    let took = C.lock(m)
+    let n = 2000u64
+    let bad = 0u64
+    let start = now()
+    for _ in 0..n {
+        bad += scope {
+            let a = fork { take(m) }
+            a.join_ok()
+        }
+    }
+    let ns = now() - start
+    if took != 0i32 || C.unlock(m) != 0i32 { bad += 1 }
+    "ns_per_join=${ns / n} errors=$bad"
+}
+
+/// Eight children of 50 ms each under a lock they do not take.
+priv fn eight() -> str needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(RECURSIVE)
+    let _ = C.lock(m)
+    let start = now()
+    scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8u64 { jobs.push_linear(fork { work(50) }) }
+        for job in move jobs { job.join_ok() }
+    }
+    let ms = (now() - start) / 1_000_000
+    let _ = C.unlock(m)
+    "children_ms=$ms"
+}
+
+/// Sleeps 2 ms at a time until `ms` have passed: the longest gap between wakes, in microseconds.
+priv fn ticker(ms: u64) -> u64 needs { std.sys.Clock } {
+    let start = now()
+    let last = start
+    let worst = 0u64
+    while last - start < ms * 1_000_000 {
+        std.sys.Clock.sleep(std.time.millis(2))
+        let at = now()
+        worst = std.num.max<u64>(worst, at - last)
+        last = at
+    }
+    worst / 1000
+}
+
+/// The ticker's worst gap beside a task that computes for 500 ms.
+priv fn beside_compute() -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let t = fork { ticker(800) }
+        let hog = fork {
+            std.sys.Clock.sleep(std.time.millis(100))
+            work(500)
+        }
+        hog.join_ok()
+        "gap_us=${t.join_ok()}"
+    }
+}
+
+/// The same beside a task that spends a second in a C call the runtime does not know.
+priv fn beside_c() -> str needs { std.tasks.Tasks, std.sys.Clock, C } {
+    scope {
+        let t = fork { ticker(1500) }
+        let hog = fork {
+            std.sys.Clock.sleep(std.time.millis(100))
+            let _ = C.sleep(1)
+        }
+        hog.join_ok()
+        "gap_us=${t.join_ok()}"
+    }
+}
+
+/// The same while a second task blocks in C for a lock whose holder sleeps 500 ms.
+priv fn beside_lock() -> str needs { std.tasks.Tasks, std.sys.Clock, C } {
+    let m = mutex(NORMAL)
+    let ready = std.sync.Latch.new(1)
+    scope {
+        let t = fork { ticker(800) }
+        let holder = fork {
+            let took = C.lock(m)
+            ready.count_down()
+            std.sys.Clock.sleep(std.time.millis(500))
+            if took != 0i32 || C.unlock(m) != 0i32 { 1u64 } else { 0u64 }
+        }
+        let waiter = fork {
+            ready.wait()
+            take(m)
+        }
+        let a = holder.join_ok()
+        let b = waiter.join_ok()
+        "gap_us=${t.join_ok()} errors=${a + b}"
+    }
+}
+
+/// `n` tasks in a one-second C sleep at once.
+priv fn blocked(n: u64) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, C } {
+    let start = now()
+    let during = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n { jobs.push_linear(fork { let _ = C.sleep(1) }) }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let threads = status("Threads:")
+        for job in move jobs { job.join_ok() }
+        threads
+    }
+    "ms=${(now() - start) / 1_000_000} threads_during=$during"
+}
+
+/// `n` tasks in a one-second task sleep at once.
+priv fn parked(n: u64) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let start = now()
+    let during = scope {
+        let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n { jobs.push_linear(fork { std.sys.Clock.sleep(std.time.millis(1000)) }) }
+        std.sys.Clock.sleep(std.time.millis(500))
+        let threads = status("Threads:")
+        for job in move jobs { job.join_ok() }
+        threads
+    }
+    "ms=${(now() - start) / 1_000_000} threads_during=$during"
+}
+
+/// A joined child waits for a sibling that needs its parent's lock. It hangs, as on stock.
+priv fn crossed_take(m: u64, gate: std.sync.Latch) -> u64 needs { C } {
+    let bad = take(m)
+    gate.count_down()
+    bad
+}
+
+priv fn crossed() -> str needs { std.tasks.Tasks, C } {
+    let m = mutex(RECURSIVE)
+    let _ = C.lock(m)
+    let gate = std.sync.Latch.new(1)
+    let bad = scope {
+        let locker = fork { crossed_take(m, gate) }
+        let waiter = fork { gate.wait() }
+        waiter.join_ok()
+        locker.join_ok()
+    }
+    let _ = C.unlock(m)
+    "errors=$bad"
+}
+
+/// The number after `name` in /proc/self/status.
+priv fn status(name: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    for line in text.lines() {
+        if line.starts_with(name) { return line.replace(name, "").replace("kB", "").trim() }
+    }
+    "0"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let case = args[0].clone()
+        // Each case runs in a task, as a program's work would.
+        scope {
+            let run = fork {
+                if case == "spin" { verdict(spin()) }
+                else if case == "parallel" { verdict(parallel()) }
+                else if case == "relock" { verdict(relock()) }
+                else if case == "behind" { verdict(behind()) }
+                else if case == "intrude" { verdict(intrude()) }
+                else if case == "contend" { verdict(contend()) }
+                else if case == "pairs" { pairs() }
+                else if case == "hammer" { hammer() }
+                else if case == "join" { join() }
+                else if case == "eight" { eight() }
+                else if case == "gap-compute" { beside_compute() }
+                else if case == "gap-c" { beside_c() }
+                else if case == "gap-lock" { beside_lock() }
+                else if case == "blocked" { blocked(100) }
+                else if case == "parked" { parked(1000) }
+                else if case == "crossed" { crossed() }
+                else { "wrong" }
+            }
+            let said = run.join_ok()
+            std.sys.Stdio.eprintln("$said peak_rss_kb=${status("VmHWM:")} threads=${status("Threads:")}")
+            if said.starts_with("wrong") { 1u8 } else { 0u8 }
+        }
+    }
+}
+
+priv fn verdict(right: bool) -> str { if right { "right" } else { "wrong" } }

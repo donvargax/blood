@@ -2,7 +2,8 @@
 /// (bench/everyday/webhook-hub) and a parallel command line tool (apps/bgrep). Run from the
 /// repository root, with build/stock and build/fork laid out.
 ///     suspend apps test NAME           run the program's own tests with the fork
-///     suspend apps compare NAME RUNS   release builds of both, the same work in turn
+///     suspend apps compare NAME RUNS   release builds of both, and of build/previous if it is
+///                                      there, the same work in turn
 ///     suspend apps profile NAME        sample both builds under the same work (tools/prof)
 /// Results and profiles are left in build/apps/NAME. The fork changes only std, so both compilers
 /// get the same copy of the program and pkg, without std, and each mounts its own std store.
@@ -59,11 +60,19 @@ priv fn app_test(app: App) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } 
     must(["env", "BLOOD_CACHE_DIR=$tmp/cache", "$here/build/fork/blood", "--db", "$tmp/db", "test", app.dir.clone()], src)?
 }
 
-/// Release builds by both compilers, with symbols for the profile.
+/// The compilers a comparison builds with.
+priv fn app_arms() -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failed } {
+    let arms: Vec<str> = ["stock"]
+    if std.sys.Fs.exists("${root()?}/build/previous/blood")? { arms.push("previous") }
+    arms.push("fork")
+    arms
+}
+
+/// Release builds by each compiler, with symbols for the profile.
 priv fn app_build(app: App, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
     let here = root()?
     std.sys.Fs.make_dir_all(out)?
-    for arm in ["stock", "fork"] {
+    for arm in app_arms()? {
         let tmp = scratch()?
         defer { let _ = try std.sys.Fs.remove_tree(tmp) }
         let src = app_sources(app, tmp)?
@@ -184,10 +193,14 @@ priv fn serve_once(binary: str, extra: Vec<str>, ended: std.sys.Exit)
         let accepted = send_all(false)?
         let duplicates = send_all(true)?
         let ms = (std.time.wall_ns() - start) / 1_000_000
-        .Ok((ms.to_u64(), "\"accepted\":$accepted,\"duplicates\":$duplicates"))
+        let peak = status_field(pid, "VmHWM:")?
+        let threads = status_field(pid, "Threads:")?
+        let cpu = cpu_ticks(pid)?
+        .Ok((ms.to_u64(), "\"accepted\":$accepted,\"duplicates\":$duplicates,\"peak_rss_kb\":$peak,\"threads\":$threads,\"cpu_ticks\":$cpu"))
     } catch {
         std.sys.IoError { kind, path } => .Err("${kind.message()}: $path"),
         std.Malformed { .. } => .Err("unreadable /proc file"),
+        std.Overflow { .. } => .Err("unreadable /proc file"),
         Failed { what } => .Err(what),
     }
     // A server that has already exited cannot be signalled; its status is checked below.
@@ -266,9 +279,11 @@ priv fn searches() -> Vec<Vec<str>> {
 }
 
 /// One search: the milliseconds the process took and what it printed.
-priv fn search(binary: str, args: [str], dir: str, extra: Vec<str>)
+priv fn search(binary: str, args: [str], dir: str, extra: Vec<str>, under: Vec<str>)
     -> (u64, str) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
-    let argv: Vec<str> = [binary.clone()]
+    let argv: Vec<str> = []
+    for part in under { argv.push(part.clone()) }
+    argv.push(binary.clone())
     for arg in args { argv.push(arg.clone()) }
     let cmd = command_of(argv)
     std.sys.in_dir(mut cmd, dir)
@@ -283,21 +298,47 @@ priv fn search(binary: str, args: [str], dir: str, extra: Vec<str>)
     (ms, out.stdout.clone())
 }
 
-/// All the searches: their total time, and the lines each printed, sorted, since the order of
-/// files is not part of the answer.
-priv fn search_all(binary: str, dir: str)
-    -> (u64, Vec<Vec<str>>) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failed } {
+/// What GNU time says of the searches: the largest peak memory and the CPU time added up.
+priv struct Used {
+    priv peak_kb: u64 = 0
+    priv cpu_ms: u64 = 0
+}
+
+/// `1.23` seconds in milliseconds.
+priv fn millis_of(seconds: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let parts = seconds.split(".")
+    let ms = std.num.parse_u64(parts[0])? * 1000
+    if parts.len() > 1 { ms + std.num.parse_u64(parts[1])? * 10 } else { ms }
+}
+
+/// All the searches: their total time, the lines each printed, sorted, since the order of files is
+/// not part of the answer, and what they used when `/usr/bin/time` is there to say.
+priv fn search_all(binary: str, dir: str, report: str)
+    -> (u64, Vec<Vec<str>>, Used) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
     let answers: Vec<Vec<str>> = []
     let ms = 0u64
+    let used = Used {}
+    let timed = std.sys.Fs.exists("/usr/bin/time")?
     for args in searches() {
-        let (took, printed) = search(binary, args.view_of(), dir, Vec.new<str>())?
+        let under: Vec<str> = []
+        if timed {
+            for part in ["/usr/bin/time", "-f", "%M %U %S", "-o"] { under.push(part.clone()) }
+            under.push(report.clone())
+        }
+        let (took, printed) = search(binary, args.view_of(), dir, Vec.new<str>(), under)?
         ms += took
+        if timed {
+            let f = words(std.sys.Fs.read_text(report)?.trim())
+            used.peak_kb = std.num.max<u64>(used.peak_kb, std.num.parse_u64(f[0])?)
+            used.cpu_ms += millis_of(f[1].clone())? + millis_of(f[2].clone())?
+        }
         let lines: Vec<str> = []
         for line in printed.lines() { lines.push(line.clone()) }
         lines.sort()
         answers.push(move lines)
     }
-    (ms, answers)
+    (ms, answers, used)
 }
 
 // ---------------------------------------------------------------- compare and profile
@@ -311,7 +352,7 @@ priv fn median(values: Vec<u64>) -> u64 {
 
 priv fn app_compare(app: App, runs: u64)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, std.Malformed, Failed } {
+    fails { std.sys.IoError, std.Malformed, std.Overflow, Failed } {
     if runs == 0 {
         fail Failed { what: "RUNS has to be at least 1" }
     }
@@ -322,20 +363,20 @@ priv fn app_compare(app: App, runs: u64)
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
     let grep = app.name == "bgrep"
     if grep { corpus("$tmp/corpus")? }
-    let stock: Vec<u64> = []
-    let fork_ms: Vec<u64> = []
+    let arms = app_arms()?
+    let samples = Vec.new<Sample>()
     let expected: Vec<Vec<str>> = []
     let all = ""
     for run in 1..=runs {
-        // Even runs go the other way round, so that neither arm is always first.
-        let order: Vec<str> = if run % 2 == 1 { ["stock", "fork"] } else { ["fork", "stock"] }
-        for arm in order {
+        for i in 0..arms.len() {
+            // Even runs go the other way round, so that no arm is always first.
+            let arm = if run % 2 == 1 { arms[i].clone() } else { arms[arms.len() - 1 - i].clone() }
             let before = load1()?
             let binary = "$out/bin-$arm"
             let ms = 0u64
             let what = ""
             if grep {
-                let (took, answers) = search_all(binary, "$tmp/corpus")?
+                let (took, answers, used) = search_all(binary, "$tmp/corpus", "$tmp/used")?
                 ms = took
                 if expected.is_empty() {
                     expected = answers.clone()
@@ -347,24 +388,31 @@ priv fn app_compare(app: App, runs: u64)
                     }
                 }
                 what = "\"lines\":[${answers[0].len()},${answers[1].len()},${answers[2].len()}]"
+                if used.peak_kb != 0 {
+                    what = "$what,\"peak_rss_kb\":${used.peak_kb},\"cpu_ms\":${used.cpu_ms}"
+                }
             } else {
                 let (took, answered) = serve_once(binary, Vec.new<str>(), std.sys.Exit.Signal { number: 15u8 })?
                 ms = took
                 what = answered
             }
-            if arm == "stock" { stock.push(ms) } else { fork_ms.push(ms) }
+            keep(mut samples, "${app.name} wall_ms", arm, ms)
+            for field in what.split(",") {
+                let pair = field.replace("\"", "").split(":")
+                if pair.len() == 2 && (pair[0] == "peak_rss_kb" || pair[0] == "threads" || pair[0] == "cpu_ms" || pair[0] == "cpu_ticks") {
+                    keep(mut samples, "${app.name} ${pair[0]}", arm, std.num.parse_u64(pair[1])?)
+                }
+            }
             let line = "{\"app\":\"${app.name}\",\"arm\":\"$arm\",\"run\":$run,\"load1_before\":$before,\"wall_ms\":$ms,$what}"
             say(line)?
             all.push("$line\n")
-            std.sys.write_text("$out/results.jsonl", all)?
+            std.sys.write_text("$out/results.jsonl", all.clone())?
         }
     }
-    let s = median(stock)
-    let f = median(fork_ms)
-    let change: i64 = if s == 0 { 0i64 } else { (f.to_i64() - s.to_i64()) * 1000 / s.to_i64() }
-    let line = "{\"app\":\"${app.name}\",\"runs\":$runs,\"stock_median_ms\":$s,\"fork_median_ms\":$f,\"fork_vs_stock_permille\":$change}"
-    say(line)?
-    all.push("$line\n")
+    for line in summaries(samples) {
+        say(line)?
+        all.push("$line\n")
+    }
     std.sys.write_text("$out/results.jsonl", all)?
 }
 
@@ -398,7 +446,7 @@ priv fn app_profile(app: App)
             for i in 0..all.len() {
                 let path = "$out/profile-$arm-search$i.txt"
                 let env: Vec<str> = [preload.clone(), "PROF_OUT=$path", "PROF_TOP=200"]
-                let _ = search(binary, all[i].view_of(), "$tmp/corpus", env)?
+                let _ = search(binary, all[i].view_of(), "$tmp/corpus", env, Vec.new<str>())?
                 check_profile(path)?
             }
         } else {

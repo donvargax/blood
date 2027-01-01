@@ -114,6 +114,27 @@ jobs:
         if: inputs.fail == github.job
         run: exit 1
 
+  locks:
+    name: lock and progress cases [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - name: Tasks that hold C locks or never pause, at widths 1, 2 and default
+        run: ./build/suspend locks check 60
+      - name: The same, scrubbed and uncached
+        env:
+          BLOOD_RT_NOCACHE: 1
+          BLOOD_RT_SCRUB: 1
+        run: ./build/suspend locks check 60
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
   live:
     name: live edit, native and Wasm [blocks]
     needs: build

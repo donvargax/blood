@@ -53,6 +53,8 @@ Why the fork is built this way, what was not chosen and what that costs:
 - [The host resumes a library's paused calls](docs/suspend-decisions/libraries.md)
 - [Loop checks are off unless a build asks for them](docs/suspend-decisions/loop-checks.md)
 - [A build can ask for a kernel filter](docs/suspend-decisions/kernel-filter.md)
+- [A stuck queue moves to another thread, and a task that holds a C lock keeps its
+  own](docs/suspend-decisions/stuck-threads.md)
 
 Narrower choices are explained where the code makes them, such as
 [why a runtime wait stays on its thread](std/rt/smwait.blood) and
@@ -93,6 +95,8 @@ for app in webhook-hub bgrep; do
 done
 
 # the local library host alone, with and without --loop-checks
+./build/suspend locks check 60
+./build/suspend locks report 5
 ./build/suspend libdemo
 
 # a program of your own
@@ -137,6 +141,15 @@ start programs can read and run every file. A program with the network right can
 The filter is off by default. [What it gives, stops and leaves
 open](docs/suspend-decisions/kernel-filter.md).
 
+## Long turns and C locks
+
+A task that computes, or blocks in a C call, for about a millisecond no longer holds up the tasks
+queued behind it: another thread takes over its queue. A task that holds a `pthread` mutex or rwlock
+stays on its thread without any mark, and `std.tasks.pinned` does the same for other per-thread state.
+A child can borrow a recursive lock its joining parent holds. This costs lock speed, memory and, on
+the demo server, 6.5% of requests a second: [the numbers and the known
+debts](docs/suspend-decisions/stuck-threads.md).
+
 ## Blood releases
 
 [A workflow](.github/workflows/suspend-release.yml) looks every six hours for a Blood release this branch
@@ -155,7 +168,7 @@ the pushed commit. The same image is also tagged `VERSION.RUN`, such as `0.0.28.
 it is on, then the workflow's run number. Compared part by part as numbers, a higher tag is a newer run.
 The same run checks that image: `check`, the runtime tests, the wait cases, a live edit, programs
 built with the kernel filter, an offline app and a release `libdemo` library built with the image's own
-Clang block publishing; the library and compiler tests, speed runs, the two programs' jobs and an
+Clang block publishing, as do the lock and progress cases; the library and compiler tests, speed runs, the lock report, the two programs' jobs and an
 anonymous pull only report.
 [suspend-checks.yml](.github/workflows/suspend-checks.yml) holds the checks that block and
 [suspend-reports.yml](.github/workflows/suspend-reports.yml) the library, compiler, speed and program
@@ -512,12 +525,17 @@ The implementation and the checks use these settings.
   exits 70. A turn collects up to 256 events. More stay ready for later turns. The descriptor
   table grows to the larger of twice its prior capacity and the descriptor number plus one.
   It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
-  takes 192 bytes and each task record 264 bytes. Long idle descriptor waits can cost four
+  takes 256 bytes and each task record 368 bytes. Long idle descriptor waits can cost four
   extra probes a second.
 - Each carrier keeps 16 free lists for task frames, in 64-byte steps through 1,024 bytes.
   These retain each size class's high-water allocation until process exit. Larger frames,
   frames needing alignment above 16 bytes, threads without a table and builds run with
   `BLOOD_RT_NOCACHE=1` use libc directly.
+- A queue whose task turn has run for 1 ms moves to another thread; the monitor looks every 50 µs
+  and parks after 200 looks with nothing running. A wait in C for a taken recursive or error-checking
+  mutex is retried after 20 µs, doubling to 1 ms. None of these refuses work.
+- `locks check` is given 60 s per case in CI. `locks report` records a case that has not ended after
+  60 s and runs each case 5 times, with 100 tasks blocked in C and 1,000 parked.
 - The loop exits with status 70 when it cannot go on (for example no memory or no thread).
 - `cases` allows 6 s per process with the argument above, then 1 s before a forced kill.
   It uses 65 pipe readers, 200 jobs and threads, 5,000 waits in `wave`, a 1.5 s computing task

@@ -99,7 +99,7 @@ jobs:
       - name: Comment
         shell: bash
         run: |
-          blocking='blood check on std and compiler, the runtime tests, the wait cases, a live edit (native and Wasm), programs built with the kernel filter, an offline app and a release libdemo library built with the image'\''s own Clang'
+          blocking='blood check on std and compiler, the runtime tests, the wait cases, the lock and progress cases, a live edit (native and Wasm), programs built with the kernel filter, an offline app and a release libdemo library built with the image'\''s own Clang'
           reporting='the library and compiler tests against known failures, and the speed runs'
           if [ "$STATE" = conflict ]; then
             verdict="**Conflicts: no check ran.** Someone has to resolve them on this branch."

@@ -1,0 +1,24 @@
+name: previous suspend compiler
+description: >-
+  Lays out the compiler of an earlier commit's published image in build/previous, if it has one.
+inputs:
+  commit:
+    description: Full commit id
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: The previous tip's compiler, if it has an image
+      shell: bash
+      env:
+        BEFORE: ${{ inputs.commit }}
+      run: |
+        previous="ghcr.io/donvargax/blood-suspend:$BEFORE"
+        if docker pull "$previous"; then
+          mkdir -p build/previous
+          image=$(docker create "$previous")
+          for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/previous/$part"; done
+        else
+          echo "No image for the previous tip: comparing without it."
+        fi

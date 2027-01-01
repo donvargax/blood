@@ -1,0 +1,19 @@
+// Migration rules for the suspend fork's next release, on a Blood 0.0.28 base
+// (schema_version 1). Upstream Blood's own v0.0.29 is not imported here. It has a
+// file of this name: when it is merged, keep its header and rules and add these
+// bullets to them.
+//
+// - A program may now define `pthread_mutex_lock` or `pthread_mutex_unlock`
+//   without the compiler reporting a collision with a runtime symbol. On Linux,
+//   `std` defines both, and the other pthread mutex and rwlock calls, to count
+//   the locks a task holds: remove a program's own definitions.
+// - Linux tasks: when one task turn runs for about a millisecond, another thread
+//   takes over its queue. A task's thread can therefore change across a wait, so
+//   thread-local state of a C library may differ afterwards. A task that holds a
+//   pthread mutex or rwlock keeps its thread; for other per-thread state, run the
+//   code in `std.tasks.pinned`.
+Migration {
+    schema_version: 1
+    to: "0.0.29"
+    rules: []
+}

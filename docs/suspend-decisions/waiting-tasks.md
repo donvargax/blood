@@ -36,9 +36,9 @@ written in Blood resumes the frames on a few threads. The program's source does 
 
 - Only a wait the compiler and runtime know about parks. A C call outside
   [their list](../../compiler/llvm/task_io.blood) holds its thread, along with every task queued there.
-- Nothing preempts a task that computes without waiting.
-- A started task never moves to another thread ([why](../../std/rt/smloop.blood)), so a busy thread
-  delays its own tasks while others sit idle.
+- Nothing preempts a task that computes without waiting. Its queue moves to another thread
+  ([stuck queues](stuck-threads.md)).
+- A started task stays in its queue, so a busy queue delays its own tasks while others sit idle.
 - The measured builds served fewer requests a second than the C++ passes did
   ([comparison](../../README.md#all-four-builds-in-alternating-order), which also says how the two
   differ in behaviour).

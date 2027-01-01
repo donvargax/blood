@@ -1,0 +1,10 @@
+Package {
+    name: "locks"
+    entry: "locks.main"
+    ffi: Ffi {
+        symbols: [
+            "malloc", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock",
+            "pthread_mutex_unlock", "pthread_mutexattr_init", "pthread_mutexattr_settype", "sleep",
+        ]
+    }
+}

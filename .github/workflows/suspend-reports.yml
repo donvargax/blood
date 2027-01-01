@@ -71,18 +71,9 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: ./.github/actions/suspend-compiler
-      - name: The previous tip's compiler, if it has an image
-        env:
-          BEFORE: ${{ inputs.previous }}
-        run: |
-          previous="ghcr.io/donvargax/blood-suspend:$BEFORE"
-          if docker pull "$previous"; then
-            mkdir -p build/previous
-            image=$(docker create "$previous")
-            for part in blood share std-store; do docker cp "$image:/opt/blood-suspend/$part" "build/previous/$part"; done
-          else
-            echo "No image for the previous tip: comparing with stock only."
-          fi
+      - uses: ./.github/actions/suspend-previous
+        with:
+          commit: ${{ inputs.previous }}
       - name: Load the demo server, the arms taking turns
         shell: bash
         run: |
@@ -91,6 +82,30 @@ jobs:
           ulimit -n "$(ulimit -Hn)"
           ./build/suspend demo
           ./build/suspend compare 10000 10 3
+      - name: Deliberate failure
+        if: inputs.fail == github.job
+        run: exit 1
+
+  locks:
+    name: lock and scheduling numbers [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/suspend-compiler
+      - uses: ./.github/actions/suspend-previous
+        with:
+          commit: ${{ inputs.previous }}
+      - name: Stall gaps, lock costs, joins, memory and threads, the arms taking turns
+        run: ./build/suspend locks report 5
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: lock-report
+          path: build/locks/results.jsonl
       - name: Deliberate failure
         if: inputs.fail == github.job
         run: exit 1
@@ -110,10 +125,13 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: ./.github/actions/suspend-compiler
+      - uses: ./.github/actions/suspend-previous
+        with:
+          commit: ${{ inputs.previous }}
       - name: Its own tests, built with the fork
         run: ./build/suspend apps test ${{ matrix.app }}
       # The comparison and the profiles also run when the tests fail.
-      - name: The same work, built by stock and by the fork
+      - name: The same work, built by stock, the previous tip and the fork
         if: ${{ !cancelled() }}
         run: ./build/suspend apps compare ${{ matrix.app }} 6
       - name: Profile both builds

@@ -1,0 +1,138 @@
+/// The program in tools/suspend/locks, built and run case by case, each in a fresh process.
+///     suspend locks check SECONDS [ARM]   the cases with one right answer, at widths 1, 2 and the
+///                                         default, built by build/ARM (the fork unless said); a
+///                                         case that has not ended after SECONDS fails
+///     suspend locks report RUNS           numbers, stock and the fork (and build/previous, if it is
+///                                         there) in alternating order on the same cores
+/// A report run fails nothing: its lines and medians are left in build/locks/results.jsonl.
+namespace suspend
+
+/// How long a report's case may run before it is recorded as not ended. Stock does not end some.
+priv const REPORT_SECONDS: str = "60"
+
+priv fn locks_build(arm: str, out: str, tmp: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let here = root()?
+    must([
+        "env", "BLOOD_CACHE_DIR=$tmp/cache-$arm", "$here/build/$arm/blood", "--db", "$tmp/db-$arm",
+        "build", "--release", "locks.main", "-o", out.clone(),
+    ], "$here/tools/suspend/locks")?
+}
+
+/// Run one case; its exit code (124 when it did not end) and what it printed.
+priv fn locks_run(binary: str, width: str, case: str, seconds: str) -> (u64, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["env", "-u", "BLOOD_THREADS"]
+    if width != "default" { argv.push("BLOOD_THREADS=$width") }
+    for part in ["timeout", "-k", "1s"] { argv.push(part.clone()) }
+    argv.push("${seconds}s")
+    argv.push(binary.clone())
+    argv.push(case.clone())
+    let cmd = command_of(argv)
+    cmd.stderr = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(cmd)?
+    let code = match out.status {
+        .Code { code } => code.to_u64()
+        .Signal { number } => 128 + number.to_u64()
+        .Unknown => 1u64
+    }
+    (code, out.stderr.trim())
+}
+
+priv fn locks_check(seconds: str, arm: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Failed } {
+    let here = root()?
+    std.sys.Fs.make_dir_all("$here/build/bin")?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let binary = "$here/build/bin/locks-$arm"
+    locks_build(arm.clone(), binary.clone(), tmp)?
+    let failed = 0u64
+    for width in ["1", "2", "default"] {
+        for case in ["spin", "parallel", "relock", "behind", "intrude", "contend"] {
+            let (code, said) = locks_run(binary, width, case, seconds.clone())?
+            let right = code == 0 && said.starts_with("right ")
+            say("$arm width=$width case=$case exit=$code ${if right { "ok" } else { "FAILED" }} $said")?
+            if !right { failed += 1 }
+        }
+    }
+    if failed != 0 { fail Failed { what: "$failed lock cases failed" } }
+}
+
+/// The values of one number of one case at one width, by arm.
+priv struct Sample {
+    priv key: str
+    priv arm: str
+    priv values: Vec<u64>
+}
+
+priv fn keep(mut samples: Vec<Sample>, key: str, arm: str, value: u64) {
+    for s in mut samples {
+        if s.key == key && s.arm == arm {
+            s.values.push(value)
+            return
+        }
+    }
+    samples.push(Sample { key: key.clone(), arm: arm.clone(), values: [value] })
+}
+
+/// A line for each number: how many runs gave it, and their median, least and most.
+priv fn summaries(samples: Vec<Sample>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in samples {
+        let sorted = s.values.clone()
+        sorted.sort()
+        out.push("{\"summary\":\"${s.key}\",\"arm\":\"${s.arm}\",\"ended\":${sorted.len()},\"median\":${median(s.values.clone())},\"min\":${sorted[0]},\"max\":${sorted[sorted.len() - 1]}}")
+    }
+    out
+}
+
+priv fn locks_report(runs: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Failed } {
+    if runs == 0 { fail Failed { what: "RUNS has to be at least 1" } }
+    let here = root()?
+    std.sys.Fs.make_dir_all("$here/build/locks")?
+    let tmp = scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let arms: Vec<str> = ["stock"]
+    if std.sys.Fs.exists("$here/build/previous/blood")? { arms.push("previous") }
+    arms.push("fork")
+    for arm in arms { locks_build(arm.clone(), "$here/build/locks/bin-$arm", tmp)? }
+    let cases: Vec<(str, str)> = [
+        ("pairs", "default"), ("hammer", "default"), ("join", "default"), ("eight", "1"), ("eight", "default"),
+        ("gap-compute", "1"), ("gap-compute", "default"), ("gap-c", "1"), ("gap-c", "default"),
+        ("gap-lock", "1"), ("gap-lock", "default"), ("blocked", "default"), ("parked", "default"),
+        ("crossed", "default"),
+    ]
+    let samples = Vec.new<Sample>()
+    let all = ""
+    let path = "$here/build/locks/results.jsonl"
+    for c in cases {
+        let (case, width) = (c.0.clone(), c.1.clone())
+        for run in 1..=runs {
+            for i in 0..arms.len() {
+                // Even runs go the other way round, so that no arm is always first.
+                let arm = if run % 2 == 1 { arms[i].clone() } else { arms[arms.len() - 1 - i].clone() }
+                let before = load1()?
+                let (code, said) = locks_run("$here/build/locks/bin-$arm", width, case, REPORT_SECONDS)?
+                if code == 0 {
+                    for word in words(said) {
+                        let pair = word.split("=")
+                        if pair.len() == 2 {
+                            try { keep(mut samples, "$case width=$width ${pair[0]}", arm, std.num.parse_u64(pair[1])?) }
+                            catch { std.Malformed { .. } => (), std.Overflow { .. } => () }
+                        }
+                    }
+                }
+                let text = said.replace("\"", "'").replace("\n", " | ")
+                let line = "{\"case\":\"$case\",\"width\":\"$width\",\"arm\":\"$arm\",\"run\":$run,\"load1_before\":$before,\"exit\":$code,\"said\":\"$text\"}"
+                say(line)?
+                all.push("$line\n")
+                std.sys.write_text(path, all)?
+            }
+        }
+    }
+    for line in summaries(samples) {
+        say(line)?
+        all.push("$line\n")
+    }
+    std.sys.write_text(path, all)?
+}
