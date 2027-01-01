@@ -533,8 +533,8 @@ The implementation and the checks use these settings.
   These retain each size class's high-water allocation until process exit. Larger frames,
   frames needing alignment above 16 bytes, threads without a table and builds run with
   `BLOOD_RT_NOCACHE=1` use libc directly.
-- A queue whose task turn has run for 1 ms moves to another thread; the monitor looks every 50 µs
-  and parks after 200 looks with nothing running. A wait in C for a taken recursive or error-checking
+- A queue whose task turn has run for 1 ms moves to another thread. The monitor sleeps until the
+  earliest such deadline and parks when idle. A wait in C for a taken recursive or error-checking
   mutex is retried after 20 µs, doubling to 1 ms. None of these refuses work.
 - `locks check` is given 60 s per case in CI. `locks report` records a case that has not ended after
   60 s and runs each case 5 times, with 100 tasks blocked in C and 1,000 parked.

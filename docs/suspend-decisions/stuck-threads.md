@@ -9,9 +9,13 @@ the same thread.
 
 ## Decision
 
-- A monitor thread looks at the queues every 50 µs while a task runs. When one task turn has run for
-  1 ms, it gives the queue to a spare thread, starting one if none is free. The old thread finishes
-  the turn, hands its task back if it parked, and becomes a spare.
+- Each queue publishes a monotonic start time and a turn number before it runs a task. A monitor
+  sleeps until the first turn reaches 1 ms. It can take the queue only if the turn number still
+  matches. It gives the queue to a spare thread, starting one if none is free. The old thread
+  finishes the turn, hands its task back if it parked, and becomes a spare.
+- With no turn running, the monitor announces that it is parking and checks the queues again.
+  The next turn wakes it. A queue that starts a turn during a scan can need a spare at the
+  earliest 1 ms after the scan began, so the monitor caps its sleep at that deadline.
 - A started task stays in its queue, so it can resume on a different thread. The compiler asks for
   the thread's address again after each suspend, and a scope belongs to its task, not to a thread.
 - A task that holds a `pthread` mutex or rwlock keeps its thread. `std` defines the program's lock
@@ -23,6 +27,9 @@ the same thread.
 
 ## Not chosen
 
+- **Sampling every 50 µs**, as in the measurements below. A task saved a clock read per turn,
+  but even short bursts kept the monitor polling for 200 idle samples. The start time lets the
+  monitor sleep through short turns and counts time before the monitor first gets to run.
 - **Queues that stay on their thread** (this fork before). A long turn delayed everything behind it,
   and an unrelated task on the same thread could enter a recursive lock that a parked task held.
 - **Running the children of a lock holder one at a time on its thread.** Tried: a holder that computed
@@ -93,8 +100,8 @@ every one of 10,000 demo clients pinned it served 9,624 of them at 19,226 reques
 
 ## Numbers
 
-None refuses work. The monitor looks every 50 µs and moves a queue after a 1 ms turn; after 200 looks
-with nothing running it parks until a task runs again. A task waiting for a taken recursive or
+None refuses work. The monitor moves a queue after a 1 ms turn, subject to scheduling delay.
+A task waiting for a taken recursive or
 error-checking mutex waits in C for 20 µs, doubling to 1 ms, then asks again whether it may borrow it.
 Spare threads have no cap and are not ended. A failure to start a thread ends the program with status
 70.

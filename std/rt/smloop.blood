@@ -75,6 +75,9 @@ priv const C_SEQ: u64 = 200
 /// Tasks that parked on a thread that had lost the queue, linked by T_BACK.
 priv const C_BACK: u64 = 208
 priv const C_NEXT: u64 = 216
+/// Monotonic start of the turn published in C_CALL. Not an identity: two
+/// successive turns can start on the same clock reading.
+priv const C_STARTED: u64 = 224
 priv const SM_GONE: u64 = 1
 // a spare thread's record
 priv const M_WORD: u64 = 0u64
@@ -83,14 +86,9 @@ priv const M_NEXT: u64 = 16u64
 priv const M_BYTES: u64 = 24u64
 /// The argument that makes a carrier entry the monitor instead.
 priv const SM_MONITOR_ARG: u64 = 1
-// Chosen by measurement on one machine; none of them limits work.
-/// A task turn (file call, C call or computation) seen running this long
+/// A task turn (file call, C call or computation) running this long
 /// gives its queue to another thread.
 priv const SM_LONG_NS: u64 = 1_000_000
-/// How often the monitor looks while any task is running.
-priv const SM_TICK_NS: u64 = 50_000
-/// Looks that found no running task before the monitor parks.
-priv const SM_IDLE_LOOKS: u64 = 200
 /// Print one line per handover. A trace build turns this on.
 priv const SM_TRACE: bool = false
 priv const C_WAKE: u64 = 8u64;
@@ -828,6 +826,7 @@ priv fn sm_private() -> u64 {
 priv fn sm_slice_enter(c: u64) -> u64 {
     let n = rt_load_u64(c, C_SEQ) + 2
     rt_store_u64(c, C_SEQ, n)
+    atomic_store_at<u64>(c + C_STARTED, monotonic_ns(), .Relaxed)
     atomic_store_at<u64>(c + C_CALL, n, .SeqCst)
     let word = sm_state() + SM_MONITOR
     if atomic_load_at<u32>(word, .SeqCst) != 0 {
@@ -940,41 +939,55 @@ priv fn sm_call_running(state: u64) -> bool {
     false
 }
 
-/// One thread that hands over the queue of a turn it has seen for [[SM_LONG_NS]].
-/// Turns are numbered, so the owner never reads the clock for this.
+priv enum TurnCheck {
+    Idle,
+    Running { until: u64 },
+    Taken,
+}
+
+/// The mark publishes its start time. A later turn may replace the time,
+/// but only the *same* mark can lose ownership. No task pointer is inspected.
+@overflow(wrap)
+priv fn check_turn(c: u64, now: u64) -> TurnCheck {
+    let mark = atomic_load_at<u64>(c + C_CALL, .SeqCst)
+    if mark <= SM_GONE { return .Idle }
+    let start = atomic_load_at<u64>(c + C_STARTED, .Relaxed)
+    if now.saturating_sub(start) < SM_LONG_NS {
+        // A turn on a queue already scanned might start at `now`.
+        return .Running { until: std.num.min(start, now).saturating_add(SM_LONG_NS) }
+    }
+    let (_, won) = atomic_cas_at<u64>(c + C_CALL, mark, SM_GONE, .SeqCst, .SeqCst)
+    if won { .Taken } else { .Idle }
+}
+
+/// Sleep until the oldest turn can need a spare. A turn starting after
+/// the scan began cannot need one sooner. With no running turns, announce
+/// the park and recheck against [[sm_slice_enter]] before sleeping.
 @overflow(wrap)
 priv fn sm_monitor(state: u64) {
     let word = state + SM_MONITOR
     let n = rt_load_u64(state, SM_CARRIERS)
-    // For each carrier: the turn last seen and when it was first seen.
-    let seen = sm_zeroed(n * 16)
-    let idle = 0u64
     while state != 0 { // the monitor has no end
         let now = monotonic_ns()
-        let busy = false
+        let due = 0u64
         for i in 0..n {
             let c = state + SM_FIRST_CARRIER + i * C_STRIDE
-            let mark = atomic_load_at<u64>(c + C_CALL, .SeqCst)
-            if mark <= SM_GONE { continue }
-            busy = true
-            if mark != rt_load_u64(seen, i * 16) {
-                rt_store_u64(seen, i * 16, mark)
-                rt_store_u64(seen, i * 16 + 8, now)
-                continue
+            match check_turn(c, now) {
+                .Idle => (),
+                .Running { until } => if due == 0 || until < due { due = until },
+                .Taken => sm_give(c),
             }
-            if now.saturating_sub(rt_load_u64(seen, i * 16 + 8)) < SM_LONG_NS { continue }
-            let (_, won) = atomic_cas_at<u64>(c + C_CALL, mark, SM_GONE, .SeqCst, .SeqCst)
-            if won { sm_give(c) }
         }
-        idle = if busy { 0 } else { idle + 1 }
-        if idle > SM_IDLE_LOOKS {
+        if due == 0 {
             atomic_store_at<u32>(word, 1, .SeqCst)
             if !sm_call_running(state) { std.rt.park_u32_raw(word, 1) }
             atomic_store_at<u32>(word, 0, .SeqCst)
-            idle = 0
-            continue
+        } else {
+            let left = std.num.min(SM_LONG_NS, due.saturating_sub(monotonic_ns()))
+            if left != 0 {
+                let _ = provide { SmSys } { SmSys.ppoll(0, 0, std.sys.poll_timespec(.Some(left)), 0) }
+            }
         }
-        let _ = provide { SmSys } { SmSys.ppoll(0, 0, std.sys.poll_timespec(.Some(SM_TICK_NS)), 0) }
     }
 }
 

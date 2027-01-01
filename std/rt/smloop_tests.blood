@@ -1,5 +1,30 @@
 namespace std.rt
 
+test "the monitor takes only the running turn and checks it from its start" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let c = sm_zeroed(C_STRIDE)
+    defer rt_free(c)
+    let start = 17u64
+    let due = start + SM_LONG_NS
+    assert check_turn(c, due) is .Idle
+    atomic_store_at<u64>(c + C_STARTED, start, .Relaxed)
+    atomic_store_at<u64>(c + C_CALL, 2, .SeqCst)
+    // A later start seen during a scan cannot delay checks for earlier queues.
+    assert check_turn(c, start - 1) is .Running { until } && until == due - 1
+    assert check_turn(c, due - 1) is .Running { until } && until == due
+    assert sm_slice_leave(c, 2)
+    assert check_turn(c, due) is .Idle
+    // The clock can repeat. The turn number must still distinguish the owners.
+    atomic_store_at<u64>(c + C_CALL, 4, .SeqCst)
+    assert !sm_slice_leave(c, 2)
+    assert check_turn(c, due) is .Taken
+    assert !sm_slice_leave(c, 4)
+    assert check_turn(c, due + 1) is .Idle
+}
+
 test "carrier timers keep exact deadlines and removal indices through growth and cancellation" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")
