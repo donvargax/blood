@@ -12,7 +12,8 @@ stock task and wait behaviour.
   edit only when the check passes.
 - `try` checks an edit and runs the tests you name without recording it.
 - `check` after an edit that adds names binds the files the edit can reach instead of staging the
-  whole program again. `BLOOD_CHECKOUT_FULL=1` turns that path off, to compare its verdict.
+  whole program again. `BLOOD_CHECKOUT_FULL=1` turns that path off, to compare its verdict. A check of a named
+  package that has its own store head takes the full stage, as stock does.
 
 ## Kernel filter
 
