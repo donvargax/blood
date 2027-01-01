@@ -64,8 +64,23 @@ test "stack lifetimes bracket two disjoint buffers from in-place construction th
         let cc = ir_judge_cc()
         assert cc != ""
         ir_judge(cc, "stack-lifetime", ir)?
+        // The borrow lasts until the callee has returned, including every
+        // park and resume inside the call. The next buffer can then reuse it.
+        input.pause_defs = [0, 1]
+        let task = emit_fn_unit(input)?
+        assert task.count("call void @llvm.lifetime.") == 8
+        let first_resume = task.find("call void @llvm.coro.resume")?
+        let first_end = task.rfind("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_0)")?
+        let second_start = task.rfind("call void @llvm.lifetime.start.p0(i64 4096, ptr %slot_1)")?
+        let second_resume = task.rfind("call void @llvm.coro.resume")?
+        let second_end = task.rfind("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_1)")?
+        assert first_resume < first_end && first_end < second_start
+        assert second_start < second_resume && second_resume < second_end
+        ir_judge(cc, "resumable-lifetime", task)?
     }
     input.callees[0].body_nocapture = false
+    assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
+    input.pause_defs = []
     assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
 }
 
