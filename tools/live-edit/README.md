@@ -1,6 +1,6 @@
 # Blood with live editing
 
-This branch is Blood v0.0.29 (`e81cbcb1`) plus a server that keeps a program's source and checks
+This branch is Blood v0.0.30 (`c28f0905`) plus a server that keeps a program's source and checks
 each edit to it, and a build switch for a [kernel filter](#kernel-filter). The standard library and
 the packages are stock's, and without that switch so is code generation, so a program it builds has
 stock task and wait behaviour.
@@ -70,8 +70,8 @@ consumer that runs as a different user has to open them when it copies `share`.
 
 [`live-edit.yml`](../../.github/workflows/live-edit.yml) runs on a push to `live-edit` and publishes
 `ghcr.io/donvargax/blood-live-edit:<commit>` when the blocking jobs pass. To run the checks by hand,
-put stock v0.0.29 in `build/stock`, this compiler with its `share` and `std-store` in `build/fork`,
-a checkout of `e81cbcb1` in `build/stock-tree`, and LLVM 23 on `PATH`, then from the repository root:
+put stock v0.0.30 in `build/stock`, this compiler with its `share` and `std-store` in `build/fork`,
+a checkout of `c28f0905` in `build/stock-tree`, and LLVM 23 on `PATH`, then from the repository root:
 
 ```sh
 (cd tools/live-edit/ci && ../../../build/stock/blood build --release live.main -o ../../../build/live)
