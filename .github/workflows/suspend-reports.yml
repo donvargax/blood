@@ -1,7 +1,7 @@
 name: suspend reports
 
 # The checks that only report: a failure shows on the job and nowhere else (`continue-on-error`), and
-# nothing waits for them. They use the artifact `image` that suspend-checks.yml left in the same run.
+# nothing waits for them. They use the artifact `suspend-image` that suspend-checks.yml left in the same run.
 # Like there, no job here may get write access, because it runs the candidate's code.
 
 on:

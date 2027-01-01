@@ -154,13 +154,13 @@ debts](docs/suspend-decisions/stuck-threads.md).
 
 ## Blood releases
 
-[A workflow](.github/workflows/suspend-release.yml) looks every six hours for a Blood release this branch
-does not have. It opens a pull request that merges it, assigned to the repository's owner, runs the same
-checks on it and comments with the result and a link to the run. A merge with conflicts opens a draft with
-the markers committed and runs no check; that run fails, as does one with a failed blocking check. The
-pull request keeps `.github/workflows` as `suspend` has it, because the run's token may not change those
-files, and lists upstream's changes to them. Upgrade notes and migration rules are not checked. Nothing is
-merged by the workflow.
+[A workflow](.github/workflows/suspend-release.yml) looks every six hours for a Blood release that this
+branch or `live-edit` does not have. For each it opens its own pull request that merges it, assigned to the
+repository's owner, runs that branch's checks on it and comments with the result and a link to the run. A
+merge with conflicts opens a draft with the markers committed and runs no check; that run fails, as does one
+with a failed blocking check. Each pull request keeps `.github/workflows` as the branch it merges into has
+it, because the run's token may not change those files, and lists upstream's changes to them. Upgrade notes
+and migration rules are not checked. Nothing is merged by the workflow.
 
 ## Image
 

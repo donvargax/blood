@@ -5,7 +5,7 @@ name: suspend checks
 # only report are in suspend-reports.yml; move a job between the two files to change what it does.
 # Called by suspend-image.yml for a push and by suspend-release.yml for a release candidate. It only
 # reads: no job here may get write access, because it runs the candidate's code. The image is left in
-# the run as the artifact `image`.
+# the run as the artifact `suspend-image`.
 
 on:
   workflow_call:
@@ -44,7 +44,7 @@ jobs:
       # The checks and `publish` use this image, so what is pushed is what was checked.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: image
+          name: suspend-image
           path: ${{ runner.temp }}/image.tar.zst
 
   check:
@@ -178,7 +178,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: image
+          name: suspend-image
           path: ${{ runner.temp }}/image
       - name: Load the image
         shell: bash

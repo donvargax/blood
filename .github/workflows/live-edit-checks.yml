@@ -1,0 +1,107 @@
+name: live-edit checks
+
+# The blocking jobs of the live-edit branch's .github/workflows/live-edit.yml, run on the commit `ref`.
+# Called by suspend-release.yml for a release candidate of `live-edit`, whose own workflow only runs on
+# a push there. A job changed in one file has to be changed in the other. It only reads: no job here may
+# get write access, because it runs the candidate's code. The image is left in the run as the artifact
+# `image`, the name the candidate's .github/actions/live-edit-compiler downloads.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Full commit id to build and check
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: ${{ inputs.ref }}
+  IMAGE: ghcr.io/donvargax/blood-live-edit:${{ inputs.ref }}
+  BLOOD_CACHE_DIR: /home/runner/work/_temp/blood-cache
+
+jobs:
+  build:
+    name: build [blocks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build
+        run: docker build -f tools/live-edit/Dockerfile --label "org.opencontainers.image.revision=$CANDIDATE" -t "$IMAGE" .
+      - name: Save
+        shell: bash
+        run: docker save "$IMAGE" | zstd -o "$RUNNER_TEMP/image.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar.zst
+
+  check:
+    name: check std and compiler [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: build/fork/blood --db "$RUNNER_TEMP/db" check std/ compiler/
+
+  tests:
+    name: live-editing tests against stock [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: ./build/live suite editing
+
+  live:
+    name: live edit, tasks and waits [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Import, try, edit, check again, build and run
+        run: ./build/live edit
+      - name: Tasks and waits, stock and this compiler
+        run: ./build/live waits
+
+  filter:
+    name: kernel filter [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Build filtered programs and run them
+        run: build/fork/blood --db "$RUNNER_TEMP/db" test compiler/drive/kernel_filter_tests.blood
+
+  offline:
+    name: offline crypto and TLS app [blocks]
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - name: Build and run the app with no network
+        run: docker build --network none --progress plain --build-arg IMAGE="$IMAGE" tools/live-edit/offline

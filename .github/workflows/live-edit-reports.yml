@@ -1,0 +1,38 @@
+name: live-edit reports
+
+# The jobs of the live-edit branch's .github/workflows/live-edit.yml that only report, run on the
+# commit `ref` with the artifact `image` that live-edit-checks.yml left in the same run. No job here may
+# get write access, because it runs the candidate's code.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Full commit id that was built
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: ${{ inputs.ref }}
+  IMAGE: ghcr.io/donvargax/blood-live-edit:${{ inputs.ref }}
+  BLOOD_CACHE_DIR: /home/runner/work/_temp/blood-cache
+
+jobs:
+  suite:
+    name: ${{ matrix.shard }} tests against stock [reports]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [std, check, drive, backend, analysis, rest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/live-edit-compiler
+      - run: ./build/live suite ${{ matrix.shard }}

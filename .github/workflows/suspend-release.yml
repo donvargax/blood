@@ -1,14 +1,15 @@
 name: suspend release
 
-# Looks for a Blood release this fork does not have yet and opens a pull request that merges it into
-# `suspend`, with the checks of suspend-checks.yml and suspend-reports.yml run on it. tools/suspend/release.blood does the
-# merge and says what is in the pull request. Nothing here approves or merges: after a scan,
-# `suspend` is fast-forwarded to the checked commit by hand.
+# Looks for a Blood release that `suspend` or `live-edit` does not have yet and opens a pull request that
+# merges it into that branch, one for each. The checks run on the candidate are suspend-checks.yml and
+# suspend-reports.yml, or live-edit-checks.yml and live-edit-reports.yml. tools/suspend/release.blood does
+# the merge and says what is in the pull request. Nothing here approves or merges: after a scan, the
+# branch is fast-forwarded to the checked commit by hand.
 #
-# Only `open` and `report` have write access, and neither builds or runs anything from the candidate.
-# `open` builds the release tool from `suspend` before it merges.
+# Only the `open` and `report` jobs of each branch have write access, and none of them builds or runs
+# anything from the candidate. The `open` jobs build the release tool from `suspend` before they merge.
 #
-# Who is told: the pull request is assigned to the repository's owner, and a conflict or a failed
+# Who is told: each pull request is assigned to the repository's owner, and a conflict or a failed
 # blocking check makes the run fail.
 
 on:
@@ -44,20 +45,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/install-clang-23
-        with:
-          packages: clang-23 lld-23
-      - name: Build the release tool from suspend
-        shell: bash
-        run: |
-          mkdir -p build/stock
-          version=$(sed -n 's|.*/releases/download/v\([^/]*\)/.*|\1|p' tools/suspend/Dockerfile | head -1)
-          release="https://github.com/anomalyco/blood/releases/download/v$version"
-          curl -fsSL --output-dir build -O "$release/blood-$version-linux-x86_64.tar.gz" -O "$release/SHA256SUMS.txt"
-          (cd build && sha256sum -c --ignore-missing SHA256SUMS.txt)
-          tar -xzf "build/blood-$version-linux-x86_64.tar.gz" -C build/stock
-          export PATH=/usr/lib/llvm-23/bin:$PATH
-          (cd tools/suspend && BLOOD_CACHE_DIR="$RUNNER_TEMP/blood-cache" ../../build/stock/blood --db "$RUNNER_TEMP/db" build suspend.main -o ../../build/suspend)
+      - uses: ./.github/actions/build-release-tool
       - name: Merge the release and open the pull request
         id: release
         env:
@@ -65,6 +53,35 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ASSIGNEE: ${{ github.repository_owner }}
         run: ./build/suspend release suspend
+
+  open-live-edit:
+    name: open the live-edit pull request
+    # As `open`, and apart from it: a failure of one leaves the other to run.
+    if: >-
+      github.ref == 'refs/heads/suspend' &&
+      (github.event_name == 'schedule' || github.event.repository.default_branch == 'suspend')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      state: ${{ steps.release.outputs.state }}
+      sha: ${{ steps.release.outputs.sha }}
+      pr: ${{ steps.release.outputs.pr }}
+      base_sha: ${{ steps.release.outputs.base_sha }}
+    steps:
+      # The whole history, for the merge. The credential stays, for the push of the release branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/build-release-tool
+      - name: Merge the release and open the pull request
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSIGNEE: ${{ github.repository_owner }}
+        run: ./build/suspend release live-edit
 
   checks:
     needs: open
@@ -101,6 +118,61 @@ jobs:
         run: |
           blocking='blood check on std and compiler, the runtime tests, the wait cases, the lock and progress cases, a live edit (native and Wasm), programs built with the kernel filter, an offline app and a release libdemo library built with the image'\''s own Clang'
           reporting='the library and compiler tests against known failures, and the speed runs'
+          if [ "$STATE" = conflict ]; then
+            verdict="**Conflicts: no check ran.** Someone has to resolve them on this branch."
+          elif [ "$RESULT" = success ]; then
+            verdict="**Blocking checks passed** on \`$SHA\`. It waits for a scan, then a fast-forward.
+
+          Blocking: $blocking.
+          Reporting only, look at their jobs in the run: $reporting."
+          else
+            verdict="**A blocking check did not pass** (result: $RESULT) on \`$SHA\`. Someone has to fix this branch; the failed job is in the run.
+
+          Blocking: $blocking.
+          Reporting only: $reporting."
+          fi
+          gh pr comment "$PR" --body "$verdict
+
+          Run: $RUN_URL"
+          echo "$verdict ($PR)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail the run on a conflict
+        if: env.STATE == 'conflict'
+        run: exit 1
+
+  live-edit-checks:
+    needs: open-live-edit
+    if: needs.open-live-edit.outputs.state == 'clean'
+    uses: ./.github/workflows/live-edit-checks.yml
+    with:
+      ref: ${{ needs.open-live-edit.outputs.sha }}
+
+  live-edit-reports:
+    needs: [open-live-edit, live-edit-checks]
+    # Also after a blocking check has failed.
+    if: ${{ !cancelled() && needs.open-live-edit.outputs.state == 'clean' }}
+    uses: ./.github/workflows/live-edit-reports.yml
+    with:
+      ref: ${{ needs.open-live-edit.outputs.sha }}
+
+  live-edit-report:
+    name: report on the live-edit pull request
+    needs: [open-live-edit, live-edit-checks]
+    if: ${{ !cancelled() && (needs.open-live-edit.outputs.state == 'clean' || needs.open-live-edit.outputs.state == 'conflict') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.open-live-edit.outputs.pr }}
+      SHA: ${{ needs.open-live-edit.outputs.sha }}
+      STATE: ${{ needs.open-live-edit.outputs.state }}
+      RESULT: ${{ needs.live-edit-checks.result }}
+    steps:
+      - name: Comment
+        shell: bash
+        run: |
+          blocking='blood check on std and compiler, the live-editing tests against stock, a live edit with tasks and waits, programs built with the kernel filter and an offline app'
+          reporting='the std, check, drive, backend, analysis and rest tests against stock'
           if [ "$STATE" = conflict ]; then
             verdict="**Conflicts: no check ran.** Someone has to resolve them on this branch."
           elif [ "$RESULT" = success ]; then
