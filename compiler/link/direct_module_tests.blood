@@ -633,16 +633,36 @@ test "a test batch refuses a repeated unit and record_unique_symbol a symbol col
     }
 }
 
-test "unit_edges_of marks plain CCall to blood_rt_run_job as CallsClosures" {
+test "a runtime job has indirect costs but only a Blood closure call can return a pause" {
+    let job = fixture_uid(blood.Hash { a: 1, b: 0, c: 0, d: 0 })
+    let caller = fixture_uid(blood.Hash { a: 2, b: 0, c: 0, d: 0 })
+    let refs: Vec<Option<DefRef>> = [.Some(.Unit { id: job })]
+    let run = dm_ccall_op("blood_rt_run_job", .Plain, [])
+    let call = compiler.BirOp.CallFn { dst: 2, callee: 1, args: [] }
+    let edges = Map.new<UnitId, UnitEdges>()
+    edges.insert(caller, dm_edges(caller, .None, [job]))
+    let cases: Vec<Vec<compiler.BirOp>> = [[run.clone()], [call.clone(), run.clone()], [run, call]]
+    for ops in cases {
+        edges.insert(job, unit_edges_of(job, dm_edge_fn(ops.clone(), .None, .None), refs)?)
+        let seeds = Vec.filled(edges.len(), UnitConeSeeds { arena: false, frame: false, alloc: false })
+        let cones = cone_ids_from_seeds(edges, seeds.view_of(), true)
+        for id in [job, caller] {
+            assert cones.arena_cone.contains(id) && cones.frame_cone.contains(id) && cones.alloc_cone.contains(id)
+            assert cones.suspend_cone.contains(id) == (ops.len() > 1)
+        }
+    }
+}
+
+test "unit_edges_of marks plain CCall to blood_rt_run_job as JobsOnly" {
     let rt_u = fixture_uid(blood.Hash { a: 501, b: 0, c: 0, d: 0 })
     let cb_u = fixture_uid(blood.Hash { a: 502, b: 0, c: 0, d: 0 })
 
-    // Plain `blood_rt_run_job` sets CallsClosures, keeps step budget, and records callbacks.
+    // A job keeps the step budget and records explicit callbacks.
     let job_op = dm_ccall_op("blood_rt_run_job", .Plain, [.Some(1)])
     let rt_refs: Vec<Option<DefRef>> = [.Some(.Unit { id: rt_u }), .Some(.Unit { id: cb_u })]
     let rt_e = unit_edges_of(rt_u, dm_edge_fn([job_op], .Some(50), .None), rt_refs)?
     assert rt_e.step_budget is .Limit { max_steps } && max_steps == 50
-    assert rt_e.indirect_calls is .CallsClosures
+    assert rt_e.indirect_calls is .JobsOnly
     assert rt_e.callees == [cb_u]
 
     // Taking the address (`@c_symbol`), indirect C calls, and other symbols stay `None`.

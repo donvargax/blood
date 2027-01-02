@@ -2661,7 +2661,7 @@ fn cohort_step_cone_masked(
         if steps.get_view(cur) is .Some(e) {
             if !(e.step_budget is .UncountedBody) { let _ = counted.insert(cur) }
             for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is .CallsClosures {
+            if !indirect_expanded && !(e.indirect_calls is .None) {
                 indirect_expanded = true
                 for u in rt_make_fns {
                     if steps.get_view(uid_of[u]) is .Some(mf) {

@@ -27,8 +27,11 @@ pub fn quote_def_ref(h: blood.Hash) -> Option<DefRef> {
 @derive(Eq, bind.Pack, Copy)
 pub enum UnitStepBudget { None, Limit { max_steps: u64 }, Excluded, UncountedBody }
 
+/// Both call forms can reach a closure and incur all its effects. Only a Blood
+/// `CallFn` can return a suspended child to its caller. The C job trampoline
+/// runs a separate job to the scheduler boundary and returns void.
 @derive(Eq, bind.Pack, Copy)
-pub enum IndirectCallUse { None, CallsClosures }
+pub enum IndirectCallUse { None, CallsClosures, JobsOnly }
 
 @derive(Eq, Copy)
 pub enum ConstEmitMode { Value, ZeroedTrap }
@@ -202,8 +205,8 @@ pub fn unit_edges_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRe
                 compiler.BirOp.Call { callee } => if bit128_insert(mut clo, mut chi, callee) { push_unique_unit(mut callees, ref_unit_id(refs, callee)?) }
                 compiler.BirOp.CCall { sig } => {
                     // `blood_rt_run_job(code, env)` invokes a Blood closure via `fastcc`.
-                    if sig.kind is .Plain && sig.symbol == "blood_rt_run_job" {
-                        indirect_calls = IndirectCallUse.CallsClosures
+                    if indirect_calls is .None && sig.kind is .Plain && sig.symbol == "blood_rt_run_job" {
+                        indirect_calls = IndirectCallUse.JobsOnly
                     }
                     for ci in 0..sig.callbacks.len() {
                         if sig.callbacks[ci].target is Option.Some(target) && bit128_insert(mut clo, mut chi, target) {
@@ -248,7 +251,7 @@ pub fn step_cone_with_reach(edges: Map<UnitId, UnitEdges>) -> (Set<UnitId>, Set<
         if edges.get_view(cur) is .Some(e) {
             if !(e.step_budget is .UncountedBody) { let _ = counted.insert(cur) }
             for c in e.callees { todo.push(c) }
-            if !indirect_expanded && e.indirect_calls is .CallsClosures {
+            if !indirect_expanded && !(e.indirect_calls is .None) {
                 indirect_expanded = true
                 for i in 0..vals.len { for t in vals[i].make_fn_targets { todo.push(t) } }
             }
