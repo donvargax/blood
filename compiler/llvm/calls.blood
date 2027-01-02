@@ -52,7 +52,16 @@ priv fn push_direct_call_inner(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirM
         CallInlineAttr.Normal
     }
     let ret_pair: (str, str) = if direct_ret {
-        emit_call_result_tail(mut e, mut fe, abi, sym, list, call_inline)
+        let (ty, value) = emit_call_result_tail(mut e, mut fe, abi, sym, list, call_inline)
+        if fe.pause_defs.contains(key) {
+            // The child writes through the original sret pointer or
+            // publishes the words on resume. Both paths must join before
+            // any argument can be dropped or its storage reused.
+            let n = fresh_tmp(mut fe)
+            let result = if ty == "" { "" } else { ir_id("%forward_", n) }
+            task_emit_site(mut e.out, mut fe, n, ty, value, result)
+            (ty, result)
+        } else { (ty, value) }
     } else {
         if fe.pause_defs.contains(key) {
             let (ty, value) = emit_call_result_tail(mut e, mut fe, abi, sym, list, call_inline)

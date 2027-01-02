@@ -23,6 +23,12 @@ ownership rules out further reads or drops. It uses straight-line chains of bloc
 single entry and no early exits to prove that two such lifetimes are disjoint. An escaping
 address, a possible return drop or a second return from `setjmp` can prevent this reuse.
 
+When both arms of a fallible call return the same result unchanged, the callee can write
+directly to the caller's result storage. A result returned in registers instead travels
+through the task's result words on resume. The parent still waits for the child to finish
+before dropping arguments. The compiler keeps the original arms when forwarding could
+skip a step, loop or recursion check.
+
 ## Not chosen
 
 - **A thread for each waiting task**, as stock does. This is the problem itself. Measured here: 200
@@ -60,5 +66,6 @@ address, a possible return drop or a second return from `setjmp` can prevent thi
 
 [Wait cases](../../tools/suspend/cases/main.blood), [run loop tests](../../std/rt/smloop_tests.blood),
 [link tests](../../compiler/link/direct_module_tests.blood),
+[return tests](../../compiler/llvm/llvm_body_tests.blood),
 [lifetime tests](../../compiler/llvm/llvm_lifetime_tests.blood)
 and [pause tests](../../compiler/llvm/task_pause_tests.blood).

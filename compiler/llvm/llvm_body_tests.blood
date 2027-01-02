@@ -813,9 +813,11 @@ priv fn tf_plan_spec(spec: TailFailSpec, ret: RetEmit) -> bool fails { BodyGap }
     plan_tail_fail_module(tf_build_spec(spec), ret, [], [])?.active
 }
 
-priv fn emit_tail_fail_unit(move m: BirModule) -> str fails { Malformed, BodyGap } {
+priv fn emit_tail_fail_unit(move m: BirModule, move pause_defs: Vec<u32> = []) -> str fails { Malformed, BodyGap } {
     let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }
-    let unit_ir = emit_fn_unit(fixture_unit_input(w, 0, .Off, false)?)?
+    let input = fixture_unit_input(w, 0, .Off, false)?
+    input.pause_defs = move pause_defs
+    let unit_ir = emit_fn_unit(input)?
     "target datalayout = \"${shard_layout(.X86_64Linux)}\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n${unit_ir}"
 }
 
@@ -881,6 +883,38 @@ test "tail fail: niche scalar result forwards call words directly" {
 test "tail fail: swapped arm variants keep the switch" {
     let ir = tf_emit_spec(TailFailSpec { ok_node: ty_scalar(BirScalar.U32), err_node: ty_scalar(BirScalar.U32), swap_arms: true })?
     assert ir.contains("switch ")
+}
+
+test "tail fail: forward a paused result only after its child finishes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let variants: Vec<BirTypeNode> = [
+            .Tuple { items: [5u32, 5u32, 5u32] }, ty_scalar(.U64), .Str,
+        ]
+        for i in 0..variants.len() {
+            let spec = TailFailSpec { ok_node: variants[i].clone(), err_node: .Struct { def: 4 } }
+            let task = emit_tail_fail_unit(tf_build_spec(spec), [0, 1])?
+            assert !task.contains("bb_1:") && !task.contains("bb_2:")
+            assert task.count("call void @llvm.coro.resume") == 1
+            assert task.contains("call i8 @llvm.coro.suspend")
+            if i == 0 {
+                assert task.contains("ptr sret(")
+                assert task.count("call void @llvm.memcpy.") == 0
+            } else {
+                let resumed = task.find("call void @llvm.coro.resume")?
+                let received = task.find_from("%received_value_", resumed)?
+                let answer = task.find_from("%forward_", received)?
+                assert answer > received
+            }
+            ir_judge(cc, "resumable-forward-$i", task)?
+        }
+        let mismatch = TailFailSpec { ok_node: ty_scalar(.U32), err_node: ty_scalar(.U32), swap_arms: true }
+        let rejected = emit_tail_fail_unit(tf_build_spec(mismatch), [0, 1])?
+        assert rejected.contains("bb_1:") && rejected.contains("bb_2:")
+        assert rejected.contains("call void @llvm.coro.resume")
+        ir_judge(cc, "resumable-rewrap", rejected)?
+    }
 }
 
 test "tail fail: extra arm instruction keeps the switch" {

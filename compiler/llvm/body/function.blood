@@ -505,9 +505,13 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cm = if pausing { CoercedMerge {} } else { coerced_merge_plan(run, ret) }
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
+    // The return still waits for a child. Keep every check on recursive
+    // calls and backward edges, including those in an otherwise empty arm.
+    let checked_task = pausing && (run.state.saves_heap || run.state.saves_copies
+        || (run.loop_checks && cpu_checked_body(run.ctx.f)))
     let tail_fail = plan_tail_fail_calls(
         m, mut e.memo.abi, run.ctx, run.ops, ret, run.flow.buf_pushes, run.flow.vec_lits,
-        loop_pre, if pausing || tre.active || steps_on || has_tri { .Off } else { .Enabled },
+        loop_pre, if checked_task || tre.active || steps_on || has_tri { .Off } else { .Enabled },
     )
     let jt_gate = if pausing || tre.active || steps_on || batch_steps || tail_fail.active || has_tri {
         JtGate.Off
