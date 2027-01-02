@@ -1,5 +1,37 @@
 namespace std.rt
 
+test "a handover cannot share free frame lists with a thread still inside a call" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let c = sm_zeroed(C_STRIDE)
+    defer rt_free(c)
+    let shared = sm_zeroed(SM_FRAME_LISTS * 8)
+    defer rt_free(shared)
+    let local = sm_zeroed(SM_FRAME_LISTS * 8)
+    defer rt_free(local)
+    let saved = tls_get(TLS_SM_FRAMES)
+    defer tls_set(TLS_SM_FRAMES, saved)
+    atomic_store_at<u64>(c + C_FRAMES, shared, .Release)
+    tls_set(TLS_SM_FRAMES, 0)
+    assert sm_borrow_frames(c) == 0
+    assert tls_get(TLS_SM_FRAMES) == 0
+    if rt_nocache_enabled() { return }
+    tls_set(TLS_SM_FRAMES, local)
+    let held = sm_borrow_frames(c)
+    assert held == local
+    assert tls_get(TLS_SM_FRAMES) == shared
+    // A second claim sees an empty slot and never publishes over the first.
+    let missed = sm_borrow_frames(c)
+    assert missed == 0
+    sm_return_frames(c, missed)
+    assert atomic_load_at<u64>(c + C_FRAMES, .Acquire) == 0
+    sm_return_frames(c, held)
+    assert tls_get(TLS_SM_FRAMES) == local
+    assert atomic_load_at<u64>(c + C_FRAMES, .Acquire) == shared
+}
+
 test "the monitor takes only the running turn and checks it from its start" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")

@@ -37,7 +37,8 @@ priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Ve
     []
 }
 
-/// Each carrier reuses frames in 64-byte size classes, with no lock because a task cannot migrate.
+/// The carrier has exclusive use of the current table even if its queue
+/// changes threads. A frame may return to a different table of the same shape.
 /// Fresh blocks in each class are a multiple of their 16-byte alignment. Without a table
 /// ([[std.rt.TLS_SM_FRAMES]]) libc serves all requests.
 priv fn task_frame_fns(mut fe: FnEmitter) {

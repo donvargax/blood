@@ -529,10 +529,11 @@ The implementation and the checks use these settings.
   It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
   takes 256 bytes and each task record 368 bytes. Long idle descriptor waits can cost four
   extra probes a second.
-- Each carrier keeps 16 free lists for task frames, in 64-byte steps through 1,024 bytes.
-  These retain each size class's high-water allocation until process exit. Larger frames,
-  frames needing alignment above 16 bytes, threads without a table and builds run with
-  `BLOOD_RT_NOCACHE=1` use libc directly.
+- Each queue lends its thread 256 free lists for task frames, in 64-byte steps through 16 KiB.
+  If the previous thread is still using the lists, the next one uses its own table. Each
+  table can retain the high-water allocation of every size class until process exit.
+  Larger frames, frames needing alignment above 16 bytes, threads without a table and
+  builds run with `BLOOD_RT_NOCACHE=1` use libc directly.
 - A queue whose task turn has run for 1 ms moves to another thread. The monitor sleeps until the
   earliest such deadline and parks when idle. A wait in C for a taken recursive or error-checking
   mutex is retried after 20 µs, doubling to 1 ms. None of these refuses work.
