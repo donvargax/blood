@@ -1272,14 +1272,14 @@ pub fn home_function(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>
     if !st.returns_twice && owned && (ns > 0 || nr > 0) && nb > 0 && st.chains.head.len() == 0 {
         st.chains = linear_chains(f)
     }
-    let HomeState { regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other, has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg, h6_cell_root, windows, .. } = move st
+    let HomeState { regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other, has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg, h6_cell_root, windows, ret_uninit, .. } = move st
     let changes: SlotChangeScan = if has_slot_changes { .Present } else { .Empty }
     home_mark_dead_slots(m, mut memo.abi, c, home_total_insts(f, start), ops.len(), writes, reads, other, changes, regs, mut slots)
     let homes = FrameHomes { regs, slots, buf_pushes, cell_roots: h6_cell_root }
     // A setjmp can resume in the middle of a block after its end marker.
     if !returns_twice && owned && (ns > 0 || nr > 0) {
         let lf = LifetimeFacts { chains, start, blk, defs, uses, escaped, val_escaped, move_args, h6_root_reg }
-        let (lifetimes, block_ends) = lifetime_marks(m, mut memo.abi, c, ops, mut homes, lf, mut windows)
+        let (lifetimes, block_ends) = lifetime_marks(m, mut memo.abi, c, ops, mut homes, lf, mut windows, mut ret_uninit)
         homes.lifetimes = lifetimes
         homes.block_lifetime_ends = block_ends
     }

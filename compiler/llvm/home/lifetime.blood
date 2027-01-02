@@ -201,8 +201,8 @@ priv fn slot_window(prev: SlotWindow, chain: u64, ord: u64, k: u64, op: BirOp, w
 }
 
 /// Candidate windows for single-def, single-use, non-escaping aggregate
-/// call arguments. For a task, also check a whole slot taken by H1 and
-/// passed by move. The physical cell then belongs to the slot.
+/// call arguments. For a task, also check a whole take packed by value
+/// into another aggregate. With H1 the physical cell belongs to the slot.
 /// Owning (`owns_buf`) cells qualify when `own_full` and `!needs_zero`: `cleanup_slots`
 /// never drops registers, `lf.uses` merges `dead_on_entry` / `dead_uses` / `unused_def`
 /// and terminator reads, and call-site drops plus `post_kills` run before `.End`.
@@ -216,7 +216,7 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
     let call_sites: Vec<u64> = []
     for r in 0..nr {
         if !(homes.regs[r] is .ScratchAlloca)
-            && !(own_full && c.pause_defs.len() != 0 && homes.regs[r] is .BorrowedPtr && lf.move_args.get(r)) { continue }
+            && !(own_full && c.pause_defs.len() != 0 && homes.regs[r] is .BorrowedPtr) { continue }
         let ty = f.reg_types[r]
         if !uses_reg_cell(m, mut memo, ty) || !is_aggregate_ty(m, mut memo, ty)
             || inline_interior_mut_in(m, mut memo, ty) { continue }
@@ -230,12 +230,17 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
         let o1 = chain_ord(lf.chains, lf.start, b1, k1)
         let o2 = chain_ord(lf.chains, lf.start, b2, k2)
         if o1 >= o2 { continue }
-        if !(f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership is .None) { continue }
-        if !(ops[k2] is .Call { .. }) { continue }
+        let consumer = f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership
+        let packed = own_full && c.pause_defs.len() != 0 && ops[k1] is .TakeSlot
+            && sret_copy_consumer(ops[k2], consumer, r.to_u32())
+            && local_sret_use_ok(homes, ops[k2], consumer, r.to_u32())
+        if !packed && (!(consumer is .None) || !(ops[k2] is .Call { .. })
+            || (homes.regs[r] is .BorrowedPtr && !lf.move_args.get(r))) { continue }
         let bytes = reg_alloca_bytes(m, mut memo, ty)
         if bytes < LIFETIME_MIN_BYTES { continue }
         if !reg_init_ok(m, mut memo, ops[k1], f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership, ty, sret_init) { continue }
         rwin[r] = .Local { chain: ch, first_ord: o1, first_k: k1, last_k: k2, bytes }
+        if packed { continue }
         cands.push(r)
         call_sites.push(k2)
     }
@@ -738,7 +743,7 @@ priv fn share_task_slot(mut spans: Vec<TaskSlotSpan>, mut slots: Vec<SlotHome>, 
 /// and H6 (`DestField`) write into their root's alloca before the consuming
 /// instruction: start at the earliest qualifying definition (local init or direct
 /// Blood call, including `sret` when `ownership_full` and no inline `@interior_mut`).
-priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, mut homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> (Vec<LifetimeMark>, Vec<BlockLifetimeEnd>) {
+priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, mut homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>, mut ret_uninit: ReturnUninit) -> (Vec<LifetimeMark>, Vec<BlockLifetimeEnd>) {
     let f = c.f
     let nr = homes.regs.len()
     for w in mut windows {
@@ -757,9 +762,9 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
             .ScratchAlloca | .Dead | .DestSret | .DestField { .. } | .DestBuf { .. } => ()
             .BorrowedPtr { slot } => {
                 // A whole take can be the last explicit touch of this slot.
-                // H1 has ruled out a live owner at return. The call check
-                // above rules out a surviving borrower. Keep the slot alive
-                // until after the call, including every pause and its drops.
+                // H1 has ruled out a live owner at return. The consumer
+                // check above rules out a surviving borrower. Keep the slot
+                // alive through the consumer, including any pause and drops.
                 let s = slot.to_u64()
                 if rwin[r] is .Local { chain, first_k, last_k: end, .. }
                     && windows[s] is .Local { chain: sc, last_k, .. } && chain == sc && last_k == first_k
@@ -873,7 +878,17 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
             || s >= c.ownership.slots.len() || c.ownership.slots[s].borrowed || staged_def(c, slot.id) is .Some { continue }
         // Other owners can have implicit zeroing and drops at block entry or return.
         let moved = move_end.len() != 0 && move_end.get(s) != std.u64.MAX
-        if !is_aggregate_ty(m, mut memo, slot.ty) || (!moved && owns_buf(m, slot.ty, mut memo)) { continue }
+        if !is_aggregate_ty(m, mut memo, slot.ty) { continue }
+        if !moved && owns_buf(m, slot.ty, mut memo) {
+            // A separate register can carry a whole take to its consumer
+            // across a jump. Require the same proof of no return drop as H1.
+            if !own_full || c.pause_defs.len() == 0 { continue }
+            let .TakeSlot { dst, slot: src } = ops[last_k] else { continue }
+            let r = dst.to_u64()
+            if src != slot.id || r >= nr || !(homes.regs[r] is .ScratchAlloca)
+                || !(rwin[r] is .Local { first_k: k, chain: ch, .. } && k == last_k && ch == chain)
+                || !slot_uninit_at_returns(m, mut memo, c, mut ret_uninit, src) { continue }
+        }
         let layout = type_size_align(m, mut memo, slot.ty)
         let bytes = layout.size
         if bytes < LIFETIME_MIN_BYTES { continue }

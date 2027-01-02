@@ -10,6 +10,19 @@ of threads long before it runs out of work it could do.
 Blood's compiler turns the calls that can park a task into states of a resumable frame, and a run loop
 written in Blood resumes the frames on a few threads. The program's source does not change.
 
+The compiler follows a pause back through the callers that must resume the waiting child.
+An indirect Blood call can return such a child. The runtime's C job trampoline returns to the
+scheduler, which owns the job's state. The linker still traces the job's targets and charges
+their effects. The VM fiber probe and the reference that keeps the export trap handler linked
+cannot themselves park a native caller.
+
+Within a frame, a local stays live until the last instruction that can use its storage has
+finished, including every resume of a call and its cleanup. A move can give the callee the
+actual address of that storage. The compiler can reuse it once the callee has returned and
+ownership rules out further reads or drops. It uses straight-line chains of blocks with a
+single entry and no early exits to prove that two such lifetimes are disjoint. An escaping
+address, a possible return drop or a second return from `setjmp` can prevent this reuse.
+
 ## Not chosen
 
 - **A thread for each waiting task**, as stock does. This is the problem itself. Measured here: 200
@@ -45,5 +58,7 @@ written in Blood resumes the frames on a few threads. The program's source does 
 
 ## Held by
 
-[Wait cases](../../tools/suspend/cases/main.blood), [run loop tests](../../std/rt/smloop_tests.blood)
+[Wait cases](../../tools/suspend/cases/main.blood), [run loop tests](../../std/rt/smloop_tests.blood),
+[link tests](../../compiler/link/direct_module_tests.blood),
+[lifetime tests](../../compiler/llvm/llvm_lifetime_tests.blood)
 and [pause tests](../../compiler/llvm/task_pause_tests.blood).

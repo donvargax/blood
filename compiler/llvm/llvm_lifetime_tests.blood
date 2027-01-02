@@ -603,6 +603,30 @@ test "stack lifetimes skip returns_twice, owns_buf slots, borrowed and multi-use
     assert h_move.regs[3] is .BorrowedPtr { slot } && slot == 0
     let ended = LifetimeMark { inst: 5, edge: .End, target: .Slot { id: 0 }, bytes: 96 }
     assert h_move.lifetimes.contains(ended)
+    // Packing a whole take reads the source through the construction.
+    let pack = ctx_move.clone()
+    pack.f.reg_types[4] = 4
+    pack.f.blocks[0].insts[5] = ir_probe_inst(.MakeTuple { dst: 4, ty: 4, elems: [3, 0] })
+    pack.f.blocks[0].term = .Return { value: 0, origin: .None }
+    pack.ownership.blocks[0].insts[5].unused_def = .Some(4)
+    let ops_pack: Vec<BirOp> = [inst.op.clone() for inst in pack.f.blocks[0].insts]
+    let packed = home_function(m_own, mut memo_o, pack, ops_pack)
+    assert packed.lifetimes.contains(ended)
+    pack.ownership.blocks[0].entry[0] = .Init
+    assert !home_function(m_own, mut memo_o, pack, ops_pack).lifetimes.contains(ended)
+    // Splitting the consumer into its own block forces the distinct
+    // register path. The last block's ownership still decides the drop.
+    let build = pack.f.blocks[0].insts.pop()?
+    let use = pack.ownership.blocks[0].insts.pop()?
+    pack.ownership.blocks[0].entry[0] = .Uninit
+    pack.f.blocks[0].term = .Jump(1)
+    pack.f.blocks.push(quiet_block(1, [build], .Return { value: 0, origin: .None }))
+    pack.ownership.blocks.push(BlockOwnership { entry: [.Uninit], dead_on_entry: [], insts: [use] })
+    let split = home_function(m_own, mut memo_o, pack, ops_pack)
+    assert split.regs[3] is .ScratchAlloca
+    assert split.lifetimes.contains(ended)
+    pack.ownership.blocks[1].entry[0] = .Maybe
+    assert !home_function(m_own, mut memo_o, pack, ops_pack).lifetimes.contains(ended)
     ctx_move.ownership.slots[0].needs_zero = true
     assert !home_function(m_own, mut memo_o, ctx_move, ops_move).lifetimes.contains(ended)
     ctx_move.ownership.slots[0].needs_zero = false
