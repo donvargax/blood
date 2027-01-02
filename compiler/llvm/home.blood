@@ -56,7 +56,7 @@ pub enum SlotHome {
     Own
     /// H3: the join slot an `sret` return reads its value from is `%__sret`.
     SretOut
-    /// A join slot whose value only crosses one edge into `root`'s storage, which it shares.
+    /// Shares `root`'s storage along a join edge or for a disjoint task lifetime.
     Join { root: u32 }
     /// H4: a `LendingTemp` slot whose every write is an addressable borrowed `Read(P)` and every
     /// other use is read-only. Stored as `alloca ptr` (`%lptr_<slot>`) holding the lender address.

@@ -700,13 +700,45 @@ priv fn drop_small_frame_marks(mut marks: Vec<LifetimeMark>, mut block_ends: Vec
     block_ends.retain { be => be.bytes >= LIFETIME_ALWAYS_BYTES }
 }
 
+@derive(Copy, Eq, Ord)
+priv struct TaskSlotSpan {
+    priv chain: u64, priv first: u64, priv last: u64,
+    priv id: u32, priv bytes: u64, priv align: u64,
+}
+
+/// The coroutine splitter can retain a distinct frame field for each
+/// address passed to a child, even with lifetime markers. Reuse the largest
+/// proven local here. A chain has no side entries or early exits, so two
+/// spans on different chains cannot be live together. Within a chain,
+/// include both ends of each instruction, including its suspension.
+priv fn share_task_slot(mut spans: Vec<TaskSlotSpan>, mut slots: Vec<SlotHome>, mut marks: Vec<LifetimeMark>) {
+    if spans.len() < 2 { return }
+    spans.sort()
+    let root = spans[0]
+    for span in spans {
+        if span.bytes > root.bytes || (span.bytes == root.bytes && span.align > root.align) { root = span }
+    }
+    let prev = root
+    for span in spans {
+        if span.align > root.align { continue }
+        if span.chain == root.chain && span.first <= root.last && root.first <= span.last { continue }
+        if prev.id != root.id && span.chain == prev.chain && span.first <= prev.last { continue }
+        slots[span.id.to_u64()] = .Join { root: root.id }
+        prev = span
+    }
+    // Each lifetime now describes the whole physical allocation.
+    for mark in mut marks {
+        if mark.target is .Slot { id } && slots[id.to_u64()] is .Join { .. } { mark.bytes = root.bytes }
+    }
+}
+
 /// Mark physical allocas only (`SlotHome.Own`, single-use `ScratchAlloca` call
 /// arguments, and locally consumed `ScratchAlloca` registers). A join or a
 /// borrowed register can access a slot outside its explicit BIR uses. H2 (`DestPlace`)
 /// and H6 (`DestField`) write into their root's alloca before the consuming
 /// instruction: start at the earliest qualifying definition (local init or direct
 /// Blood call, including `sret` when `ownership_full` and no inline `@interior_mut`).
-priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> (Vec<LifetimeMark>, Vec<BlockLifetimeEnd>) {
+priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, mut homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> (Vec<LifetimeMark>, Vec<BlockLifetimeEnd>) {
     let f = c.f
     let nr = homes.regs.len()
     for w in mut windows {
@@ -833,6 +865,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     let block_ends: Vec<BlockLifetimeEnd> = []
     let deferred: Vec<DeferredSlot> = []
     let deferred_of: buf<u32> = std.buf.new()
+    let spans: Vec<TaskSlotSpan> = []
     for s in 0..windows.len() {
         let .Local { chain, first_k, last_ord, last_k, .. } = windows[s] else { continue }
         let slot = f.slots[s]
@@ -841,7 +874,8 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
         // Other owners can have implicit zeroing and drops at block entry or return.
         let moved = move_end.len() != 0 && move_end.get(s) != std.u64.MAX
         if !is_aggregate_ty(m, mut memo, slot.ty) || (!moved && owns_buf(m, slot.ty, mut memo)) { continue }
-        let bytes = type_size_align(m, mut memo, slot.ty).size
+        let layout = type_size_align(m, mut memo, slot.ty)
+        let bytes = layout.size
         if bytes < LIFETIME_MIN_BYTES { continue }
         let end_k = if moved { move_end.get(s) } else { last_k }
         let b_last = lf.blk.get(last_k)
@@ -868,6 +902,11 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
                 }
             }
         }
+        if c.pause_defs.len() != 0 && !inline_interior_mut_in(m, mut memo, slot.ty) {
+            let first = chain_ord(lf.chains, lf.start, lf.blk.get(first_k), first_k)
+            let last = chain_ord(lf.chains, lf.start, lf.blk.get(end_k), end_k)
+            spans.push(TaskSlotSpan { chain, first, last, id: slot.id, bytes, align: layout.align })
+        }
         marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Slot { id: slot.id }, bytes })
         marks.push(LifetimeMark { inst: end_k, edge: .End, target: .Slot { id: slot.id }, bytes })
     }
@@ -880,6 +919,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     if own_full {
         push_scratch_sret_marks(m, mut memo, c, ops, homes, lf, sret_blocked, deferred_of, deferred, mut marks, mut block_ends)
     }
+    share_task_slot(mut spans, mut homes.slots, mut marks)
     drop_small_frame_marks(mut marks, mut block_ends)
     marks.sort()
     block_ends.sort()

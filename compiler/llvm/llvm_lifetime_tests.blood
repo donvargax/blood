@@ -69,19 +69,38 @@ test "stack lifetimes bracket two disjoint buffers from in-place construction th
         input.pause_defs = [0, 1]
         let task = emit_fn_unit(input)?
         assert task.count("call void @llvm.lifetime.") == 8
+        assert task.count("alloca [4096 x i8]") == 3
         let first_resume = task.find("call void @llvm.coro.resume")?
-        let first_end = task.rfind("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_0)")?
-        let second_start = task.rfind("call void @llvm.lifetime.start.p0(i64 4096, ptr %slot_1)")?
+        let first_end = task.find_from("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_0)", first_resume)?
+        let second_start = task.rfind("call void @llvm.lifetime.start.p0(i64 4096, ptr %slot_0)")?
         let second_resume = task.rfind("call void @llvm.coro.resume")?
-        let second_end = task.rfind("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_1)")?
+        let second_end = task.rfind("call void @llvm.lifetime.end.p0(i64 4096, ptr %slot_0)")?
         assert first_resume < first_end && first_end < second_start
         assert second_start < second_resume && second_resume < second_end
         ir_judge(cc, "resumable-lifetime", task)?
     }
     input.callees[0].body_nocapture = false
-    assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
+    let escaped = emit_fn_unit(input)?
+    assert !escaped.contains("@llvm.lifetime.")
+    assert escaped.count("alloca [4096 x i8]") == 4
     input.pause_defs = []
     assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
+}
+
+test "a task keeps separate storage for two arrays that overlap across a call" {
+    let caller = ir_probe_fn(0, [], [life_slot(0), life_slot(1)], 1, [1, 2, 1, 1, 2, 1, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U8, bits: 7 }),
+        life_array(1, 0), life_store(0, 1),
+        ir_probe_const(3, .Scalar { scalar: .U8, bits: 9 }),
+        life_array(4, 3), life_store(1, 4), life_read(2, 0), life_read(5, 1),
+        ir_probe_inst(.Binary { dst: 6, operand_ty: 1, op: .BitXor, lhs: 2, rhs: 5 }),
+        life_scope_end(1), life_scope_end(0),
+    ], 6)
+    let input = life_unit(move caller)?
+    input.pause_defs = [0, 1]
+    let task = emit_fn_unit(input)?
+    assert task.count("alloca [4096 x i8]") == 4
+    assert task.count("call void @llvm.lifetime.") == 8
 }
 
 test "stack lifetimes skip parameter storage, lends, partial first writes, empty arrays and sret" {
