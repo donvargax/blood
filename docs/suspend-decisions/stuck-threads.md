@@ -18,6 +18,10 @@ the same thread.
   earliest 1 ms after the scan began, so the monitor caps its sleep at that deadline.
 - A started task stays in its queue, so it can resume on a different thread. The compiler asks for
   the thread's address again after each suspend, and a scope belongs to its task, not to a thread.
+- With peers, each new job carries a semaphore ticket that any queue can take. A single queue
+  takes jobs straight from its inbox. A ready task, or a job with no peers, rings the queue's
+  wake descriptor if no turn is running. Otherwise the turn or its replacement will see the
+  published count before sleeping. Both queues still admit only a snapshot of their backlog.
 - A thread keeps one free frame per size class. It borrows a queue list for a single push or
   pop by exchanging the head for 1. A handover can happen even in the middle of returning a
   frame. A thread that reads 1 uses libc immediately. The first thread publishes the new head

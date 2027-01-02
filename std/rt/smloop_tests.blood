@@ -35,6 +35,48 @@ test "a spare changes queues without exchanging its local frame slots" {
     assert rt_load_u64(c, C_FRAMES) == shared
 }
 
+test "a ready frame needs a wake only outside a running turn" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let r = sm_race_new([], [], [])
+    defer sm_race_free(r)
+    let fd = rt_load_u64(r.c, C_WAKE).to_u32().to_i32()
+    for mark in [0u64, 2u64, SM_GONE] {
+        atomic_store_at<u64>(r.c + C_CALL, mark, .SeqCst)
+        sm_enqueue(r.c, r.t, C_READY)
+        let rang = (provide { SmSys } { SmSys.read(fd, r.c + C_COUNT, 8) }) == 8
+        assert rang == (mark <= SM_GONE)
+        assert atomic_load_at<u64>(r.c + C_NREADY, .SeqCst) == 1
+        assert sm_take_ready(r.c) == r.t
+    }
+}
+
+test "a lone carrier takes the whole inbox without semaphore tickets" {
+    if !sm_enabled() {
+        std.test.skip("requires the native Linux task backend")
+        return
+    }
+    let state = sm_zeroed(SM_FIRST_CARRIER + C_STRIDE)
+    defer rt_free(state)
+    rt_store_u64(state, SM_CARRIERS, 1)
+    rt_store_u64(state, SM_JOBS, std.u32.MAX.to_u64())
+    let c = state + SM_FIRST_CARRIER
+    let a = sm_zeroed(T_BYTES)
+    defer rt_free(a)
+    let b = sm_zeroed(T_BYTES)
+    defer rt_free(b)
+    rt_store_u64(c, C_INBOX, a)
+    rt_store_u64(a, T_NEXT, b)
+    rt_store_u64(c, C_INBOX + Q_TAIL, b)
+    atomic_store_at<u64>(state + SM_QUEUED, 2, .SeqCst)
+    assert sm_steal(state, c) == a
+    assert sm_steal(state, c) == b
+    assert sm_steal(state, c) == 0
+    assert atomic_load_at<u64>(state + SM_QUEUED, .SeqCst) == 0
+}
+
 test "the monitor takes only the running turn and checks it from its start" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")

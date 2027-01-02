@@ -403,18 +403,24 @@ priv fn sm_heap_remove(c: u64, t: u64) {
 /// The list is protected only while linking and detaching, never while running.
 @overflow(wrap)
 priv fn sm_enqueue(c: u64, t: u64, queue: u64) {
+    let state = if queue == C_INBOX { sm_state() } else { 0 }
     rt_store_u64(t, T_NEXT, 0)
     mutex_lock_raw(c + C_LOCK)
     let tail = rt_load_u64(c, queue + Q_TAIL)
     if tail == 0 { rt_store_u64(c, queue, t) } else { rt_store_u64(tail, T_NEXT, t) }
     rt_store_u64(c, queue + Q_TAIL, t)
-    if queue == C_INBOX { let _ = sm_count(sm_state(), SM_QUEUED, 1) }
+    if queue == C_INBOX { let _ = sm_count(state, SM_QUEUED, 1) }
     else { let _ = atomic_fetch_add_at<u64>(c + C_NREADY, 1, .SeqCst) }
     mutex_unlock_raw(c + C_LOCK)
-    // Only the original carrier may touch a suspended frame. Any idle
-    // carrier may claim a newly submitted job, even if its owner is busy.
-    let wake = if queue == C_INBOX { rt_load_u64(sm_state(), SM_JOBS) } else { rt_load_u64(c, C_WAKE) }
-    sm_ring(wake.to_u32().to_i32())
+    if queue == C_INBOX && rt_load_u64(state, SM_CARRIERS) > 1 {
+        // Each job needs a ticket: an idle peer may take it right now.
+        sm_ring(rt_load_u64(state, SM_JOBS).to_u32().to_i32())
+    } else if atomic_load_at<u64>(c + C_CALL, .SeqCst) <= SM_GONE {
+        // Publish the count before checking the turn. A running turn
+        // must leave or be handed over before the next check for sleep.
+        // Both paths check the count, including a private queue in sm_await.
+        sm_ring(rt_load_u64(c, C_WAKE).to_u32().to_i32())
+    }
 }
 
 @overflow(wrap)
@@ -440,15 +446,20 @@ priv fn sm_take(c: u64, queue: u64) -> u64 {
     t
 }
 
-/// One shared semaphore ticket per new job. Scan the local inbox first,
+/// One shared semaphore ticket per new job when peers can steal. Scan the local inbox first,
 /// then steal from peers. Concurrent pops and pushes can move the only
 /// remaining job behind our scan. Return the ticket in that case.
 @overflow(wrap)
 priv fn sm_steal(state: u64, c: u64) -> u64 {
+    let n = rt_load_u64(state, SM_CARRIERS)
+    if n == 1 {
+        let job = sm_take(c, C_INBOX)
+        if job != 0 { let _ = atomic_fetch_sub_at<u64>(state + SM_QUEUED, 1, .SeqCst) }
+        return job
+    }
     let jobs = rt_load_u64(state, SM_JOBS).to_u32().to_i32()
     if (provide { SmSys } { SmSys.read(jobs, c + C_COUNT, 8) }) != 8 { return 0 }
     let first = state + SM_FIRST_CARRIER
-    let n = rt_load_u64(state, SM_CARRIERS)
     let owner = (c - first) / C_STRIDE
     for i in 0..n {
         let at = first + ((owner + i) % n) * C_STRIDE
@@ -1034,7 +1045,10 @@ priv fn sm_next_expired(c: u64, now: u64) -> u64 {
 priv fn sm_turn(c: u64) -> bool {
     let state = sm_state()
     sm_take_back(c)
-    let due = if atomic_load_at<u64>(c + C_NREADY, .Acquire) != 0 { 1u64 }
+    // A single queue has no semaphore to keep its epoll set readable.
+    // Pair both checks with the publisher's count and turn in sm_enqueue.
+    let due = if atomic_load_at<u64>(c + C_NREADY, .SeqCst) != 0
+        || (rt_load_u64(state, SM_CARRIERS) == 1 && atomic_load_at<u64>(state + SM_QUEUED, .SeqCst) != 0) { 1u64 }
         else if rt_load_u64(c, C_NTIMERS) != 0 { sm_timer_due(rt_load_u64(c, C_TIMERS), 0) } else { 0u64 }
     sm_poll_carrier(c, due)
     let now = std.rt.monotonic_ns()
@@ -1113,15 +1127,17 @@ priv fn sm_boot(state: u64) -> u64 {
     }
     let n = rt_load_u64(state, SM_CARRIERS)
     provide { SmSys } {
-        // EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE.
-        let jobs = SmSys.eventfd(0u32, 0o2004001i32)
-        if jobs < 0 { sm_fail(7) }
-        rt_store_u64(state, SM_JOBS, jobs.to_u32().to_u64())
+        if n > 1 {
+            // EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE.
+            let jobs = SmSys.eventfd(0u32, 0o2004001i32)
+            if jobs < 0 { sm_fail(7) }
+            rt_store_u64(state, SM_JOBS, jobs.to_u32().to_u64())
+        }
         for i: u64 in 0u64..n {
             let c = state + SM_FIRST_CARRIER + i * C_STRIDE
             sm_open(c)
             if !rt_nocache_enabled() { rt_store_u64(c, C_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
-            if !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
+            if n > 1 && !sm_add_eventfd(c, rt_load_u64(state, SM_JOBS)) { sm_fail(9u64) }
         }
     }
     let entry: u64 = provide { SmEntry } { std.ffi.CFn.raw(SmEntry.entry()) }
