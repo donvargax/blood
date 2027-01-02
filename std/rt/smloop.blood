@@ -20,8 +20,8 @@ pub const TLS_SM_HOST: u64 = 504u64
 /// One spare frame per class on this thread, then the address of the
 /// queue's shared lists. Zero outside a carrier and with caching off.
 pub const TLS_SM_FRAMES: u64 = 456u64
-/// One list per 64 bytes through 16 KiB, including large aggregate returns.
-pub const SM_FRAME_LISTS: u64 = 256u64
+/// One list per 16-byte alignment unit through 16 KiB, including large aggregate returns.
+pub const SM_FRAME_LISTS: u64 = 1024u64
 
 
 // state page

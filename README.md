@@ -530,7 +530,7 @@ The implementation and the checks use these settings.
   It uses 8 bytes per slot, so sparse high descriptors can be expensive. Each carrier record
   takes 256 bytes and each task record 368 bytes. Long idle descriptor waits can cost four
   extra probes a second.
-- Each queue has 256 free lists for task frames, in 64-byte steps through 16 KiB.
+- Each queue has 1,024 free lists for task frames, in 16-byte steps through 16 KiB.
   Each thread keeps one spare per class. The rest follow the queue through handovers.
   A list can retain the high-water allocation of its size class until process exit.
   Larger frames, frames needing alignment above 16 bytes, threads without a table and

@@ -45,7 +45,7 @@ priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Ve
 priv fn task_frame_fns(mut fe: FnEmitter) {
     let lookup = "  %slot = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_FRAMES}\n"
     lookup.push("  %table = load ptr, ptr %slot, align 8\n  %none = icmp eq ptr %table, null\n")
-    lookup.push("  %last = sub i64 %size, 1\n  %class = lshr i64 %last, 6\n")
+    lookup.push("  %last = sub i64 %size, 1\n  %class = lshr i64 %last, 4\n")
     lookup.push("  %big = icmp uge i64 %class, ${std.rt.SM_FRAME_LISTS}\n  %wide = icmp ugt i64 %align, 16\n")
     lookup.push("  %odd = or i1 %big, %wide\n  %plain = or i1 %none, %odd\n  br i1 %plain, label %libc, label %list\nlist:\n")
     lookup.push("  %front = getelementptr inbounds ptr, ptr %table, i64 %class\n  %local = load ptr, ptr %front, align 8\n")
@@ -62,7 +62,7 @@ priv fn task_frame_fns(mut fe: FnEmitter) {
     take.push("  %empty = icmp eq ptr %first, null\n  br i1 %empty, label %miss, label %hit\n")
     take.push("hit:\n  %next = load ptr, ptr %first, align 8\n  store atomic ptr %next, ptr %head release, align 8\n  ret ptr %first\n")
     take.push("miss:\n  store atomic ptr null, ptr %head release, align 8\n  br label %fresh\n")
-    take.push("fresh:\n  %whole = shl i64 %class, 6\n  %bytes = add i64 %whole, 64\n")
+    take.push("fresh:\n  %whole = shl i64 %class, 4\n  %bytes = add i64 %whole, 16\n")
     take.push("  %block = call ptr @aligned_alloc(i64 16, i64 %bytes)\n  ret ptr %block\n")
     take.push("libc:\n  %other = call ptr @aligned_alloc(i64 %align, i64 %size)\n  ret ptr %other\n}\n")
     // coro.free returns null for an elided allocation. Never link it into a carrier's list.

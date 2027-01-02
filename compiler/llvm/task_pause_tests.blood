@@ -21,7 +21,10 @@ test "only surviving task calls produce resumable frames and affect the unit key
     assert ir.contains("call void @__blood_task_frame_give(ptr %give_tls, ptr %task_storage, i64 %task_bytes, i64 %task_edge)")
     assert ir.contains("%elided = icmp eq ptr %frame, null")
     assert ir.contains("%last = sub i64 %size, 1")
-    assert ir.contains("%bytes = add i64 %whole, 64")
+    assert ir.contains("%class = lshr i64 %last, 4")
+    assert ir.contains("%whole = shl i64 %class, 4")
+    assert ir.contains("%bytes = add i64 %whole, 16")
+    assert std.rt.SM_FRAME_LISTS * 16 == 16384
     assert ir.contains("atomicrmw xchg ptr %head, ptr inttoptr (i64 1 to ptr) acquire")
     assert ir.contains("br i1 %busy, label %fresh, label %owned")
     assert ir.contains("br i1 %busy, label %libc, label %owned")
