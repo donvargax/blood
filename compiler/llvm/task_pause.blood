@@ -37,27 +37,41 @@ priv fn task_pause_defs(input: UnitInput, f: BirFunction, ops: Vec<BirOp>) -> Ve
     []
 }
 
-/// The carrier has exclusive use of the current table even if its queue
-/// changes threads. A frame may return to a different table of the same shape.
-/// Fresh blocks in each class are a multiple of their 16-byte alignment. Without a table
-/// ([[std.rt.TLS_SM_FRAMES]]) libc serves all requests.
+/// Each thread keeps one block per class for calls that usually return at
+/// once. Exchange the queue's list head for 1 to borrow the rest (no aligned
+/// frame has that address). A handover can happen between any two operations.
+/// Only the borrower touches the links. A contender goes straight to libc,
+/// with the same rounded size on a miss, and never waits on a stalled thread.
 priv fn task_frame_fns(mut fe: FnEmitter) {
     let lookup = "  %slot = getelementptr inbounds i8, ptr %tls, i64 ${std.rt.TLS_SM_FRAMES}\n"
     lookup.push("  %table = load ptr, ptr %slot, align 8\n  %none = icmp eq ptr %table, null\n")
     lookup.push("  %last = sub i64 %size, 1\n  %class = lshr i64 %last, 6\n")
     lookup.push("  %big = icmp uge i64 %class, ${std.rt.SM_FRAME_LISTS}\n  %wide = icmp ugt i64 %align, 16\n")
     lookup.push("  %odd = or i1 %big, %wide\n  %plain = or i1 %none, %odd\n  br i1 %plain, label %libc, label %list\nlist:\n")
-    lookup.push("  %head = getelementptr inbounds ptr, ptr %table, i64 %class\n  %first = load ptr, ptr %head, align 8\n")
+    lookup.push("  %front = getelementptr inbounds ptr, ptr %table, i64 %class\n  %local = load ptr, ptr %front, align 8\n")
+    lookup.push("  %vacant = icmp eq ptr %local, null\n")
+    let shared = "  %link = getelementptr inbounds ptr, ptr %table, i64 ${std.rt.SM_FRAME_LISTS}\n"
+    shared.push("  %lists = load ptr, ptr %link, align 8\n  %absent = icmp eq ptr %lists, null\n")
+    let claim = "borrow:\n  %head = getelementptr inbounds ptr, ptr %lists, i64 %class\n"
+    claim.push("  %first = atomicrmw xchg ptr %head, ptr inttoptr (i64 1 to ptr) acquire, align 8\n")
+    claim.push("  %busy = icmp eq ptr %first, inttoptr (i64 1 to ptr)\n")
     let take = "define internal ptr $TASK_FRAME_TAKE(ptr %tls, i64 %size, i64 %align) noinline {\n${lookup}"
-    take.push("  %empty = icmp eq ptr %first, null\n  br i1 %empty, label %fresh, label %hit\n")
-    take.push("hit:\n  %next = load ptr, ptr %first, align 8\n  store ptr %next, ptr %head, align 8\n  ret ptr %first\n")
+    take.push("  br i1 %vacant, label %more, label %fast\nfast:\n  store ptr null, ptr %front, align 8\n  ret ptr %local\n")
+    take.push("more:\n${shared}  br i1 %absent, label %fresh, label %borrow\n${claim}")
+    take.push("  br i1 %busy, label %fresh, label %owned\nowned:\n")
+    take.push("  %empty = icmp eq ptr %first, null\n  br i1 %empty, label %miss, label %hit\n")
+    take.push("hit:\n  %next = load ptr, ptr %first, align 8\n  store atomic ptr %next, ptr %head release, align 8\n  ret ptr %first\n")
+    take.push("miss:\n  store atomic ptr null, ptr %head release, align 8\n  br label %fresh\n")
     take.push("fresh:\n  %whole = shl i64 %class, 6\n  %bytes = add i64 %whole, 64\n")
     take.push("  %block = call ptr @aligned_alloc(i64 16, i64 %bytes)\n  ret ptr %block\n")
     take.push("libc:\n  %other = call ptr @aligned_alloc(i64 %align, i64 %size)\n  ret ptr %other\n}\n")
     // coro.free returns null for an elided allocation. Never link it into a carrier's list.
     let give = "define internal void $TASK_FRAME_GIVE(ptr %tls, ptr %frame, i64 %size, i64 %align) noinline {\n"
     give.push("  %elided = icmp eq ptr %frame, null\n  br i1 %elided, label %done, label %release\ndone:\n  ret void\nrelease:\n${lookup}")
-    give.push("  store ptr %first, ptr %frame, align 8\n  store ptr %frame, ptr %head, align 8\n  ret void\n")
+    give.push("  br i1 %vacant, label %fast, label %more\nfast:\n  store ptr %frame, ptr %front, align 8\n  ret void\n")
+    give.push("more:\n${shared}  br i1 %absent, label %libc, label %borrow\n${claim}")
+    give.push("  br i1 %busy, label %libc, label %owned\nowned:\n")
+    give.push("  store ptr %first, ptr %frame, align 8\n  store atomic ptr %frame, ptr %head release, align 8\n  ret void\n")
     give.push("libc:\n  call void @free(ptr %frame)\n  ret void\n}\n")
     cont_push_decl_once(mut fe, c_decl("aligned_alloc", "declare ptr @aligned_alloc(i64, i64)"))
     cont_push_decl_once(mut fe, text_def_row(TASK_FRAME_TAKE, move take, true))

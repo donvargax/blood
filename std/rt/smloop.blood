@@ -17,8 +17,8 @@ pub const TLS_SM_TASK: u64 = 496u64
 /// A server is running a resumable export on this thread. There is no
 /// carrier task record in this case. The host owns the pending handle.
 pub const TLS_SM_HOST: u64 = 504u64
-/// The running thread's exclusive table of free task frames, by size
-/// ([[SM_FRAME_LISTS]]). Zero outside a carrier and with caching off.
+/// One spare frame per class on this thread, then the address of the
+/// queue's shared lists. Zero outside a carrier and with caching off.
 pub const TLS_SM_FRAMES: u64 = 456u64
 /// One list per 64 bytes through 16 KiB, including large aggregate returns.
 pub const SM_FRAME_LISTS: u64 = 256u64
@@ -79,8 +79,8 @@ priv const C_NEXT: u64 = 216
 /// Monotonic start of the turn published in C_CALL. Not an identity: two
 /// successive turns can start on the same clock reading.
 priv const C_STARTED: u64 = 224
-/// Free frame lists that follow this queue across handovers. Zero while
-/// lent to a turn, on private queues and when the cache is disabled.
+/// Free frame lists shared across handovers and with pinned tasks from
+/// this queue. The address stays fixed for the life of the queue.
 priv const C_FRAMES: u64 = 232
 priv const SM_GONE: u64 = 1
 // a spare thread's record
@@ -624,25 +624,12 @@ priv fn sm_forfeit(t: u64) {
     mutex_unlock_raw(state + SM_LOAN_LOCK)
 }
 
-/// Take exclusive use of the queue's free lists. A handover can leave
-/// the previous thread inside a call, even inside a list operation. The
-/// new owner uses its own table until the previous thread puts these back.
+/// Only the last word follows the queue. A spare can serve a different
+/// queue on its next turn without leaving its free frames behind.
 @inline
-priv fn sm_borrow_frames(c: u64) -> u64 {
+priv fn sm_frame_queue(c: u64) {
     let local = tls_get(TLS_SM_FRAMES)
-    if local == 0 { return 0 }
-    let table = atomic_swap_at<u64>(c + C_FRAMES, 0, .Acquire)
-    if table == 0 { return 0 }
-    tls_set(TLS_SM_FRAMES, table)
-    local
-}
-
-@inline
-priv fn sm_return_frames(c: u64, local: u64) {
-    if local == 0 { return }
-    let table = tls_get(TLS_SM_FRAMES)
-    tls_set(TLS_SM_FRAMES, local)
-    atomic_store_at<u64>(c + C_FRAMES, table, .Release)
+    if local != 0 { rt_store_u64(local, SM_FRAME_LISTS * 8, rt_load_u64(c, C_FRAMES)) }
 }
 
 /// One slice of `t` on this thread. The first result is true when it parked,
@@ -659,12 +646,11 @@ priv fn sm_slice(c: u64, t: u64) -> (bool, bool) {
     tls_set(TLS_SM_TASK, t)
     tls_set(TLS_CONT_END, if handle == 0 { rt_load_u64(t, T_START) } else { handle })
     tls_set(TLS_CONT_STATE, if handle == 0 { CONT_STATE_RUNNING } else { CONT_STATE_RESUMING })
-    let local = sm_borrow_frames(c)
+    sm_frame_queue(c)
     let mark = sm_slice_enter(c)
     rt_store_u64(t, T_MARK, mark)
     provide { JobSys } { JobSys.run(0, rt_load_u64(t, T_ENV)) }
     let kept = sm_slice_leave(c, mark)
-    sm_return_frames(c, local)
     let trap = tls_take_job_trap()
     let parked = trap == 0 && tls_get(TLS_CONT_STATE) == CONT_STATE_PARKING
     rt_store_u64(t, T_HANDLE, tls_get(TLS_CONT_END))
@@ -752,6 +738,7 @@ priv fn sm_push_ready(c: u64, t: u64) {
 /// T_RUNNING in [[sm_settle]] afterwards publishes both words to a queue owner
 /// that was notified early.
 priv fn sm_home(t: u64, p: u64) {
+    rt_store_u64(p, C_FRAMES, rt_load_u64(rt_load_u64(t, T_CARRIER), C_FRAMES))
     rt_store_u64(t, T_HOME, p)
     rt_store_u64(t, T_CARRIER, p)
 }
@@ -1080,10 +1067,10 @@ priv fn sm_turn(c: u64) -> bool {
 @c_fn("blood_rt_sm_carrier") @overflow(wrap)
 pub fn sm_carrier(c: u64) -> u64 {
     provide { ThreadSys } { ThreadSys.thread_init() }
-    if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed(SM_FRAME_LISTS * 8)) }
     let state = sm_state()
     while state <= SM_STARTING { state = sm_state() }
     if c == SM_MONITOR_ARG { sm_monitor(state) }
+    if !rt_nocache_enabled() { tls_set(TLS_SM_FRAMES, sm_zeroed((SM_FRAME_LISTS + 1) * 8)) }
     let me = sm_zeroed(M_BYTES)
     let queue = c
     while queue != 0u64 { // a thread has no end

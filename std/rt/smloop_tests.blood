@@ -1,6 +1,6 @@
 namespace std.rt
 
-test "a handover cannot share free frame lists with a thread still inside a call" {
+test "a spare changes queues without exchanging its local frame slots" {
     if !sm_enabled() {
         std.test.skip("requires the native Linux task backend")
         return
@@ -9,27 +9,30 @@ test "a handover cannot share free frame lists with a thread still inside a call
     defer rt_free(c)
     let shared = sm_zeroed(SM_FRAME_LISTS * 8)
     defer rt_free(shared)
-    let local = sm_zeroed(SM_FRAME_LISTS * 8)
+    let local = sm_zeroed((SM_FRAME_LISTS + 1) * 8)
     defer rt_free(local)
     let saved = tls_get(TLS_SM_FRAMES)
     defer tls_set(TLS_SM_FRAMES, saved)
-    atomic_store_at<u64>(c + C_FRAMES, shared, .Release)
+    rt_store_u64(c, C_FRAMES, shared)
     tls_set(TLS_SM_FRAMES, 0)
-    assert sm_borrow_frames(c) == 0
+    sm_frame_queue(c)
     assert tls_get(TLS_SM_FRAMES) == 0
     if rt_nocache_enabled() { return }
     tls_set(TLS_SM_FRAMES, local)
-    let held = sm_borrow_frames(c)
-    assert held == local
-    assert tls_get(TLS_SM_FRAMES) == shared
-    // A second claim sees an empty slot and never publishes over the first.
-    let missed = sm_borrow_frames(c)
-    assert missed == 0
-    sm_return_frames(c, missed)
-    assert atomic_load_at<u64>(c + C_FRAMES, .Acquire) == 0
-    sm_return_frames(c, held)
+    sm_frame_queue(c)
+    assert rt_load_u64(local, SM_FRAME_LISTS * 8) == shared
+    let p = sm_zeroed(C_STRIDE)
+    defer rt_free(p)
+    let t = sm_zeroed(T_BYTES)
+    defer rt_free(t)
+    rt_store_u64(t, T_CARRIER, c)
+    sm_frame_queue(p)
+    assert rt_load_u64(local, SM_FRAME_LISTS * 8) == 0
+    sm_home(t, p)
+    sm_frame_queue(p)
     assert tls_get(TLS_SM_FRAMES) == local
-    assert atomic_load_at<u64>(c + C_FRAMES, .Acquire) == shared
+    assert rt_load_u64(local, SM_FRAME_LISTS * 8) == shared
+    assert rt_load_u64(c, C_FRAMES) == shared
 }
 
 test "the monitor takes only the running turn and checks it from its start" {
