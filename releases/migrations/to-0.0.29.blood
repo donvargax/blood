@@ -12,6 +12,11 @@
 //   thread-local state of a C library may differ afterwards. A task that holds a
 //   pthread mutex or rwlock keeps its thread; for other per-thread state, run the
 //   code in `std.tasks.pinned`.
+// - Compiler clients matching `blood.link.IndirectCallUse` must handle
+//   `.JobsOnly` for C job dispatch. Count its indirect effects without adding
+//   a caller suspension point. Iterate `compiler.SM_THREAD_SYMS` by length
+//   (now nine). The runtime and emitter share the frame table layout. Rebuild
+//   both together instead of relying on the old `std.rt.SM_FRAME_LISTS` value.
 Migration {
     schema_version: 1
     to: "0.0.29"
