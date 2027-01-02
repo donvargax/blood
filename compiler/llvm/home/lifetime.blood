@@ -200,8 +200,9 @@ priv fn slot_window(prev: SlotWindow, chain: u64, ord: u64, k: u64, op: BirOp, w
     }
 }
 
-/// Candidate windows for single-def, single-use, non-escaping `ScratchAlloca`
-/// aggregate call-argument temporaries (e.g. inline `move Box96 { ... }`).
+/// Candidate windows for single-def, single-use, non-escaping aggregate
+/// call arguments. For a task, also check a whole slot taken by H1 and
+/// passed by move. The physical cell then belongs to the slot.
 /// Owning (`owns_buf`) cells qualify when `own_full` and `!needs_zero`: `cleanup_slots`
 /// never drops registers, `lf.uses` merges `dead_on_entry` / `dead_uses` / `unused_def`
 /// and terminator reads, and call-site drops plus `post_kills` run before `.End`.
@@ -214,7 +215,8 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
     let cands: Vec<u64> = []
     let call_sites: Vec<u64> = []
     for r in 0..nr {
-        if !(homes.regs[r] is .ScratchAlloca) { continue }
+        if !(homes.regs[r] is .ScratchAlloca)
+            && !(own_full && c.pause_defs.len() != 0 && homes.regs[r] is .BorrowedPtr && lf.move_args.get(r)) { continue }
         let ty = f.reg_types[r]
         if !uses_reg_cell(m, mut memo, ty) || !is_aggregate_ty(m, mut memo, ty)
             || inline_interior_mut_in(m, mut memo, ty) { continue }
@@ -717,10 +719,24 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
     let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf, own_full)
     let sret_blocked = std.buf.filled<bool>(nr, false)
+    let move_end: buf<u64> = std.buf.new()
     for r in 0..nr {
         match homes.regs[r] {
             .ScratchAlloca | .Dead | .DestSret | .DestField { .. } | .DestBuf { .. } => ()
-            .BorrowedPtr { slot } => windows[slot.to_u64()] = .Skip
+            .BorrowedPtr { slot } => {
+                // A whole take can be the last explicit touch of this slot.
+                // H1 has ruled out a live owner at return. The call check
+                // above rules out a surviving borrower. Keep the slot alive
+                // until after the call, including every pause and its drops.
+                let s = slot.to_u64()
+                if rwin[r] is .Local { chain, first_k, last_k: end, .. }
+                    && windows[s] is .Local { chain: sc, last_k, .. } && chain == sc && last_k == first_k
+                    && ops[first_k] is .TakeSlot { slot: src, .. } && src == slot {
+                    if move_end.len() == 0 { move_end = std.buf.filled<u64>(windows.len(), std.u64.MAX) }
+                    move_end.set(s, end)
+                } else { windows[s] = .Skip }
+                rwin[r] = .Skip
+            }
             .BorrowPlace { .. } => {
                 let .One { site: k } = lf.defs[r] else { return ([], []) }
                 let .LoadPlace { place, .. } = ops[k] else { return ([], []) }
@@ -822,11 +838,12 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
         let slot = f.slots[s]
         if !(homes.slots[s] is .Own) || !plain_slot(c, lf.escaped, s) || !(slot.ownership is .Ordinary)
             || s >= c.ownership.slots.len() || c.ownership.slots[s].borrowed || staged_def(c, slot.id) is .Some { continue }
-        // Owners can have implicit zeroing and drops at block entry or return.
-        if !is_aggregate_ty(m, mut memo, slot.ty) || owns_buf(m, slot.ty, mut memo) { continue }
+        // Other owners can have implicit zeroing and drops at block entry or return.
+        let moved = move_end.len() != 0 && move_end.get(s) != std.u64.MAX
+        if !is_aggregate_ty(m, mut memo, slot.ty) || (!moved && owns_buf(m, slot.ty, mut memo)) { continue }
         let bytes = type_size_align(m, mut memo, slot.ty).size
         if bytes < LIFETIME_MIN_BYTES { continue }
-        let end_k = last_k
+        let end_k = if moved { move_end.get(s) } else { last_k }
         let b_last = lf.blk.get(last_k)
         let inst_last = f.blocks[b_last].insts[last_k - lf.start.get(b_last)]
         if whole_read(m, mut memo, c, inst_last, ops[last_k]) is .Some(rd)

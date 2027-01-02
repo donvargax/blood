@@ -407,6 +407,30 @@ test "stack lifetimes start before nested DestField inits including direct sret 
     assert sread < sen
 }
 
+test "a task moving a whole slot into a call keeps its storage through the resume" {
+    let take = ir_probe_inst(.TakeSlot { dst: 2, slot: 0 })
+    take.ownership = .Some(.Take { dst: 2, access: .Root(life_place(0)) })
+    let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "b", ty: 3, kind: .Temp }], 1, [1, 3, 3, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 7 }),
+        life_mk96(1, 0), life_store(0, 1), take,
+        ir_probe_inst(.Call { dst: 3, callee: 2, args: [.ByValue { reg: 2, convention: .Move }] }),
+    ], 3)
+    let input = life_box_unit(life_own(move f))?
+    input.callees[0].body_nocapture = false
+    input.pause_defs = [0, 2]
+    let ir = emit_fn_unit(input)?
+    assert !ir.contains("%areg_2 = alloca")
+    let resume = ir.find("call void @llvm.coro.resume")?
+    let start = ir.rfind("call void @llvm.lifetime.start.p0(i64 96, ptr %slot_0)")?
+    let end = ir.rfind("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")?
+    assert start < resume && resume < end
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "task-move-slot", ir)?
+    }
+}
+
 test "stack lifetimes bracket non-escaping ScratchAlloca move call-arg temporaries" {
     let f = ir_probe_fn(0, [], [], 1, [1, 3, 1, 3, 1, 1], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 7 }),
@@ -539,6 +563,34 @@ test "stack lifetimes skip returns_twice, owns_buf slots, borrowed and multi-use
         LifetimeMark { inst: 1, edge: .Start, target: .Reg { id: 2 }, bytes: 96 },
         LifetimeMark { inst: 3, edge: .End, target: .Reg { id: 2 }, bytes: 96 },
     ]
+    // An owning slot taken whole has no cleanup at return. A pausing
+    // consumer can still access the slot up to the end of the call.
+    let fill = life_store(0, 2)
+    fill.ownership = .Some(.Fill { access: .Root(life_place(0)), src: .Consume(2) })
+    let take = ir_probe_inst(.TakeSlot { dst: 3, slot: 0 })
+    take.ownership = .Some(.Take { dst: 3, access: .Root(life_place(0)) })
+    let f_move = life_own(ir_probe_fn(0, [], [BirSlot { id: 0, name: "o", ty: 3, kind: .Temp }], 1, [1, 2, 3, 3, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.BufNew { dst: 1, elem_ty: 1 }),
+        ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 2, fields: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] }),
+        fill, take,
+        ir_probe_inst(.Call { dst: 4, callee: 1, args: [.ByValue { reg: 3, convention: .Move }] }),
+    ], 4))
+    let own_move = match f_move.counted.clone() { .Some(v) => v, .None => FnOwnership { slots: [], regs: [], blocks: [] } }
+    own_move.blocks[0].insts[3].single_use_dead = [2]
+    let ops_move: Vec<BirOp> = [inst.op.clone() for inst in f_move.blocks[0].insts]
+    let ctx_move = FnCtx { f: f_move.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, f_move), ownership: own_move, strings: static_strings(), pause_defs: [0, 1] }
+    let h_move = home_function(m_own, mut memo_o, ctx_move, ops_move)
+    assert h_move.regs[3] is .BorrowedPtr { slot } && slot == 0
+    let ended = LifetimeMark { inst: 5, edge: .End, target: .Slot { id: 0 }, bytes: 96 }
+    assert h_move.lifetimes.contains(ended)
+    ctx_move.ownership.slots[0].needs_zero = true
+    assert !home_function(m_own, mut memo_o, ctx_move, ops_move).lifetimes.contains(ended)
+    ctx_move.ownership.slots[0].needs_zero = false
+    ctx_move.ownership.blocks[0].insts[2].single_use_dead = [1]
+    let h_field = home_function(m_own, mut memo_o, ctx_move, ops_move)
+    assert h_field.regs[1] is .DestField { .. }
+    assert !h_field.lifetimes.contains(ended)
     // Owning ExtractField (96 B struct) cannot be InlinePlace; as ScratchAlloca it brackets.
     let f_efo = life_own(ir_probe_fn(0, [], [BirSlot { id: 0, name: "o", ty: 3, kind: .Local }], 1, [1, 2, 3, 4, 3], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
