@@ -582,6 +582,11 @@ test "a pause below enter_blocking gives its callers no resumable body" {
     assert_thread_boundary("std.rt.enter_blocking")
 }
 
+test "the VM fiber probe and scope unwind linkage are synchronous on native targets" {
+    assert_thread_boundary("std.rt.fibers_active")
+    assert_thread_boundary("std.rt.pool_scope_link")
+}
+
 test "runtime waits on a thread do not make their callers resumable" {
     for name in [
         "std.rt.mutex_lock_slow_at", "std.rt.fallback_sleep_ns", "std.rt.pool_env_run_linux",
