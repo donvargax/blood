@@ -518,7 +518,8 @@ The implementation and the checks use these settings.
 - Blocking pool: Blood's default of 64 threads and a queue of 1024; when the queue is full the task
   yields and tries again.
 - A blocking call handled for a task takes at most 6 arguments; one with more runs on the carrier.
-- Wait addresses are hashed into 256 lists. Each carrier's four-child timer heap starts at
+- Wait addresses are hashed into 4096 lists (128 KiB shared by all carriers).
+  Each carrier's four-child timer heap starts at
   256 entries and doubles. An entry stores the task and its deadline together, taking 16
   bytes instead of 8. Each group of four children occupies 64 bytes. This halves the
   tree depth for large heaps without rounding deadlines. With 10,000 timers on a single
