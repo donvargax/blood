@@ -964,6 +964,7 @@ priv fn sm_call_running(state: u64) -> bool {
     false
 }
 
+@derive(Copy)
 priv enum TurnCheck {
     Idle,
     Running { until: u64 },

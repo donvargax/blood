@@ -648,7 +648,7 @@ test "a runtime job has indirect costs but only a Blood closure call can return 
     edges.insert(caller, dm_edges(caller, .None, [job]))
     let cases: Vec<Vec<compiler.BirOp>> = [[run.clone()], [call.clone(), run.clone()], [run, call]]
     for ops in cases {
-        edges.insert(job, unit_edges_of(job, dm_edge_fn(ops.clone(), .None, .None), refs)?)
+        edges.insert(job, unit_edges_of(job, dm_edge_fn(ops, .None, .None), refs)?)
         let seeds = Vec.filled(edges.len(), UnitConeSeeds { arena: false, frame: false, alloc: false })
         let cones = cone_ids_from_seeds(edges, seeds.view_of(), true)
         for id in [job, caller] {
